@@ -253,7 +253,10 @@ build_flutter() {
   #    的引擎构件，本机缓存里没有，报错是一堆下载失败。
   step "flutter build apk --$mode --target-platform android-arm64"
   [ -x /opt/flutter/bin/flutter ] || fail "没有 /opt/flutter/bin/flutter"
-  ( cd "$flutter_app" && /opt/flutter/bin/flutter build apk --"$mode" --target-platform android-arm64 \
+  # --no-version-check：flutter 3.0 每次启动会去 GitHub 上 fetch 版本信息，
+  # 沙箱里这条网络不通，命令会静默挂住（实测 >15 分钟、零输出）。构建本身
+  # 不需要这个检查。
+  ( cd "$flutter_app" && /opt/flutter/bin/flutter --no-version-check build apk --"$mode" --target-platform android-arm64 \
       --dart-define=APP_VERSION="$flutter_ver" )
 
   apk="$flutter_app/build/app/outputs/flutter-apk/app-$mode.apk"

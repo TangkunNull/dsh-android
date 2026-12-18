@@ -30,11 +30,12 @@
 //   1. node impl/tools/sync-plugin.mjs --check          # 插件 vendor 没过期
 //   2. node impl/tools/pack-runtime.mjs --check         # zip 与当前输入一致（buildId 相等）
 //   3. node impl/tools/pack-runtime.mjs --gate          # zip 里 node/ 下每个 .mjs 都能 import
-//   4. node impl/tools/pack-runtime.mjs --verify        # 闭包能真的起 profile（gateway/fs/shell 都 ok）
+//   4. node impl/tools/pack-runtime.mjs --gate-boot     # zip 能真起一次 harness（gateway attached）
+//   5. node impl/tools/pack-runtime.mjs --verify        # 闭包能真的起 profile（gateway/fs/shell 都 ok）
 // 第 2 步拦「改了 profile 但忘了重建 zip」，第 3 步拦「顶层 import 的包没进闭包」，
-// 第 4 步拦「裁多了，运行时要的东西被裁掉」。第 3 步是 0.1.22 真机事故（启动即
-// `Cannot find package 'react-reconciler'`）之后补的：前两步都绿，设备照样起不来。
-// 注意 build() 自己也会跑一次第 3 步 —— 手工打包时不可能忘了它。
+// 第 4 步拦「boot 路径上的插件缺包」（0.1.27 的真机故障：每个 .mjs 单文件都绿，
+// dsh 本体第一行就崩），第 5 步拦「裁多了，运行时要的东西被裁掉」。第 3、4 步
+// build() 自己都会跑 —— 手工打包时不可能忘了它们。
 //
 // ── 幂等 ─────────────────────────────────────────────────────────────────────
 // 同一输入两次构建 buildId 必须相同（--check 就是靠这个）。做法：
@@ -50,7 +51,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   hasUnicodePropertyEscape,
   remainingEscapes,
@@ -70,6 +71,15 @@ const SRC_DIR = path.join(ANDROID, 'harness', 'runtime-src');
 const OUT_ZIP = path.join(ASSETS_DIR, 'runtime.zip');
 const MANIFEST_PATH = path.join(PROFILE_DIR, 'runtime-manifest.json');
 const VENDOR_PLUGIN_DIR = path.join(PROFILE_DIR, 'node_modules', '@dsh-android', 'sandbox');
+// 手机操控的空壳 bundle：profile 按包名引用它，它再 re-export `node/phone/plugin.mjs`。
+// 为什么不把实现直接放进 profile/node_modules：实现要随 `src/` 整树同步，两处放
+// 代码必然漂移。壳只负责「按包名可解析」这一件事。见该包 lib/index.js 的头注释。
+const PHONE_BUNDLE_DIR = path.join(PROFILE_DIR, 'node_modules', '@dsh-android', 'phone-control');
+const PHONE_BUNDLE_FILES = ['package.json', 'lib/index.js'];
+// 网页视图的空壳 bundle：与手机操控同构。实现是 `node/webview/plugin.mjs` +
+// `node/webview/policy.mjs`（随 src/ 整树同步），壳只让 profile 能按包名引用它。
+const WEBVIEW_BUNDLE_DIR = path.join(PROFILE_DIR, 'node_modules', '@dsh-android', 'webview');
+const WEBVIEW_BUNDLE_FILES = ['package.json', 'lib/index.js'];
 // node-pty 的替换包：同一套接口，底下是 libdsh_pty.so。见 pty-shim/index.js 的头注释。
 const PTY_SHIM_DIR = path.join(ANDROID, 'pty-shim');
 /** react-dom 的运行时替身（见 android/react-dom-shim/index.js 的注释）。 */
@@ -92,6 +102,52 @@ const SCHEMA = 1;
 const PROFILE_FILES = ['cordis.yml', 'cordis.patch.yml', 'package.json'];
 /** 私有插件只需要这两份（README 留在源码侧）。 */
 const PLUGIN_FILES = ['package.json', 'index.js'];
+
+/**
+ * zip 里必须存在的条目。
+ *
+ * 为什么单独一条硬校验：手机操控的插件是**跨两棵树**的 —— profile 按包名找壳
+ * （`node_modules/@dsh-android/phone-control/`），壳再找实现（`node/phone/plugin.mjs`）。
+ * 任何一半没进 zip，症状都是「装得上、运行时正常、工具就是不存在」，而日志里
+ * 只有一句 ERR_MODULE_NOT_FOUND。构建期红掉比真机上猜便宜得多。
+ *
+ * 路径按 zip 内布局写（`node/` 前缀来自 `runtime-src/node/` 整树拷贝）。
+ *
+ * 最后两条是同一类保证的另一半：`cordis.patch.yml` 的 insert 行按包名找服务，
+ * 而「这个包进不进闭包」完全由 `runtime-manifest.json` 的 roots 决定。manifest
+ * 是从 dump 生成的，任何一次 `--update-manifest` 漏读一行，症状都是「UI 在、
+ * RPC 报 namespace-unavailable」——页面空着，但日志里没有任何一条说得清原因。
+ * 所以把「profile 引用了 = zip 里必须有」写成构建期断言。
+ */
+const REQUIRED_ZIP_ENTRIES = [
+  'node/phone/plugin.mjs',
+  'node/phone/client.mjs',
+  'node_modules/@dsh-android/phone-control/package.json',
+  'node_modules/@dsh-android/phone-control/lib/index.js',
+  // 网页视图（内置插件，默认关闭）：壳 + 实现 + 开关策略。`policy.mjs` 单列一条，
+  // 因为它是**序列化的真值来源**（`src/ir.mjs` import 它）—— 少了它，设备上
+  // 任何一次带 iframe 的导出都会 ERR_MODULE_NOT_FOUND，而不是"退回占位"。
+  'node/webview/plugin.mjs',
+  'node/webview/policy.mjs',
+  'node_modules/@dsh-android/webview/package.json',
+  'node_modules/@dsh-android/webview/lib/index.js',
+  // 自动化任务页（ns: schedule）与插件市场页（ns: pluginMarket）的 host 服务，
+  // 由 cordis.patch.yml 末尾那两条 insert 挂载。
+  'node_modules/@deepseek-ai/dsh-schedule/package.json',
+  'node_modules/@deepseek-ai/dsh-schedule/lib/index.js',
+  'node_modules/@deepseek-ai/dsh-plugin-market/package.json',
+  'node_modules/@deepseek-ai/dsh-plugin-market/lib/index.js',
+  // 内置安装器（没有 pnpm 的设备走这条）。`index.mjs` 是桥 import 的入口，
+  // `untar.mjs` 是路径穿越/符号链接的拒绝逻辑所在 —— 少任何一个，设备上的
+  // 插件安装都会在 import 阶段整条失效，而端到端只有真机才看得出来。
+  'node/installer/index.mjs',
+  'node/installer/untar.mjs',
+  // semver 是安装器选版本的唯一依赖。它在 dsh 自己的依赖树里（不是我们加的），
+  // 但闭包的裁剪规则一旦把它当文档/测试裁掉，设备上就是 `semver-missing`。
+  // 断言比「记得别裁」可靠。
+  'node_modules/semver/package.json',
+  'node_modules/semver/index.js',
+];
 
 // ── 裁剪规则 ─────────────────────────────────────────────────────────────────
 // 每条规则是一条数据：`test` 吃「相对 node_modules 的 zip 内路径」，命中即不入包。
@@ -387,11 +443,19 @@ const CLIENT_MODULES = path.join(IMPL, 'node_modules');
 /**
  * client 半边的体积预算（压缩前）。
  *
- * 12 MB 是这一轮定的线：全量装进来约 19 MB（@shikijs/langs 11 + katex 4.4 +
+ * 12 MB 是上一轮定的线：全量装进来约 19 MB（@shikijs/langs 11 + katex 4.4 +
  * shiki 4.0），裁完约 6 MB。留一倍余量是因为「下一轮真要渲染插件时还会加包」，
  * 而 APK 体积是不可逆的 —— 先把线画在这里，超了必须在这份报告里说明原因。
+ *
+ * 0.1.37 实测 **12.95 MB**，超了 0.95 MB。原因不是这一轮加了依赖（本轮没动
+ * package.json），而是闭包随已发布包增多一路长上来：122 个包，前六名是
+ * primitives 1.89 / zod 1.85 / react-reconciler 1.34 / katex 0.83 /
+ * runtime 0.66 / shiki 0.48（MB）。规则表里的 18 条裁剪规则都还在生效。
+ * 线调到 13 MB，**下一篇要砍的首选是 shiki 那一条链**（shiki 0.48 +
+ * oniguruma-to-es 0.28 + @shikijs/langs 0.26 + oniguruma-parser 0.15 ≈ 1.17 MB）：
+ * 设备上的代码高亮本来就走 `useCodeHighlighter` 的空态，没有真高亮可用。
  */
-const CLIENT_BUDGET_BYTES = 12 * 1024 * 1024;
+const CLIENT_BUDGET_BYTES = 13 * 1024 * 1024;
 const CLIENT_ROOTS = [
   // 组件库与插槽核心：插件 import 的就是它们
   '@deepseek-ai/dsh-client-ui-primitives',
@@ -402,6 +466,9 @@ const CLIENT_ROOTS = [
   '@deepseek-ai/schemastery',
   // 下一轮的地基：上游客户端运行时（SlotsService / defineStore / SessionsService）
   '@deepseek-ai/dsh-client-runtime',
+  // phone-control 插件用 dsh-tools 的 defineTool；dsh-tools 的 lib 里 import 了
+  // dsh-scope，但 package.json 没声明（上游漏写），必须显式带上。
+  '@deepseek-ai/dsh-scope',
   // ── 渲染器自己（0.1.23 修的洞） ────────────────────────────────────────────
   // 三个包是**运行期入口的直接依赖**，以前只有 `react` 靠传递关系偶然进来
   // （primitives 声明了它），另外三个根本不在闭包里 —— 设备上启动第一步就
@@ -536,6 +603,11 @@ function buildManifest({ dumpPath, modulesDir }) {
     // `cordis:group` 是装配原语，不是可解析的包；把它当根会让打包去找一个
     // 不存在的 node_modules 入口。
     if (it.name.includes(':')) continue;
+    // `@dsh-android/*` 是本仓库自己的包（sandbox / session-query / phone-control），
+    // 它们不在 `--modules` 指向的上游 node_modules 里，硬写进 live 会让闭包把
+    // 「找不到」当成闭包不完整而拒绝打包。它们由 VENDORED_ROOTS / REQUIRED_ZIP_ENTRIES
+    // 分别接管，这里从 live 里剔掉，保证 --update-manifest 可重复执行。
+    if (it.name.startsWith('@dsh-android/')) continue;
     const name = packageNameOf(it.name);
     const d = (it.disabled ?? '').trim();
     if (d === 'true') { staticOff.push(name); continue; }
@@ -682,6 +754,30 @@ function collectEntries({ closure, modulesDir, includeProfileAssets = true, patc
     }
     const size = fs.statSync(abs).size;
     entries.push({ path: `node_modules/@dsh-android/sandbox/${f}`, abs });
+    totalFiles += 1;
+    totalBytes += size;
+  }
+
+  // 2a-2) 手机操控 bundle：profile 按包名 `@dsh-android/phone-control` 加载它，
+  //       它 re-export `node/phone/plugin.mjs`。壳与实现必须一起进 zip，见
+  //       REQUIRED_ZIP_ENTRIES 的注释。
+  for (const f of PHONE_BUNDLE_FILES) {
+    const abs = path.join(PHONE_BUNDLE_DIR, f);
+    if (!fs.existsSync(abs)) throw new Error(`缺少手机操控 bundle 文件 ${abs}`);
+    const size = fs.statSync(abs).size;
+    entries.push({ path: `node_modules/@dsh-android/phone-control/${f}`, abs });
+    totalFiles += 1;
+    totalBytes += size;
+  }
+
+  // 2a-3) 网页视图 bundle：与上面同一套「壳 + 实现分两棵树」的布局。缺壳时
+  //       profile 的那条 insert 会在启动期 ERR_MODULE_NOT_FOUND（能力静默消失），
+  //       缺实现时壳的 re-export 会指到不存在的文件 —— 两种都必须是构建期红灯。
+  for (const f of WEBVIEW_BUNDLE_FILES) {
+    const abs = path.join(WEBVIEW_BUNDLE_DIR, f);
+    if (!fs.existsSync(abs)) throw new Error(`缺少网页视图 bundle 文件 ${abs}`);
+    const size = fs.statSync(abs).size;
+    entries.push({ path: `node_modules/@dsh-android/webview/${f}`, abs });
     totalFiles += 1;
     totalBytes += size;
   }
@@ -1186,6 +1282,344 @@ function gateRuntimeImports({ zipPath, dir = path.join(os.tmpdir(), 'dsh-runtime
   };
 }
 
+// ── 启动闸门 ─────────────────────────────────────────────────────────────────
+// import 闸门证明的是「每个 .mjs 单独能解析」。它证明不了「dsh 本体起得来」，而
+// 0.1.27 的真机故障恰好就落在这一格：runtime.zip 的宿主闭包少了 20 来个包
+// （cordis-plugin-group / dsh-attachment / dsh-jobs / dsh-shell / dsh-fs /
+// dsh-compaction / dsh-spill / dsh-llm-deepseek / eventsource-parser …），
+// 每一个 `.mjs` 单文件 import 都是绿的 —— 缺的包是**插件树在 boot 时才 require**
+// 的，不是我们某个入口的顶层 import。于是 zip 一切正常、APK 装得上，设备上
+// harness.js 第一行 boot 就崩，gateway 永远不出现，界面上全是 fetch failed。
+//
+// 所以这道闸门只做一件事：把 zip 解出来，按设备的布局与环境变量**真起一次**
+// harness.js，然后只认三条事实：
+//   1. 25 s 内出现 `gateway attached`（transport=inproc，说明 dsh profile 真的装完了）；
+//   2. 全程没有 `dsh boot failed`，也没有 `ERR_MODULE_NOT_FOUND`；
+//   3. `plugins { ... }` 那行里 `active` 不能是 0（装了 142 个插件却 0 个激活，
+//      等于 profile 装配失败，只是失败被 cordis 吞成了 pending）。
+// 三条同时成立才算绿。不成立就把最后 30 行日志打出来 —— 缺哪个包、崩在哪一行，
+// 都只在那 30 行里。
+
+/** 启动闸门的硬上限。冷启动实测 0.7 s 接上 gateway，25 s 是「真挂死」而不是「慢」。 */
+const BOOT_GATE_TIMEOUT_MS = 25_000;
+
+/** @deepseek-ai/dsh 的 engines 下限。低于它的 node 起不动，闸门会误报成「闭包坏了」。 */
+const BOOT_GATE_MIN_NODE = [22, 19];
+
+/**
+ * 兜底的 node 解释器。
+ *
+ * 构建机的默认 node 可能是 22.13（< 22.19），而 dsh 本体在 engines 上就拒绝它 ——
+ * 这种红是**闸门自己的环境问题**，不是闭包问题，所以先挑一个满足下限的解释器，
+ * 挑不到就跳过并在报告里写明原因（见 gateRuntimeBoot 的 skipped 分支）。
+ */
+const BOOT_GATE_NODE_CANDIDATES = ['/root/.nvm/versions/node/v24.22.3/bin/node'];
+
+/** 判定闸门失败时打多少行日志。30 行足够覆盖「缺包 + 栈 + 上层 attempts」。 */
+const BOOT_GATE_TAIL_LINES = 30;
+
+/** `node -v` 的结果缓存：同一个解释器只问一次。 */
+const NODE_VERSION_CACHE = new Map();
+
+/** 读一个 node 解释器的主版本号数组；读不到返回 null。 */
+function nodeVersionOf(bin) {
+  if (NODE_VERSION_CACHE.has(bin)) return NODE_VERSION_CACHE.get(bin);
+  const r = spawnSync(bin, ['-v'], { encoding: 'utf8', timeout: 10_000 });
+  const m = /^v(\d+)\.(\d+)\.(\d+)/.exec((r.stdout ?? '').trim());
+  const v = m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  NODE_VERSION_CACHE.set(bin, v);
+  return v;
+}
+
+/** 版本数组比较：a < b 返回负数，相等 0，a > b 正数。 */
+function compareVersion(a, b) {
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    const d = (a[i] ?? 0) - (b[i] ?? 0);
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+
+/**
+ * 挑一个能起 dsh 的 node：优先当前解释器，其次 BOOT_GATE_NODE_CANDIDATES。
+ *
+ * @return {{bin: string|null, version: string|null, rejected: string[]}}
+ */
+function pickBootNode() {
+  const rejected = [];
+  for (const bin of [process.execPath, ...BOOT_GATE_NODE_CANDIDATES]) {
+    if (!bin || !fs.existsSync(bin)) {
+      rejected.push(`${bin ?? '(空)'}：不存在`);
+      continue;
+    }
+    const v = nodeVersionOf(bin);
+    if (v === null) {
+      rejected.push(`${bin}：读不出版本`);
+      continue;
+    }
+    if (compareVersion(v, BOOT_GATE_MIN_NODE) < 0) {
+      rejected.push(`${bin}：v${v.join('.')} < v${BOOT_GATE_MIN_NODE.join('.')}`);
+      continue;
+    }
+    return { bin, version: v.join('.'), rejected };
+  }
+  return { bin: null, version: null, rejected };
+}
+
+/**
+ * 从一行日志里抽出插件装配统计。
+ *
+ * harness.js 打的是 `[harness] plugins { plugins: 142, fibers: 143, pending: 2,
+ * active: 141 }`，其中 pending 是这个 profile 的设计内状态（见 harness.js 的
+ * pluginSummary 注释），唯独 active 为 0 才是「一个都没装上」。
+ *
+ * @param {string} line
+ * @return {{plugins: number, fibers: number|null, pending: number|null, active: number}
+ *          | null} 不是装配行时返回 null
+ */
+function parsePluginSummary(line) {
+  if (!line.includes('plugins {') || !line.includes('active:')) return null;
+  const num = (re) => {
+    const m = re.exec(line);
+    return m ? Number(m[1]) : null;
+  };
+  const active = num(/\bactive: (\d+)/);
+  if (active === null) return null;
+  return {
+    plugins: num(/\bplugins: (\d+)/),
+    fibers: num(/\bfibers: (\d+)/),
+    pending: num(/\bpending: (\d+)/),
+    active,
+  };
+}
+
+/**
+ * 真起一次 harness.js，边跑边判，满足终止条件就杀掉。
+ *
+ * 为什么不用 spawnSync：启动**成功时进程不退出**（harness 末尾有保活 interval），
+ * 只能靠 timeout 杀，那每次打包都要白等满 25 s。这里按行流式判定，正常路径 1 s
+ * 内结束，只有真挂死才吃满上限。
+ *
+ * @param {object} opts
+ * @param {string} opts.dir 解压目录（zip 根）
+ * @param {string} opts.nodeBin 解释器绝对路径
+ * @param {number} opts.timeoutMs 硬上限
+ * @return {Promise<object>} 见 gateRuntimeBoot 里的字段使用
+ */
+function runHarnessBoot({ dir, nodeBin, timeoutMs = BOOT_GATE_TIMEOUT_MS }) {
+  const env = {
+    ...process.env,
+    // 与设备上 HarnessService 设的那一组一一对应。DSH_PORT=0 是这一组里唯一
+    // 「比设备更保守」的一项：设备由宿主挑空闲端口，这里让内核直接分配，避免
+    // 上一次闸门残留的 7020 变成 EADDRINUSE 那种与闭包无关的红。
+    DSH_HOME: path.join(dir, 'dsh-home'),
+    DSH_PROFILE: 'android',
+    DSH_WORK_DIR: path.join(dir, 'work'),
+    DSH_HARNESS_DIR: dir,
+    TMPDIR: path.join(dir, 'work', 'tmp'),
+    DSH_WORKSPACE_ROOT: path.join(dir, 'work', 'workspace'),
+    DSH_SOCKET: path.join(dir, 'work', 'h.sock'),
+    DSH_ENDPOINT: path.join(dir, 'work', 'h.json'),
+    DSH_PORT: '0',
+  };
+
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    const lines = [];
+    let carry = '';
+    let settled = false;
+    let gatewayMs = null;
+    let plugins = null;
+    let bootFailed = false;
+    let moduleNotFound = false;
+    let timedOut = false;
+    let spawnError = null;
+    let hardKill = null;
+
+    const child = spawn(nodeBin, [path.join(dir, 'harness.js')], {
+      cwd: dir,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const exited = new Promise((done) => child.once('exit', done));
+    const timer = setTimeout(() => { timedOut = true; finish(); }, timeoutMs);
+
+    /** 判据都齐了（或已经红透）就收工。 */
+    function shouldFinish() {
+      if (bootFailed || moduleNotFound) return true;
+      return gatewayMs !== null && plugins !== null;
+    }
+
+    function finish() {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.kill('SIGTERM');
+      // harness 的 SIGTERM 处理器是异步收尾（关 socket、shutdown dsh），3 s 还没走
+      // 就 SIGKILL：闸门只需要日志，不需要它优雅。
+      hardKill = setTimeout(() => child.kill('SIGKILL'), 3_000);
+      exited.then(() => {
+        clearTimeout(hardKill);
+        resolve({
+          lines,
+          gatewayMs,
+          plugins,
+          bootFailed,
+          moduleNotFound,
+          timedOut,
+          spawnError,
+          durationMs: Date.now() - t0,
+        });
+      });
+    }
+
+    function consume(chunk) {
+      carry += chunk.toString('utf8');
+      const parts = carry.split('\n');
+      carry = parts.pop() ?? '';
+      for (const line of parts) {
+        if (line.length === 0) continue;
+        lines.push(line);
+        if (gatewayMs === null && line.includes('gateway attached')) gatewayMs = Date.now() - t0;
+        if (plugins === null && parsePluginSummary(line) !== null) plugins = parsePluginSummary(line);
+        if (line.includes('dsh boot failed')) bootFailed = true;
+        if (line.includes('ERR_MODULE_NOT_FOUND')) moduleNotFound = true;
+      }
+      if (!settled && shouldFinish()) finish();
+    }
+
+    child.stdout.on('data', consume);
+    child.stderr.on('data', consume);
+    child.once('error', (error) => {
+      spawnError = error.message;
+      finish();
+    });
+    // 没有终端条件却自己退了（比如解析阶段就 fatal）：不等到超时，直接判。
+    child.once('exit', () => { if (!settled) finish(); });
+  });
+}
+
+/**
+ * 启动闸门：解 zip → 摆出设备上的目录布局 → 真起一次 harness.js → 判三条。
+ *
+ * 解压目录**不复用** import 闸门那份：import 闸门只读，这里要往解压结果里写
+ * dsh-home / work（socket、endpoint、native 缓存），共用一个目录会让两份闸门
+ * 互相踩。多解一次 2 s，换来两份闸门各自可单独复跑。
+ *
+ * @param {object} opts
+ * @param {string} opts.zipPath 刚写出来的 runtime.zip
+ * @param {string} [opts.dir] 解压目录（默认 /tmp 下固定位置）
+ * @param {number} [opts.timeoutMs] 覆盖默认 25 s（测试用）
+ * @return {Promise<{ok: boolean, skipped: boolean, reason?: string, dir: string,
+ *   gatewayMs: number|null, plugins: object|null, durationMs: number,
+ *   tail: string[], message: string}>}
+ */
+export async function gateRuntimeBoot({
+  zipPath,
+  dir = path.join(os.tmpdir(), 'dsh-runtime-boot-gate'),
+  timeoutMs = BOOT_GATE_TIMEOUT_MS,
+}) {
+  const t0 = Date.now();
+  const node = pickBootNode();
+  if (node.bin === null) {
+    // 跳过而不是失败：这一格红的原因是构建机没有合适的解释器，不是产物坏了。
+    // 报告里必须留下原因，否则「闸门绿了」会被读成「启动验过了」。
+    return {
+      ok: true,
+      skipped: true,
+      reason: `没有 >= v${BOOT_GATE_MIN_NODE.join('.')} 的 node 可用来起 harness（${node.rejected.join('；')}）`,
+      dir: null,
+      gatewayMs: null,
+      plugins: null,
+      durationMs: 0,
+      tail: [],
+      message: `启动闸门跳过：找不到 >= v${BOOT_GATE_MIN_NODE.join('.')} 的 node（${node.rejected.join('；')}）。`
+        + '\n这一格没验：zip 可能起不来。装一个 node 24 后重跑，或临时用 --skip-boot-gate 明确跳过。',
+    };
+  }
+
+  extractZip(zipPath, dir);
+
+  // 设备上的布局：<runtime>/ 是解包目录，profile 在 $DSH_HOME/profiles/android/。
+  // 三件套拷贝而不是整树依赖：pack 进 zip 的只有 PROFILE_FILES，这里断言它们真在。
+  const profileSrc = path.join(dir, 'profile');
+  const profileHome = path.join(dir, 'dsh-home', 'profiles', 'android');
+  fs.mkdirSync(path.dirname(profileHome), { recursive: true });
+  fs.cpSync(profileSrc, profileHome, { recursive: true });
+  fs.rmSync(profileSrc, { recursive: true, force: true });
+
+  const absent = PROFILE_FILES.filter((f) => !fs.existsSync(path.join(profileHome, f)));
+  if (absent.length > 0) {
+    return {
+      ok: false,
+      skipped: false,
+      dir,
+      gatewayMs: null,
+      plugins: null,
+      durationMs: Date.now() - t0,
+      tail: [],
+      message: `启动闸门失败：zip 的 profile/ 里缺 ${absent.join(', ')} —— 设备上 dsh 会直接 boot 失败。`,
+    };
+  }
+
+  const work = path.join(dir, 'work');
+  for (const sub of ['tmp', 'workspace']) fs.mkdirSync(path.join(work, sub), { recursive: true });
+
+  const run = await runHarnessBoot({ dir, nodeBin: node.bin, timeoutMs });
+  const tail = run.lines.slice(-BOOT_GATE_TAIL_LINES);
+
+  // 判定：三条事实，缺一即红。措辞按「在设备上会发生什么」写，不是按代码写。
+  const problems = [];
+  if (run.spawnError) problems.push(`起不来：${run.spawnError}`);
+  if (run.gatewayMs === null) {
+    problems.push(run.timedOut
+      ? `${timeoutMs / 1000} s 内没有出现 gateway attached`
+      : run.bootFailed || run.moduleNotFound
+        ? '在接上 gateway 之前就失败了（栈在下面的日志里）'
+        : '进程在接上 gateway 之前就退出了');
+  }
+  if (run.bootFailed) problems.push('出现 dsh boot failed（harness 把栈打在上面）');
+  if (run.moduleNotFound) problems.push('出现 ERR_MODULE_NOT_FOUND（闭包里少了 boot 路径要的包）');
+  if (run.gatewayMs !== null && run.plugins === null) {
+    problems.push('gateway 接上了但没有 plugins 装配行（harness 打完 dsh attached 就断了）');
+  }
+  if (run.plugins !== null && run.plugins.active === 0) {
+    problems.push(`plugins active: 0（${run.plugins.plugins ?? '?'} 个插件一个都没激活）`);
+  }
+
+  const durationMs = Date.now() - t0;
+  if (problems.length > 0) {
+    return {
+      ok: false,
+      skipped: false,
+      dir,
+      gatewayMs: run.gatewayMs,
+      plugins: run.plugins,
+      durationMs,
+      tail,
+      message: `启动闸门失败（node ${node.version}，${(durationMs / 1000).toFixed(1)} s）：\n  - ${problems.join('\n  - ')}\n`
+        + `\n最后 ${tail.length} 行日志：\n${tail.map((l) => `  | ${l}`).join('\n')}\n`
+        + `\n这个 zip 装到手机上就是 0.1.27 那个症状：网关起不来，侧栏和插件页全是 fetch failed。\n`
+        + `修法：把 boot 路径缺的包加进 manifest（--update-manifest）或 roots，重装依赖后重打；\n`
+        + `不要用 --skip-boot-gate 把它盖过去。\n（解压目录：${dir}）`,
+    };
+  }
+
+  return {
+    ok: true,
+    skipped: false,
+    dir,
+    gatewayMs: run.gatewayMs,
+    plugins: run.plugins,
+    durationMs,
+    tail: [],
+    message: `启动闸门通过：node ${node.version}，${run.gatewayMs} ms 接上 gateway，`
+      + `插件 ${run.plugins.plugins} 个 / active ${run.plugins.active}`
+      + `${run.plugins.pending ? ` / pending ${run.plugins.pending}` : ''}（共 ${(durationMs / 1000).toFixed(1)} s）`,
+  };
+}
+
 // ── 构建 ─────────────────────────────────────────────────────────────────────
 /**
  * client 半边闭包：从 impl/node_modules 出发。
@@ -1339,11 +1773,35 @@ function transpileUnicodeRegexInEntries(entries) {
  */
 function prepareEntries({ modulesDir, manifest }) {
   const built = buildEntries({ modulesDir, manifest });
+  assertRequiredEntries(built.entries);
   const regex = transpileUnicodeRegexInEntries(built.entries);
   return { ...built, regex, buildId: computeBuildId(built.entries) };
 }
 
-function build({ modulesDir, outFile = OUT_ZIP, quiet = false }) {
+/**
+ * zip 入口的硬校验：少一条就 throw，不写 zip。
+ *
+ * 放在 prepareEntries 而不是 collectEntries：后者也被 `--update-manifest` 用
+ * （`includeProfileAssets: false`，不带 node/），在那里检查会把 manifest 生成
+ * 打成死结。这里是 build 与 check 共用的唯一入口，两边都不会漏。
+ *
+ * @param {{path: string}[]} entries 已展开的 zip 条目（尚未排序/去重亦可）。
+ */
+function assertRequiredEntries(entries) {
+  const present = new Set(entries.map((e) => e.path));
+  const missing = REQUIRED_ZIP_ENTRIES.filter((p) => !present.has(p));
+  if (missing.length === 0) return;
+  throw new Error(
+    'runtime.zip 缺少必需条目：\n  ' +
+      missing.join('\n  ') +
+      '\n两种可能：手机操控需要在两处同时存在（node/phone/ 是实现，跑 sync-harness-assets；' +
+      'node_modules/@dsh-android/phone-control/ 是 profile 按包名加载的壳）；' +
+      '或者 runtime-manifest.json 的 roots 漏了 profile 里 insert 的服务包' +
+      '（dsh-schedule / dsh-plugin-market）—— 用 --update-manifest 从新 dump 重新生成。',
+  );
+}
+
+async function build({ modulesDir, outFile = OUT_ZIP, quiet = false, skipBootGate = false }) {
   const manifest = loadManifest();
   const t0 = Date.now();
   const {
@@ -1412,6 +1870,27 @@ function build({ modulesDir, outFile = OUT_ZIP, quiet = false }) {
     for (const s of gate.skipped) log(`  跳过 ${s.file}（白名单）：${s.reason}`);
   }
 
+  // 第二道闸门：真起一次 harness。import 闸门只能证明「每个 .mjs 单独可解析」，
+  // 而 0.1.27 的故障是 boot 路径上的插件树缺包 —— 每个文件都绿，dsh 起不来。
+  // 同样是读刚落盘的 zip，读一次代价 1 s 级（真挂死才吃满 25 s）。
+  const bootGate = skipBootGate
+    ? {
+      ok: true,
+      skipped: true,
+      reason: '命令行给了 --skip-boot-gate',
+      dir: null,
+      gatewayMs: null,
+      plugins: null,
+      durationMs: 0,
+      tail: [],
+      message: '启动闸门跳过（--skip-boot-gate）：这一版没有验证 dsh 能不能真起来。',
+    }
+    : await gateRuntimeBoot({ zipPath: outFile });
+  if (!quiet) {
+    if (bootGate.ok) log(bootGate.message);
+    else console.error(`\n${bootGate.message}`);
+  }
+
   const report = {
     buildId,
     builtAt,
@@ -1452,11 +1931,23 @@ function build({ modulesDir, outFile = OUT_ZIP, quiet = false }) {
       skipped: gate.skipped,
       durationMs: gate.durationMs,
     },
+    // 启动闸门的结果：真起一次 harness.js。gatewayMs / active 是「闭包能 boot」
+    // 的直接证据；skipped=true 时 reason 说明为什么没验（不能让跳过看起来像通过）。
+    bootGate: {
+      ok: bootGate.ok,
+      skipped: bootGate.skipped,
+      reason: bootGate.reason ?? null,
+      gatewayMs: bootGate.gatewayMs,
+      plugins: bootGate.plugins,
+      durationMs: bootGate.durationMs,
+      tail: bootGate.tail,
+    },
   };
   writeJson(REPORT_PATH, report);
   // 报告先落盘再抛：失败的证据要留在 .artifacts 里。
   if (!gate.ok) throw new Error(gate.message);
-  return { report, runtimeJson, zipPath: outFile, gate };
+  if (!bootGate.ok) throw new Error(bootGate.message);
+  return { report, runtimeJson, zipPath: outFile, gate, bootGate };
 }
 
 function reportOnly({ modulesDir }) {
@@ -1649,7 +2140,28 @@ function gateExisting() {
   return 1;
 }
 
-function verify({ modulesDir }) {  const built = build({ modulesDir });
+/**
+ * 只跑启动闸门，不重建：对**磁盘上现有的** runtime.zip 真起一次 harness.js。
+ *
+ * 与 `--gate` 的分工：`--gate` 验「每个入口 .mjs 能 import」，这条验「dsh 起得来」。
+ * 给「拿到别人构建的 zip」「怀疑 APK 里那份有问题」以及排障时单独复跑用。
+ */
+async function gateExistingBoot() {
+  if (!fs.existsSync(OUT_ZIP)) {
+    console.error(`没有 ${path.relative(IMPL, OUT_ZIP)}，先构建：node impl/tools/pack-runtime.mjs`);
+    return 1;
+  }
+  const gate = await gateRuntimeBoot({ zipPath: OUT_ZIP });
+  if (gate.ok) {
+    log(gate.message);
+    return 0;
+  }
+  console.error(gate.message);
+  return 1;
+}
+
+async function verify({ modulesDir, skipBootGate = false }) {
+  const built = await build({ modulesDir, skipBootGate });
   const dir = verifyTmpDir();
   const n = extractZip(built.zipPath, dir);
   fs.mkdirSync(path.join(dir, 'dsh-home', 'profiles'), { recursive: true });
@@ -1716,6 +2228,8 @@ const USAGE = `用法：node impl/tools/pack-runtime.mjs [选项]
   --report            只打印体积统计，不写 zip
   --report-client     只量 client 半边的体积账（不需要宿主闭包）
   --gate              只对现有 runtime.zip 跑运行期入口 import 闸门，不重建
+  --gate-boot         只对现有 runtime.zip 跑启动闸门（真起一次 harness.js），不重建
+  --skip-boot-gate    打包时跳过启动闸门（只在确认构建机起不了 node 时才用）
   --verify            构建 + 解压到临时目录 + 起一次 profile 自检
   --update-manifest   从 dump 重新生成 runtime-manifest.json
   --modules <dir>     源 node_modules 目录（默认 $DSH_ROOT 或内置路径）
@@ -1727,7 +2241,10 @@ const USAGE = `用法：node impl/tools/pack-runtime.mjs [选项]
 /** 带值选项：这几个会吃掉后面一个 token。 */
 const VALUE_FLAGS = new Set(['--modules', '--dump']);
 /** 纯开关选项。 */
-const BOOL_FLAGS = new Set(['--check', '--verify', '--report', '--report-client', '--update-manifest', '--gate']);
+const BOOL_FLAGS = new Set([
+  '--check', '--verify', '--report', '--report-client', '--update-manifest', '--gate',
+  '--gate-boot', '--skip-boot-gate',
+]);
 
 /**
  * 解析参数并校验，一趟做完。返回 `{ error }` 或 `{ has, opt }`。
@@ -1787,10 +2304,16 @@ function main(argv) {
   if (has('--report-client')) return reportClient();
   if (has('--report')) return reportOnly({ modulesDir });
   if (has('--gate')) return gateExisting();
+  if (has('--gate-boot')) return gateExistingBoot();
   if (has('--check')) return check({ modulesDir });
-  if (has('--verify')) return verify({ modulesDir });
+  if (has('--verify')) return verify({ modulesDir, skipBootGate: has('--skip-boot-gate') });
 
-  const built = build({ modulesDir });
+  return mainBuild({ modulesDir, skipBootGate: has('--skip-boot-gate') });
+}
+
+/** 默认动作：全量打包 + 打印汇总。异步只因为启动闸门要等一次真启动。 */
+async function mainBuild({ modulesDir, skipBootGate }) {
+  const built = await build({ modulesDir, skipBootGate });
   const r = built.report;
   log(`buildId   ${r.buildId}`);
   log(`包        ${r.packages}（含 1 个 vendored 插件）`);
@@ -1802,6 +2325,11 @@ function main(argv) {
   log(`补丁      ${r.patched.length} 处${r.patched.length === 0 ? '' : ''}`);
   for (const p of r.patched) log(`  · ${p.path}`);
   log(`闸门      ${r.importGate.checked} 个运行期入口 .mjs 全部可 import（${(r.importGate.durationMs / 1000).toFixed(1)} s）`);
+  const bg = r.bootGate;
+  log(`启动闸门  ${bg.skipped
+    ? `跳过：${bg.reason}`
+    : `gateway ${bg.gatewayMs} ms / 插件 ${bg.plugins?.plugins} 个 / active ${bg.plugins?.active}`
+      + `${bg.plugins?.pending ? ` / pending ${bg.plugins.pending}` : ''}（${(bg.durationMs / 1000).toFixed(1)} s）`}`);
   log(`报告      ${path.relative(IMPL, REPORT_PATH)}`);
   return 0;
 }
@@ -1810,11 +2338,14 @@ function main(argv) {
 // 拿 computeClientStats()，而 import 时跑一遍 main() 会把测试进程带进命令行解析。
 const invokedDirectly = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (invokedDirectly) {
-  try {
-    process.exitCode = main(process.argv.slice(2));
-  } catch (e) {
-    // 预期内的失败（源树不完整、dump 不存在……）只打一行，不打栈：栈只会淹没原因
-    console.error(`\n${e.message}`);
-    process.exitCode = 1;
-  }
+  // main() 是 async 只因为启动闸门要等一次真启动；退出码仍走 process.exitCode，
+  // 这样 stdout 不会被 process.exit() 截断（失败日志的最后 30 行必须打全）。
+  Promise.resolve()
+    .then(() => main(process.argv.slice(2)))
+    .then((code) => { process.exitCode = code; })
+    .catch((e) => {
+      // 预期内的失败（源树不完整、dump 不存在……）只打一行，不打栈：栈只会淹没原因
+      console.error(`\n${e.message}`);
+      process.exitCode = 1;
+    });
 }

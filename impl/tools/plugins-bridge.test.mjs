@@ -485,3 +485,194 @@ test('an unknown plugins op is reported, not silently ignored', async (t) => {
   assert.equal(frame.code, 'unknown-command');
   c.close();
 });
+
+// ---- 内置安装器（没有 pnpm 的设备）-----------------------------------------
+//
+// 设备上 `runtime.zip` 里没有 pnpm，`installBundle` 必然返回
+// `packageResult.kind === 'pnpm-missing'`。桥的契约是：**只有**这种情况才换
+// 内置安装器，其它失败原样报出去；换过去之后阶段、结果、失败码的形状不变。
+
+const pnpmMissing = () => ok({
+  changed: false,
+  application: 'failed',
+  stage: 'install',
+  target: 'dsh-plugin-x',
+  packageResult: { exitCode: null, kind: 'pnpm-missing', output: 'spawn pnpm ENOENT' },
+});
+
+test('installBundle 报 pnpm-missing 时，桥改用内置安装器并把结果翻译成 ChangeResult', async (t) => {
+  const seen = [];
+  const { socketPath, server, calls } = makeServer(standardHandler({
+    'pluginManager.installBundle': pnpmMissing,
+    'pluginManager.setBundleEnabled': async (args) => ok({
+      changed: true, application: 'restart-required', restartReason: 'no-hmr', target: args.name,
+    }),
+  }), {
+    profileDir: '/tmp/dsh-fake-profile',
+    installPlugin: async (spec, options) => {
+      seen.push({ spec, options });
+      options.onLog({ stage: 'resolving', name: spec });
+      return {
+        root: { name: 'dsh-plugin-x', version: '2.0.1' },
+        installed: [{ name: 'dsh-plugin-x', version: '2.0.1', direct: true }],
+        warnings: [],
+        profileDir: options.profileDir,
+      };
+    },
+  });
+  await server.listen();
+  t.after(() => server.close());
+  const c = await connect(socketPath, { token: TOKEN });
+  await c.hello();
+
+  c.write({ t: 'plugins', op: 'install', spec: 'dsh-plugin-x', requestId: 'builtin-1', id: 91 });
+  await c.next((f) => f.t === 'plugins' && f.op === 'install' && f.id === 91);
+  await new Promise((r) => setTimeout(r, 30));
+
+  c.write({ t: 'plugins', op: 'install-status', requestId: 'builtin-1', id: 92 });
+  const done = await c.next((f) => f.t === 'plugins' && f.op === 'install-status' && f.id === 92);
+  assert.equal(done.v.state, 'done');
+  assert.equal(done.v.error, null);
+  assert.equal(done.v.result.changed, true);
+  assert.equal(done.v.result.target, 'dsh-plugin-x');
+  assert.equal(done.v.result.version, '2.0.1');
+  assert.equal(done.v.result.application, 'restart-required');
+  assert.equal(done.v.result.packageResult.kind, 'builtin');
+
+  // 内置安装器拿到了 profile 目录，并且被要求启用装好的包。
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].spec, 'dsh-plugin-x');
+  assert.equal(seen[0].options.profileDir, '/tmp/dsh-fake-profile');
+  const enable = calls.find((x) => x.name === 'pluginManager.setBundleEnabled');
+  assert.deepEqual(enable.args, { name: 'dsh-plugin-x', enabled: true });
+  c.close();
+});
+
+test('内置安装器失败时，失败码进 ChangeResult.error（不是桥的错误帧）', async (t) => {
+  const { socketPath, server } = makeServer(standardHandler({
+    'pluginManager.installBundle': pnpmMissing,
+  }), {
+    profileDir: '/tmp/dsh-fake-profile',
+    installPlugin: async () => {
+      const e = new Error('不支持 git 地址（手机上没有 git）：git+https://github.com/a/b');
+      e.code = 'unsupported-spec';
+      throw e;
+    },
+  });
+  await server.listen();
+  t.after(() => server.close());
+  const c = await connect(socketPath, { token: TOKEN });
+  await c.hello();
+
+  c.write({ t: 'plugins', op: 'install', spec: 'git+https://github.com/a/b', requestId: 'builtin-2', id: 93 });
+  await c.next((f) => f.t === 'plugins' && f.op === 'install' && f.id === 93);
+  await new Promise((r) => setTimeout(r, 20));
+
+  c.write({ t: 'plugins', op: 'install-status', requestId: 'builtin-2', id: 94 });
+  const frame = await c.next((f) => f.t === 'plugins' && f.op === 'install-status' && f.id === 94);
+  assert.equal(frame.v.state, 'done');
+  assert.equal(frame.v.error, null, 'a refused spec is a ChangeResult failure, not a bridge error');
+  assert.equal(frame.v.result.changed, false);
+  assert.equal(frame.v.result.error.code, 'unsupported-spec');
+  assert.match(frame.v.result.error.diagnostic, /git 地址/);
+  assert.equal(frame.v.result.packageResult.kind, 'unsupported-spec');
+  c.close();
+});
+
+test('pnpm 可用时不碰内置安装器（桌面行为不变）', async (t) => {
+  let builtinCalls = 0;
+  const { socketPath, server } = makeServer(standardHandler({
+    'pluginManager.installBundle': async () => ok({ changed: true, application: 'applied', stage: 'install', target: 'p' }),
+  }), {
+    profileDir: '/tmp/dsh-fake-profile',
+    installPlugin: async () => { builtinCalls += 1; throw new Error('must not run'); },
+  });
+  await server.listen();
+  t.after(() => server.close());
+  const c = await connect(socketPath, { token: TOKEN });
+  await c.hello();
+
+  c.write({ t: 'plugins', op: 'install', spec: 'p', requestId: 'pnpm-ok', id: 95 });
+  await c.next((f) => f.t === 'plugins' && f.op === 'install' && f.id === 95);
+  await new Promise((r) => setTimeout(r, 20));
+  c.write({ t: 'plugins', op: 'install-status', requestId: 'pnpm-ok', id: 96 });
+  const frame = await c.next((f) => f.t === 'plugins' && f.op === 'install-status' && f.id === 96);
+  assert.equal(frame.v.result.application, 'applied');
+  assert.equal(builtinCalls, 0);
+  c.close();
+});
+
+test('内置安装期间 install-status 能看到 resolving → downloading 的阶段', async (t) => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { socketPath, server } = makeServer(standardHandler({
+    'pluginManager.installBundle': pnpmMissing,
+  }), {
+    profileDir: '/tmp/dsh-fake-profile',
+    installPlugin: async (spec, options) => {
+      options.onLog({ stage: 'resolving', name: spec });
+      await gate;
+      options.onLog({ stage: 'downloading', name: spec, version: '1.0.0', index: 0, total: 1 });
+      return {
+        root: { name: spec, version: '1.0.0' },
+        installed: [{ name: spec, version: '1.0.0', direct: true }],
+        warnings: [],
+      };
+    },
+  });
+  await server.listen();
+  t.after(() => server.close());
+  const c = await connect(socketPath, { token: TOKEN });
+  await c.hello();
+
+  c.write({ t: 'plugins', op: 'install', spec: 'dsh-plugin-stage', requestId: 'stage-1', id: 97 });
+  await c.next((f) => f.t === 'plugins' && f.op === 'install' && f.id === 97);
+
+  // 让 pnpm-missing 那一跳结算，内置安装器进入 resolving。
+  await new Promise((r) => setTimeout(r, 20));
+  c.write({ t: 'plugins', op: 'install-status', requestId: 'stage-1', id: 98 });
+  const running = await c.next((f) => f.t === 'plugins' && f.op === 'install-status' && f.id === 98);
+  assert.equal(running.v.state, 'running');
+  assert.equal(running.v.stage, 'resolving');
+
+  release();
+  await new Promise((r) => setTimeout(r, 20));
+  c.write({ t: 'plugins', op: 'install-status', requestId: 'stage-1', id: 99 });
+  const done = await c.next((f) => f.t === 'plugins' && f.op === 'install-status' && f.id === 99);
+  assert.equal(done.v.state, 'done');
+  c.close();
+});
+
+test('pnpm 成功但输出里恰好有 ENOENT/pnpm 时不重复安装', async (t) => {
+  let builtinCalls = 0;
+  const { socketPath, server } = makeServer(standardHandler({
+    // 真实场景：pnpm 装完了，但它的日志里带着某个可选依赖的 spawn 失败。
+    'pluginManager.installBundle': async () => ok({
+      changed: true,
+      application: 'applied',
+      stage: 'install',
+      target: 'p',
+      packageResult: {
+        exitCode: 0,
+        kind: 'unknown',
+        output: 'WARN optional dependency failed: spawn pnpm-shim ENOENT',
+      },
+    }),
+  }), {
+    profileDir: '/tmp/dsh-fake-profile',
+    installPlugin: async () => { builtinCalls += 1; throw new Error('must not run'); },
+  });
+  await server.listen();
+  t.after(() => server.close());
+  const c = await connect(socketPath, { token: TOKEN });
+  await c.hello();
+
+  c.write({ t: 'plugins', op: 'install', spec: 'p', requestId: 'pnpm-noisy', id: 100 });
+  await c.next((f) => f.t === 'plugins' && f.op === 'install' && f.id === 100);
+  await new Promise((r) => setTimeout(r, 20));
+  c.write({ t: 'plugins', op: 'install-status', requestId: 'pnpm-noisy', id: 101 });
+  const frame = await c.next((f) => f.t === 'plugins' && f.op === 'install-status' && f.id === 101);
+  assert.equal(frame.v.result.application, 'applied');
+  assert.equal(builtinCalls, 0, 'a successful pnpm run must not be replayed by the builtin installer');
+  c.close();
+});

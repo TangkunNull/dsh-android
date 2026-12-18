@@ -1,0 +1,6 @@
+{
+  "name": "dsh-plugin-caps-probe",
+  "version": "0.0.1",
+  "type": "module",
+  "exports": { "./client": "./lib/client.js" }
+}

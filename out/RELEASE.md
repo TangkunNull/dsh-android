@@ -7,6 +7,29 @@
 
 | 制品 | 体积 | versionCode | libnode | 下载 |
 |---|---|---|---|---|
+| `dsh-android-0.1.49-release.apk` | 80 MB | 45 | full（small-icu） | 本地待测（未发布） |
+| `dsh-android-0.1.48-release.apk` | 80 MB | 44 | full（small-icu） | 本地待测（未发布） |
+| `dsh-android-0.1.47-release.apk` | 80 MB | 43 | full（small-icu） | 本地待测（未发布） |
+| `dsh-android-0.1.46-release.apk` | 80 MB | 42 | full（small-icu） | 本地待测（未发布） |
+`dsh-android-0.1.45-release.apk` | 80 MB | 41 | full（small-icu） | 本地待测（未发布） |
+`dsh-android-0.1.44-release.apk` | 80 MB | 40 | full（small-icu） | 本地待测（未发布） |
+`dsh-android-0.1.43-release.apk` | 80 MB | 39 | full（small-icu） | 本地待测（未发布） |
+`dsh-android-0.1.42-release.apk` | 80 MB | 38 | full（small-icu） | 本地待测（未发布） |
+`dsh-android-0.1.41-release.apk` | 80 MB | 37 | full（small-icu） | 本地待测（未发布） |
+| `dsh-android-0.1.40-release.apk` | 80 MB | 36 | full（small-icu） | 本地待测（未发布） |
+`dsh-android-0.1.39-release.apk` | 80 MB | 35 | full（small-icu） | 本地待测（未发布） |
+`dsh-android-0.1.38-release.apk` | 80 MB | 34 | full（small-icu） | 本地待测（未发布） |
+`dsh-android-0.1.37-release.apk` | 80 MB | 33 | full（small-icu） | 本地待测（未发布） |
+`dsh-android-0.1.36-release.apk` | 79 MB | 32 | full（small-icu） | 本地待测（未发布） |
+`dsh-android-0.1.35-release.apk` | 79 MB | 31 | full（small-icu） | 本地待测（未发布） |
+`dsh-android-0.1.34-release.apk` | 79 MB | 30 | full（small-icu） | 本地待测（未发布） |
+`dsh-android-0.1.33-release.apk` | 79 MB | 29 | full（small-icu） | 本地待测（未发布） |
+`dsh-android-0.1.31-release.apk` | 79 MB | 27 | full（small-icu） | 本地待测（未发布） |
+| `dsh-android-0.1.30-release.apk` | 79 MB | 26 | full（small-icu） | 本地待测（未发布） |
+| `dsh-android-0.1.29-release.apk` | 78 MB | 25 | full（small-icu） | 本地待测（未发布） |
+| `dsh-android-0.1.27-release.apk` | 78 MB | 23 | full（small-icu） | 本地待测（未发布，运行时闭包不完整，勿用） |
+| `dsh-android-0.1.26-release.apk` | 73 MB | 22 | full（small-icu） | 本地待测（未发布） |
+| `dsh-android-0.1.25-release.apk` | 73 MB | 21 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.24-release.apk` | 73 MB | 20 | full（small-icu） | [Release v0.1.24](https://github.com/TangkunNull/dsh-android/releases/tag/v0.1.24) |
 | `dsh-probe-0.1.17-release.apk` | 54 MB | 13 | full（small-icu） | 本地产出（未发 Release） |
 
@@ -14,15 +37,40 @@
 探针版（`ai.dsh.probe`）：点「生成报告」，导出环境与启动日志，用于没有 adb 时定位问题。
 
 产物命名：主应用 `dsh-android-<版本>-release.apk`，探针 `dsh-probe-<版本>-release.apk`。
-两者 versionName / versionCode 始终对齐（0.1.24 / 20），避免"哪个包对应哪次修复"说不清。
+两者 versionName / versionCode 始终对齐（0.1.49 / 45），避免"哪个包对应哪次修复"说不清。
 0.1.18 起只重打主应用：改动在 Flutter / Kotlin 壳层与 host 桥，探针包无需重出。
-0.1.24 未改运行时，buildId 保持 `edbb393520aedf1f`（17698 文件），覆盖安装不重解包。
+运行时的 buildId 是 `4043708568b4420d`（18331 文件）——**这一版动了 `impl/src/`**
+（导航回传、几何回流），覆盖安装后首次启动会重解包一次（30~40 秒，属预期）。
 minSdk 28（Android 9+），arm64-v8a。
 
 ## 2. 台账
 
 | 文件 | 体积 | SHA-256 | versionCode | 运行时 buildId |
 |---|---|---|---|---|
+| `dsh-android-0.1.49-release.apk` | 80 MB | `9a55d1e078c9521e58623d9d363ac822b2b3844e23697ad0f1d74b0abbd742cc` | 45 | `8e35020d45bfccae`（未变） |
+| `dsh-android-0.1.48-release.apk` | 80 MB | `60e91de86ca20ee65f89d1e8a86fd7b9f453caf51de57e3ca70a2c1e52ef1da8` | 44 | `8e35020d45bfccae` |
+| `dsh-android-0.1.47-release.apk` | 80 MB | `6afab03f5f0594124ece7bcc09aaebc9d9d222fc402df0e2600e4e0f2d351118` | 43 | `625f3307131ef892`（未变） |
+| `dsh-android-0.1.46-release.apk` | 80 MB | `b4670a7413d43c8901142534fb351c3b8dd0694fb43566c24610a34fa3572399` | 42 | `625f3307131ef892` |
+| `dsh-android-0.1.45-release.apk` | 80 MB | `281723d5914364835a2f50f0baed3412bb5ec4c235b9bff2fa9ef85256b17f3e` | 41 | `afd90ef206797b9c` |
+| `dsh-android-0.1.44-release.apk` | 80 MB | `5c9c3f27f97b9407edd5fcc00bf836de42eeb7085a05bb04f9d56d3a690fd0b2` | 40 | `01cbf59d733263dc` |
+| `dsh-android-0.1.43-release.apk` | 80 MB | `f8584376c5bdcf5ec18c5fe0b9565e8ac1d1b7ec807dbfce5ad0b45090ebf451` | 39 | `4043708568b4420d`（未变） |
+| `dsh-android-0.1.42-release.apk` | 80 MB | `0c2367d93f77920e48f758d4457b0913b527a9efe824a3f7dad1601977f0619c` | 38 | `4043708568b4420d`（未变） |
+| `dsh-android-0.1.41-release.apk` | 80 MB | `62b10d6c9dd924355581344760d100f49c8d1a762a536db4eb9d1864fb910255` | 37 | `4043708568b4420d`（18331 文件） |
+| `dsh-android-0.1.40-release.apk` | 80 MB | `cc1f6fa3ab68bf6cb55f3b175783ebf2ac507824564538421d2a91f3b55b899d` | 36 | `7b3db7be7bad32bb` |
+| `dsh-android-0.1.39-release.apk` | 80 MB | `4bd2981bc0f3e653beedc1b255f9be3634972b334600e6fbd8449c29156570e6` | 35 | `87902de1aaabb20c` |
+| `dsh-android-0.1.38-release.apk` | 80 MB | `7be4427dcc536ac5ea932c8f1ca97af15f7d6d1f8c77c56599291affdc5fbcbf` | 34 | `471c61f1803b847f` |
+| `dsh-android-0.1.37-release.apk` | 80 MB | `0470ab66be08620cd2a97d34f1215f3a883704ac7e3f21713a0b24e9d809792d` | 33 | `74de401eacaeeab6` |
+| `dsh-android-0.1.36-release.apk` | 79 MB | `48c635ecb0635540e19305132c8b74eff31f89f0d5d0467d57d4fd70389e4258` | 32 | `118b71c72a7885a8`（18047+ 文件） |
+| `dsh-android-0.1.35-release.apk` | 79 MB | `9c202dd6c727b3ff1878492b48859c9217b88f011d19e04a20136b366d1eeb9b` | 31 | 见包内 runtime.json |
+| `dsh-android-0.1.34-release.apk` | 79 MB | `ef60eff30fb5081e1acf2e4c20a0c598c325d796a91b6af80d08d80d988f8dc6` | 30 | `fa5bfc870d4a5d98`（18047 文件） |
+| `dsh-android-0.1.33-release.apk` | 79 MB | `6eb4316bc4d99ca9931434acdc43b69dcb665d38e0bd536abd553080a6716cad` | 29 | `26f69585c6d36c4c`（18047 文件） |
+| `dsh-android-0.1.32-release.apk` | 79 MB | `a577e0fb6b1c6c61490662f2a08c9e9d3e2a11af80334d747d6b11a9385cca4c` | 28 | `3085a04b7e086766`（17943 文件） |
+| `dsh-android-0.1.31-release.apk` | 79 MB | `0966147def5551924eaa44a6080010310504db0df4320a0c96da5b76326afd89` | 27 | `3085a04b7e086766`（17943 文件，未重解包） |
+| `dsh-android-0.1.30-release.apk` | 79 MB | `3aed73cf1b3f3cca88180e8625d6d6d03b9bb3d45f6342e0d1c0ec8f79e34230` | 26 | `3085a04b7e086766`（17774 文件） |
+| `dsh-android-0.1.29-release.apk` | 78 MB | `237131830b826176aad49e7ff5e0aa36848c1fad14fc0dbf389a6e4d40f14fed` | 25 | `a9f2c267d40e808d`（17774 文件） |
+| `dsh-android-0.1.27-release.apk` | 78 MB | `254efca9fcfca9390cec48c43db2628f6115687447aabdd126b47bd4135112fd` | 23 | `a87c63610e157f72`（17710 文件） |
+| `dsh-android-0.1.26-release.apk` | 73 MB | `2f31aefe45c67aa9deb687f851eeeb4d2f8b85f7e02a2e68d50edb0e8ceb86fa` | 22 | `2944f33cca95ae26`（17710 文件） |
+| `dsh-android-0.1.25-release.apk` | 73 MB | `f11714901ad860ca67586fa746e049fa8c9650944c4d5f1dd21c9c009a3ca436` | 21 | `8dea81ae75f731d1`（17710 文件） |
 | `dsh-android-0.1.24-release.apk` | 73 MB | `be4caae99405ccf2c14f22255f28d24295b5f3b0212fd5c5e1f5f5f35eda2474` | 20 | `edbb393520aedf1f`（17698 文件） |
 | `dsh-android-0.1.23-release.apk` | 73 MB | `961f84fb6133029a3fbd877cdd1da458f653b9b9483f9bdfa95e78cf7bac54bb` | 19 | `edbb393520aedf1f`（17698 文件） |
 | `dsh-android-0.1.22-release.apk` | 73 MB | `ea05e2e08e472ef56e315c99fe7a1e282737e4f4bc68f42f8400a54aeeb26cbf` | 18 | `4ecb93f5e4566766`（**已损坏，勿装**：runtime 缺 react-reconciler，启动必失败） |
@@ -32,6 +80,283 @@ minSdk 28（Android 9+），arm64-v8a。
 | `dsh-android-0.1.18-release.apk` | 63 MB | `a9a710a5b938662a1771bff9528937c429604e5284e3629a0ca14af059381d3c` | 14 | `8100fb8ec3fc5af7`（16433 文件） |
 | `dsh-android-0.1.17-release.apk` | 63 MB | `c4069ec7ff8e77460d072d9aee95cdc3077601542308c235c4858457bf8ae9f0` | 13 | `8100fb8ec3fc5af7`（16433 文件） |
 | `dsh-probe-0.1.17-release.apk` | 54 MB | `1a966f74bca0fc70426f171ee50a612ab5c7a7ec763f930079a775c7f12c3cec` | 13 | `8100fb8ec3fc5af7`（16433 文件） |
+
+### 0.1.49 改了什么
+
+侧栏与对话页顶栏的响应式布局：
+
+| 形态 | 判定 | 表现 |
+|---|---|---|
+| 手机竖屏（宽 < 600） | 窄屏 | 对话页左上角是展开侧边栏图标（`keyboard_double_arrow_right`，不再是菜单图标），点开抽屉滑出 `SessionListScreen` |
+| 平板竖屏（宽 ≥ 600） | 宽屏 | 三栏，左侧栏常驻，自带 `keyboard_double_arrow_left` 收起键，收起成 rail 可再展开；不显示左上展开按钮 |
+| 横屏（手机/平板） | 宽屏 | 同平板竖屏 |
+
+对话页 AppBar 右侧新增三点菜单（`chat-more`，横竖屏都有）：归档会话 / 恢复会话（按当前归档状态切换，运行中归档需确认并带 `stopActivity`）、新建会话、设置。
+
+### 0.1.48 改了什么
+
+会话归档真接上（上一轮误判为「后端不提供」，实际是工作区控制器能力）。
+
+| 项 | 内容 |
+|---|---|
+| 桥 | 新增 `workspace-state`：走 `inproc.gateway.stream` 开 `workspace/follow`，读首帧 baseline 取 `archivedSessionIds` / `pinnedSessionIds`，读完即关流；5 秒超时、错误码明确 |
+| 归档/恢复 | `workspace/archiveSession` / `workspace/unarchiveSession`（`args.request.sessionId`），返回的完整集合整体替换本地 |
+| 交互 | 长按会话行 → 「归档」/「恢复」；运行中会话归档先确认再带 `stopActivity:true`；仅归档视图有显式「恢复」按钮；失败 Toast 不删行 |
+| 筛选 | 三项启用：全部 / 仅未归档（默认，对齐上游）/ 仅归档，按归档集合过滤 |
+| 已知 | 归档当前打开的会话时未联动关闭对话页（只更新列表）；「全部」下已归档行也显示恢复按钮 |
+
+### 0.1.47 改了什么
+
+| 项 | 内容 |
+|---|---|
+| 完整国际化数据（ICU） | 设为可选下载，不进 APK：设置 → 通用设置 → 完整国际化数据，一键从镜像取 `icudt78l.dat`（约 31 MB），校验后落 `filesDir/icu/`；启动时存在且校验通过才注入 `NODE_ICU_DATA`，坏文件回落 small-icu；可删除、可取消 |
+| 工作区目录选择 | 新建工作区走系统目录选择器：SAF treeId → 真实路径（`primary:` → `/storage/emulated/0`，支持 SD 卡卷），`canRead/canWrite` 校验；无法映射时提示换内部存储目录；取消静默 |
+| 工作区分组 | 用 `SessionSummary.cwd` 分组（组标题取目录名、null 归「未指定工作区」、组内保持当前排序、组间按最新排序、可折叠且折叠状态持久化）；单组不显示组头；组头不提供新建（当前工作区是全局的） |
+| 归档筛选 | 确认 `session/list` 无 archived 字段、`session/*` 无 archive 端点；菜单项禁用并写明「归档状态由桌面端维护，手机端不显示」，不自造本地标记 |
+
+### 0.1.46 改了什么
+
+| 项 | 内容 |
+|---|---|
+| 返回键 | 优先走插件自己的后退（新增 `webview/back` 命令，按 viewId 找到控制器调 goBack），插件 entries/index 与 WebView 同步；无控制器时退回原生 goBack |
+| 任务编辑 | 自动化任务卡片加「编辑」，复用新建表单预填，保存走 `schedule/edit`；提示按实际语义写（同一 durable 写入，不需重启） |
+
+### 0.1.45 改了什么
+
+两条线并行：表单能力补全 + 工具链收口。
+
+| 项 | 内容 |
+|---|---|
+| 表单 | `array<number>/<boolean>`、密钥「清除」（`unset`）、`dict`（含改名原子性：set 在前 unset 在后，一次 mutate）、判别式 union（切换只写判别字段，其他分支值保留）、`pattern` 实时校验、`if/then/else` 显隐 |
+| 安装器 | 同名多版本改为**嵌套安装**（`a/node_modules/b`）、去重、环依赖检测、`broken-package` 回滚 |
+| WebView | IR 增加 `navGen`：显式加载请求递增，刷新可重载；导航回传不改代数 |
+| ICU | 评估入档：`NODE_ICU_DATA` 在本二进制可用，但 full-icu 数据 +31 MB；现状 small-icu + 中文补丁 |
+
+### 0.1.44 改了什么
+
+设备端插件安装不再依赖 pnpm（运行时本来就没有 pnpm，安装一律 `pnpm-missing` 失败）。
+
+| 项 | 内容 |
+|---|---|
+| 安装器 | 新增 `src/installer/`：spec 解析 → npmmirror packument → semver 选版 → tarball 下载 + sha512 校验 → 自写 gunzip/untar（拦路径穿越与软链）→ 写入 profile node_modules 与 package.json |
+| 降级 | 桥先试 pnpm，命中 `pnpm-missing` 自动走内置安装器，阶段仍按现有 install-status 上报 |
+| 拒绝 | git/本地目录 spec、含 install/postinstall 或 gypfile 的包（不在手机上跑构建）、同名不同版本冲突 |
+| 实测 | 端到端装 `dsh-e2e-plugin@1.4.2` 成功，profile 依赖与 `plugins list` 均可见；安装器单测 18 条 |
+
+### 0.1.43 改了什么（#11）
+
+内置插件配置从只读改成可编辑。
+
+| 项 | 内容 |
+|---|---|
+| Schema 解析 | `describe.schema` 实际是 **schemastery 序列化信封**（`uid/refs/dict/inner/list`），不是标准 JSON Schema；解析器两种都吃 |
+| 表单 | string/enum/secret/number/boolean/array<string>/array<object>/object；union/oneOf/tuple 等无安全控件形态的显示原因而非猜测 |
+| 写回 | 草稿 diff → `ops`（set/unset，path 数组）+ `expectedRevision`；冲突不覆盖、给「重新加载」；成功提示「重启运行时后生效」 |
+| 密钥 | 永不回填；`secrets[].set` 决定提示；只有输入新值才发 set |
+| 平台 | 终端按平台取 `bash-sandbox`，`pwsh-sandbox` 折叠只读；网页搜索两个命名空间用切换器而不是「其他平台」 |
+
+### 0.1.42 改了什么
+
+右侧栏（`sidebar.right`）落地：插件右栏面板终于有挂载点。
+
+| 项 | 内容 |
+|---|---|
+| 宽屏 | 移植上游 `computeColumns`：右栏宽度按偏好 45%、被中栏最小 400 收住、夹在 [300, viewport×0.7]；放不下（<900 或中栏不够）不建列 |
+| 窄屏 | 聊天页顶部按钮打开全屏面板，输入框让位，返回键回对话 |
+| 数据 | 每个 tab **自带正文**（`sidebar.right.pane.tab` 的每条 entry），标题取 `sidebar.right.pane.tab.title`，缺标题退回正文首段文字；空壳条目（`{id:root,t:box}`）不占位 |
+| WebView | 右栏里的 `t:'webview'` 走既有渲染器，仍受 `plugins.webview.enabled` 控制；关闸不建实例 |
+
+### 0.1.41 改了什么
+
+网页视图的三条尾巴：导航回传、外挂节点几何、地址栏同步。
+
+| 项 | 内容 |
+|---|---|
+| 导航回传 | `t:'webview'` 节点带 `viewId`（宿主节点算出，跨导航稳定）与 `on:{load,navigate}` 两个事件位；原生 `WebViewClient` 在 `onPageStarted`/`onPageFinished`/`doUpdateVisitedHistory` 经 `ai.dsh/webview/<viewId>` 通道上报 `{url,canGoBack,canGoForward,title,phase}`，Dart 转成 `slots-event` 送回 Node |
+| 插件契约 | 插件的 `canGoBack` **不读元素字段**，读自己的 `BrowserNavigation`（`client.js:690`：`status !== 'unknown' && index > 0`）。宿主不写这个布尔，而是把观察到的地址喂回插件自己的 `loadUrl`（`createBrowserControllers().loadUrl(tabId,url)`），entries 因此增长、`canGoBack` 自己变 true |
+| 不重复 load | 同一地址的重复上报**不补 load**：插件状态机对"同一份文档又来一次 load"的语义是 known → unknown（`client.js:781`），照补会把刚拿到的状态打成未知 |
+| 重渲染 | 事件处理完强制重渲染该条目再导出（宿主的 `useX(key)` 只读快照、不订阅），`slots-patch` 推给 Flutter 替换那一条 |
+| 几何回流 | 导出阶段对 `__fromDom` 子树跑一次 `layoutIR`（yoga），结果盖在 `__rect` 上；`getBoundingClientRect()` 读最近一次结果，没量过回 0 且 `__measured=false`；替换元素（iframe/webview/canvas/video）按 HTML 规范补 300×150 默认尺寸 |
+| 地址栏 | 值来自插件 store（`useBrowserDraft(target?.url, addressRevision)`），导航后随重渲染更新；手输提交走插件的 `loadUrl`，宿主只把 IR 的新地址用 `navigate` 命令送进 WebView（历史相邻则 `goBack`/`goForward`，不是重新加载） |
+| 已知 | 插件工具栏的「刷新」只重建它自己的 iframe，不会真的让 WebView 重新加载（IR 里地址没变，Dart 侧无从区分"刷新"与"重复上报"）；网页视图面板在 App 里仍没有挂载点（`sidebar.right` 右栏未实现），这一层只能在插件预览/导出的 IR 上验 |
+
+### 0.1.40 改了什么
+
+DOM↔IR 桥 + 标签页宿主：`sidebar-browser` 从 1 节点 / 253 B 变成 22 节点 / 7046 B，有内容 38→39。
+
+| 项 | 内容 |
+|---|---|
+| 桥 | 新建 `src/dom-bridge.mjs`：`getElementById` 在 shim 树找不到时按 `props.id` 找 IR 节点并装结构门面；`appendChild/insertBefore/removeChild/append/prepend` 把 shim 子树转成 IR（保留 class/style/文本/深子树），顺序与移动语义照 DOM |
+| 标签页宿主 | `rightPaneTabDefaults(entry)`：tab.id = entry 注册 key、title 取插件 locale（解析不出给空串，不泄露 key）、navigation.params.url、bindCommands 返回清理函数、不 abort 的 signal |
+| 开关 | 关：`t:'iframe'` + `frameError:'zero_webview'`；开：`t:'webview'` + url。`webview` 计数关 0 / 开 1 |
+| 已知 | 页面内导航不回传（`addEventListener` 仍空实现，桥只补发一次 load），前进/后退恒禁用；外挂节点无布局回流，`getBoundingClientRect` 为 0 |
+
+### 0.1.39 改了什么
+
+内置可选插件 `dsh-android-webview`：默认关闭，核心界面不使用 WebView。
+
+| 项 | 内容 |
+|---|---|
+| 插件 | `@dsh-android/webview`：profile insert + `src/webview/{plugin,policy}.mjs`；`ctx.provide('webview', …)` |
+| 开关 | `settings.json` 的 `plugins.webview.enabled`（默认 false），插件页「网页视图」一项；Node 读文件、Dart 读同一键，关闭时不产生 `t:'webview'` 节点、不创建实例 |
+| 序列化 | 开：`iframe src=http(s)` → `t:'webview'` + url；关：保持「零 WebView」占位；非 http(s)/坏地址 → 明确错误节点 |
+| WebView | 仅 http(s)、JS 与 DOM Storage 开、混合内容 NEVER_ALLOW、禁 file/content 访问、无 `addJavascriptInterface`、Safe Browsing 开；错误页与重试 |
+| 已知 | sidebar-browser 仍是空：它的 iframe 是 `document.createElement` 命令式创建 + 需要标签页宿主，不是开关问题；需 DOM↔IR 桥，下一轮 |
+
+### 0.1.38 改了什么（#15 第二阶段）
+
+包内渲染错误 **90 → 0**（271 条 entry，节点数 944 → 1513）。
+
+| 项 | 内容 |
+|---|---|
+| 机制级 | `toolview` 的 toolName 按 entry 注册 key 逐条给（39 条 `startsWith` 一次修掉）；`useFactorySlot` 绑定宿主 props；`renderSlot` 支持 keyed 分发；refdom 补 `toggleAttribute/cloneNode/append`；loader 支持 `require.async` 分包；会话 ctx 补 `inject` |
+| 空态 | chat 的 `kind:'unresolved'`、documentpreview 的 `content:{kind:'text'}`、workspace 的 `target.kind:null`、`blocks/root` 空结构、`useChat/useWorkspaces` 空 store |
+| 跳过 | 10 条不渲染，每条带归类（`owner-data:` / `platform:`）并有测试钉住，防止用「跳过」当消错手段 |
+| 扫描器 | 新增 `--errors` 模式：按包聚合错误、属性倒排、跳过账单 |
+
+### 0.1.37 改了什么（#15 收尾）
+
+插件 UI 渲染错误清零、有内容 **20 → 38**（60 装载 / 55 有插槽 / render-error 0）。
+
+| 项 | 内容 |
+|---|---|
+| 空态形状 | action-cards 的 block 读数器、user-questions 的 pending 批次、workflow-run/chat 的二层 data、trajectory 空快照（抄上游常量）、file-drag 的 failure=null |
+| 注册面 | `ctx.remoteAccess.{whenAccess,whenResourceAccess,source,follow}`（驱动生成器，本机直连恒放行）、`uiWorkspace.listDirectory/createDirectory/pickDirectory`（真 fs + 三道越权闸） |
+| 幽灵卡 | 执行 `entry.select(context)`：插件不认领就跳过，不再硬画带 TypeError 的空壳（approval/subagent 各 −1 节点） |
+| 定时器 | 插件回调包 try/catch（浏览器语义）+ ref 版定时器，修掉 12 条 `latestOnDone.current is not a function` |
+| directory-picker-browse | 不再强开对话框（`open:false`），真实空态 |
+
+剩余：缺真实数据 14 个、平台不可能 4 个（WebView/DOM/SAF/react-dom 容器）、无客户端界面 4 个。
+
+### 0.1.36 改了什么（#15 第二批）
+
+插件 UI 有内容数 **13 → 20**（60 装载 / 35 有插槽），已通过的 13 个无回退。
+
+| 项 | 内容 |
+|---|---|
+| uiSession.pendingInteraction | 真实现（register/remove 幂等、precedence 大者优先、cancelAll、跨会话投影）→ approval 从 0B 到 2063B，user-questions 可注册 |
+| 插槽契约 | 新增 `slot-contract.mjs`：注入源必须是真观察源且快照非 null 才覆盖宿主空态，避免「坏源把好内容盖掉」 |
+| 空态表 | toolview 的 `block/data`、composer overlay 的 `popup`、`useJobs/useTabInfo/useResource` 形状 → cordis 168→7046B、deliverables/plan/subagent 有真实卡片 |
+| 文案 | 每条 entry 的 `t` 绑到自身 locale，`"row.title"` 变中文（字节略降但节点数不变） |
+
+### 0.1.35 改了什么（#15 第一批）
+
+| 能力 | 处理 |
+|---|---|
+| clipboard | 真实现：`ctx.clipboard.readText/writeText`，走宿主↔界面反向请求总线（`host.request` 帧），界面侧 512KB 截断 |
+| workspaceFiles | 真实现：`list/read/stat`，根为 `DSH_WORKSPACE_ROOT`，realpath 防穿越，只读 |
+| uiSession / uiWorkspace | 只读上下文（会话 id 来自握手），取不到给 null，不给假对象 |
+| contenteditable | IR `input` 支持 `onInput`（150ms 防抖），Dart 侧可编辑并回传 |
+| drag | IR 支持 `onDragStart/Over/Drop/End`，载荷 `{fromIndex,toIndex,dataTransfer:null}`（不伪造 DOM DragEvent） |
+| iframe | 零 WebView 策略，**不支持**；渲染明确占位（含来源域名与原因），不再空白 |
+| officeToPdf | 不支持，明确提示替代方案 |
+
+### 0.1.34 改了什么
+
+| 项 | 内容 |
+|---|---|
+| 设置项收敛 | 通用设置只保留「权限」，快捷键与会话日志上传两行移除 |
+| 权限模式 | 真读真写：`permissionPresets/catalog` 取部署的三档（仅可查看 / 工作区内修改 / 完全权限），写 `settings.mutate`（ns `permission`，`defaultPreset`，带 `expectedRevision`，冲突重读重试一次）；「新会话生效」写明 |
+| 时区 | 原生 `timezone` 通道返回 `TimeZone.getDefault().id`；定时任务支持 定点/每天/每周/cron（周几 ISO、cron 五段本地校验），拿不到时区时降级只留延时/间隔 |
+| 手动排序 | 可拖动排序，顺序存 `sessions.manualOrder`，blank 新会话插最前，可恢复默认（写空数组） |
+| 工作区分组 / 归档筛选 | 按真实字段判断可用性：`session/list` 不返回 workspace 与 archived，菜单项禁用并写明原因，字段一出现自动启用 |
+| 中文输入 | 内置 `PhoneImeService`：非 ASCII 文本走 shell 切 IME → 广播 base64 提交 → finally 恢复原输入法 |
+| 悬浮条 | `PhoneOverlay`（TYPE_APPLICATION_OVERLAY）：操作时顶部胶囊显示当前动作，可拖动、3 分钟无操作自动隐藏、停止按钮；需要悬浮窗权限，无权限给引导 |
+
+### 0.1.33 改了什么
+
+| 项 | 内容 |
+|---|---|
+| 自动化任务（#8） | `schedule` 服务挂进 profile；任务页从说明页改成真列表（列表/启停/删除/历史）；新建支持「延时 N 秒」「固定间隔」，写路径实测落库 |
+| 插件市场（#9） | `pluginMarket` 服务挂进 profile；新页面：索引配置、搜索、条目详情、安装复用现有流程；`listIndexes`/`setIndexes` 实测可用 |
+| 插件详情（#10） | 版本列表、可更新提示与 `updateBundle`、按组件 `setPluginEnabled`、README 详情 |
+| 运行时 | 新增 `dsh-schedule` / `dsh-plugin-market` / `dsh-plugin-market-index` / `minisearch` 等，闭包 497 包；buildId `26f69585c6d36c4c`（首次启动重解包） |
+
+### 0.1.31 改了什么
+
+DeepSeek 账号登录（浏览器授权，零 WebView）。密码不经过 App，凭证只存本机。
+
+| 项 | 之前 | 现在 |
+|---|---|---|
+| 账号分区 · 未登录 | 头像占位 + 「未登录」+ 一句「下一轮接入」 | 头像占位 + 「未登录」+ 「登录 DeepSeek 账号」（主操作）+ 「使用 API Key」 |
+| 登录链路 | 无 | `account/startSignIn` → 1 秒轮询 `account/getState`（最长 3 分钟，可取消）→ 拿到 `attempt.authorizeUrl` 就交给系统浏览器（`ACTION_VIEW`） |
+| 账号分区 · 已登录 | 无 | 用户名 / 头像（有 URL 就加载，否则首字母）/ 赠金余额 / 充值余额（`getBalance`）/ 充值（`links.topUpUrl`）/ 更多账号信息（`links.usageUrl`） |
+| 失败与超时 | 无 | 「登录已取消」/「登录超时，请重试」/ 平台错误码（`network` 等给中文原因，未知码原样显示）；都调 `cancelSignIn` 收尾 |
+| 退出登录 | 禁用行 | 二次确认后调 `account/signOut`，回到未登录态（只删本机凭证，不动 API Key） |
+| 原生 | — | `ai.dsh/host` 新增 `openUrl`：`ACTION_VIEW`，只放行 http/https，失败回可读错误（`open-url`） |
+| 「模型 → DeepSeek 账号」 | 固定写「未登录」 | 镜像账号真值（已登录 / 未登录），不再自相矛盾 |
+
+**只能真机验**：`startSignIn` 之后的授权 URL 什么时候出现取决于平台出网（沙箱里被限，
+一直停在 `initializing`），所以「浏览器真的弹出来、回调真的落到 7020、凭证真的落盘」
+这三步本机无法验证；测试只覆盖到「发出什么 RPC、收到什么之后画了什么」。
+
+已知限制：
+
+* 登录态只在本机：换设备要重新授权（这是账号平台的设计，不是本 App 的取舍）。
+* 余额要联网现取；离线时显示「暂时读不到」，不显示旧的 `¥0.00`。
+* 账号额度是否用于模型调用，取决于运行时侧 `dsh-llm-deepseek-account` 的配置，
+  本版只做「登录 + 看余额」，没有改模型路由。
+
+### 0.1.30 改了什么
+
+| 项 | 之前 | 现在 |
+|---|---|---|
+| 截图方式 · 每次录屏授权 | 标「下一轮接入」，只存值 | 真接 MediaProjection：每次截图弹系统授权框，抓一帧即释放 |
+| 截图方式 · 保持录屏授权 | 同上 | 授权一次保持到手动停止；设置页显示授权状态与「立即授权 / 停止授权」 |
+| 确认方式 | 只记录档位不生效 | 中断审批真接运行时 approval 服务：每次/本会话一次/始终三档；拒绝返回 `phone-approval-denied` |
+| 受保护应用名单 | 只有默认名单无入口 | 手机助手页可查看、添加、移除 |
+| 让 Agent 帮我创建预设模式 | 只弹说明 | 跳到新会话并预填提示词 |
+| 创建你的插件 | toast「桌面端完成」 | 跳到新会话并预填提示词 |
+
+### 0.1.29 改了什么
+
+修复 0.1.27 的「连不上运行时」：runtime.zip 的宿主闭包少了 20 余个包（`@deepseek-ai/cordis-plugin-group`、`dsh-attachment`、`dsh-jobs`、`dsh-shell`、`dsh-fs`、`dsh-compaction`、`dsh-spill`、`dsh-llm-deepseek`、`eventsource-parser` 等），`harness.js` 启动 dsh 时第一个 import 就崩，网关永远起不来，表现为侧栏 `[sessions] fetch failed`、插件页 `[plugin-manager] fetch failed`。
+
+| 项 | 内容 |
+|---|---|
+| 闭包 | 合并完整的 `@deepseek-ai` 安装树（332 包）+ 第三方依赖；本机实跑 `harness.js` 达到 `gateway attached`、142 插件 / 141 active |
+| 打包闸门 | 新增「真启动一次」闸门：解 zip → 按设备环境起 `harness.js` → 25 秒内必须出现 `gateway attached`、无 `dsh boot failed` / `ERR_MODULE_NOT_FOUND`、`active > 0`，否则打包失败。反向验证：删掉 `cordis-plugin-group` 后闸门红并打印缺失包名 |
+| 模型提供商 | 「第三方模型提供商」变成真实列表（DeepSeek 官方 / OpenAI / Anthropic / 自定义），选中预填 BASE URL 与模型；「自定义模型 API」直接滚到本机接入点表单；删除「下一轮接入」占位弹窗；校验（http(s)、模型名、API Key 必填）行内报错；保存提示「重启运行时后生效」 |
+| 手机助手 | 确认 `phone-control` 为 active，14 个 phone/virtual 工具已注册（`pending: 2` 是上游目录选择器与文件引用，android profile 设计内不挂） |
+
+### 0.1.27 改了什么
+
+「手机助手」加入虚拟屏小窗（像 mika 那样把别的应用放进对话里操作）：
+
+| 项 | 内容 |
+|---|---|
+| shell 通道 | Shizuku（UserService，13.x 无 `newProcess`）优先；无线调试（`libadb-android` 2.2.2 配对 + 连接）次之；都没有时工具返回 `phone-shell-unavailable` |
+| 虚拟屏 | `DisplayManager` 先尝试 PUBLIC 屏，失败回退私有屏；`ImageReader` 单通路同时喂界面与截图；启动应用走 `am start --display`，API ≤29 可回退 `setLaunchDisplayId` |
+| 输入 | `input --display <id> tap/swipe/keyevent/text`，文本限可见 ASCII（中文明确不支持） |
+| 界面 | 手机助手 →「虚拟屏」：选应用打开小窗，PlatformView 内原生渲染（画面不过 Flutter 通道），点按/滑动按比例换算 |
+| Agent 工具 | `virtual_open / virtual_close / virtual_screen / virtual_tap / virtual_swipe / virtual_text / virtual_key` |
+| 受保护应用 | 拒绝把小窗开到名单内的应用 |
+
+构建修复：`libadb-android 3.1.1` 会让当前 D8 抛 NPE，降到 2.2.2；Kotlin 1.7.10 → 1.9.24（libadb/spake2 的 metadata 需要）。
+
+### 0.1.26 改了什么
+
+| 项 | 内容 |
+|---|---|
+| 首启权限引导 | 首次进入主界面后展示四项：通知（API 33+ 走运行时授权，28–32 跳应用通知设置）、无障碍（手机助手）、忽略电池优化（已允许则显示「已允许」）、后台运行说明（不可跳）。每项点击直接跳系统页，返回后自动刷新状态；`settings.json` 记 `onboarding.permissionsDone`，设置 → 通用设置 → 权限 可随时重看 |
+| 手机操控 → 手机助手 | 全部展示文案改名（页面、设置分区、插件页内置项、无障碍服务标签「DSH 手机助手」、无障碍说明、运行时错误提示）；类名/键名/文件路径/通道方法保持不变 |
+| 开启即跳无障碍 | 打开总开关后若无障碍未授权，立即跳系统无障碍页；进入页面时若已开但未授权也只跳一次；跳转失败回退到应用详情页并显示原因 |
+| 通知权限时序 | 首装不再在 `onCreate` 弹授权框（交给引导页），老用户升级仍按原逻辑请求 |
+
+### 0.1.25 改了什么
+
+内置「手机操控」插件 v1（零 WebView，无障碍自动提权）：
+
+| 项 | 内容 |
+|---|---|
+| 无障碍服务 | `PhoneAccessibilityService`：读窗口节点（上限 2000 节点 / 深度 50）、手势点按滑动、`ACTION_SET_TEXT`、全局动作、API 30+ 无障碍截图；`isAccessibilityTool=false` |
+| 本地工具服务 | `127.0.0.1` 随机端口 + 每次启动随机 token，端点写 `filesDir/phone.endpoint.json`（0600）；401 不区分「没带/带错」 |
+| Agent 工具 | `phone_screen / phone_tap / phone_swipe / phone_text / phone_key / phone_screenshot / phone_open_app / phone_apps`，描述里写明先读屏、坐标基准、密码验证码支付系统设置不代做 |
+| 隐私 | 银行卡 13-19 位、身份证 18 位、手机号 11 位在读屏结果里打码（保留前后各 4）；受保护应用名单默认含系统设置与主要银行/支付包，派发前二次拦截 |
+| 设置 | 新增「手机操控」分区：总开关、无障碍状态与跳转、通知权限、截图模式（无障碍 / 每次录屏 / 保持录屏）、确认方式（每次 / 本任务 / 始终）、安全说明 |
+| 打包闸门 | 新增 `dsh-scope` 依赖（上游 `dsh-tools` 漏声明），运行期 49 个入口真实 import 全通过 |
+
+未做：MediaProjection 两种截图模式只存值（返回 `phone-screenshot-mode-pending`）、中断式审批、悬浮条、受保护名单 UI。
 
 ### 0.1.24 改了什么
 

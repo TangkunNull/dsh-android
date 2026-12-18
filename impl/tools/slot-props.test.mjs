@@ -110,10 +110,19 @@ test('每个 hook 的默认值都是稳定引用（useSyncExternalStore 按引�
 
 test('defaultFor：点名 → 复数 → undefined 三级', () => {
   assert.deepEqual(defaultFor('useTabs'), []);
-  // useSessions 是 store 形状（`useSessions((state) => …)`），所以走 SHAPES 的
-  // undefined，而不是复数规则的空数组 —— 这一条正是"三级判定"的边界。
-  assert.equal(defaultFor('useSessions'), undefined);
-  assert.deepEqual(defaultFor('useJobs'), []);
+  // useSessions 是**对象**快照（`useSessions((state) => state.byId[id])`），
+  // 所以必须被 SHAPES 点名成 store 形状 —— 复数规则会给 []，而 `[].byId` 是
+  // undefined。形状逐字取自上游 `sessions.list` 的初始值。
+  assert.deepEqual(defaultFor('useSessions'), {
+    ids: [], byId: {}, current: undefined, phase: 'ready',
+    subagentsByParent: {}, currentAddress: undefined, projectionsBySession: {},
+  });
+  // useJobs 名字像复数，但上游读的是**对象**快照：
+  //   `useJobs((state) => state.rows[sessionId])`（jobs/lib/client.js:324）
+  // 给 [] 会让 `[].rows['dev']` 抛 "reading 'dev' of undefined"。
+  // 所以它必须被 SHAPES 点名，排在复数规则前面。
+  assert.deepEqual(defaultFor('useJobs'), { rows: {}, observed: {}, byId: {} });
+  assert.deepEqual(defaultFor('usePlans'), [], 'usePlans 没有点名的证据，仍走复数规则');
   assert.equal(defaultFor('useProjection'), undefined);
   assert.equal(defaultFor('useSomethingOpaque'), undefined);
   // -us / -is 结尾是单数，不能被复数规则误判
