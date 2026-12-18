@@ -99,6 +99,7 @@ runtime.zip: runtime.json(buildId/files) + harness.js + node/host/ + node_module
 export PATH=/path/to/node24/bin:$PATH   # dump 需要 Node 24
 node impl/tools/pack-runtime.mjs --report                  # 先看数字，不写盘
 node impl/tools/pack-runtime.mjs --verify                  # 构建 + 解压 + 起一次 profile
+node impl/tools/pack-runtime.mjs --gate-boot               # 只对现有 zip 真起一次 harness.js
 node impl/tools/sync-harness-assets.mjs --check            # src/host 与 runtime-src/ 不漂移
 node impl/tools/sync-plugin.mjs --check                    # sandbox 插件 vendor 没过期
 
@@ -118,6 +119,20 @@ APK 里装的是上一版装配。`flutter` 分支会在构建前跑 `--check` �
 `--verify` 会真的起一遍 profile，输出
 `SERVICES typertGateway=ok connection=ok fs=ok shell=ok sandbox=MISSING`
 （`sandbox=MISSING` 是默认 `none` 组合的预期结果，不是失败）。
+
+## 4.1 两道打包闸门
+
+`pack-runtime.mjs` 在写完 zip 之后**读回那份 zip**（不是内存里的 entries）过两道闸门，
+任一红即非零退出：
+
+| 闸门 | 验什么 | 拦住的真事故 |
+|---|---|---|
+| `gateRuntimeImports()` | `node/` 下每个 `.mjs` 单独 `import()` 一次 | 0.1.22：入口顶层 `import 'react-reconciler'`，包里没有 |
+| `gateRuntimeBoot()` | 解包 → 摆出设备布局 → 用 node ≥ 22.19 **真起一次 `harness.js`** → 25 s 内必须出现 `gateway attached`，且无 `dsh boot failed` / `ERR_MODULE_NOT_FOUND` / `active: 0` | 0.1.27：宿主闭包少了 20 来个包，每个 `.mjs` 单文件都绿，dsh 本体第一行就崩 |
+
+启动闸门默认在每次打包时跑（约 2 s，真挂死才吃满 25 s）；构建机没有 ≥ 22.19 的 node 时
+会**跳过并在报告里写原因**（`bootGate.skipped/reason`），不会假装通过。逃生口是
+`--skip-boot-gate`，它会在报告里留下 `skipped: true` 的痕迹。
 
 ## 5. APK 组成
 
@@ -161,9 +176,15 @@ Android 15 起部分设备用 16 KB 内核页，要求 `.so` 的 `LOAD` 段按 `
 升级到 Flutter 3.24+ 后把 `SplashActivity.ENGINE_SUPPORTS_16K_PAGES` 置 `true` 并把这段折叠回
 `MainActivity`；先验证 `readelf -lW libflutter.so` 是 `0x4000`。
 
-## 7. 发布流程：提交即发 Release
+## 7. 提交与发布流程
 
-每次把 APK 推到仓库，**同一个操作里必须建 GitHub Release**——不要留下「代码推了但用户没处下载」的状态。
+**每次改完代码都要提交 Git 并推送 main**；**不要自动发 Release**。
+
+```bash
+git add -A && git commit -m "<版本/主题>：<一句话改了什么>" && git push origin main
+```
+
+Release 只在维护者明确要求（或确认测试通过并发话）时执行：
 
 ```bash
 git tag v0.1.x && git push origin main --tags
@@ -173,8 +194,11 @@ gh release create v0.1.x /workspace/dsh-android-0.1.x-release.apk \
 
 硬规则：
 
-- tag 与 `pubspec.yaml` 的版本一致（`v` 前缀）；Release 附主应用 APK，探针包有重出才附
+- 代码改完（含测试通过、包打好）就 commit + push，不要攒着等发版；提交信息写清本版改了什么
+- 每次改完先跑 `flutter test --no-version-check`、`node --test tools/*.test.mjs`、`flutter analyze --no-version-check` 干净再提交
+- **不自动建 tag / Release**——只有维护者明确说「发 Release」才建；本地出的 APK 交给维护者真机测试
+- 要发时：tag 与 `pubspec.yaml` 的版本一致（`v` 前缀）；Release 附主应用 APK，探针包有重出才附
 - notes 至少写：本版修了什么（对照 `out/RELEASE.md` 的「改了什么」表）、buildId 是否变化（变了要提醒首次启动会重解包）、已知限制
 - **坏包不发 Release**：已知启动失败的版本，台账里标「勿装」，只留档不发布
-- 只改 Flutter / Kotlin 壳层、runtime 未动的版本，buildId 不变，notes 里写明，否则用户以外每次都要重解包
+- 只改 Flutter / Kotlin 壳层、runtime 未动的版本，buildId 不变，notes 里写明
 - 发完把下载链接回填到 `out/RELEASE.md` 的台账表

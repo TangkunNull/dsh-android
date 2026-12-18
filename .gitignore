@@ -31,3 +31,6 @@ impl/android/build/
 
 # 本机 agent 约定：个人工作文件，只在本机生效，不入库
 /AGENTS.md
+
+# 根目录遗留的 APK 构建产物不要入库
+/*.apk

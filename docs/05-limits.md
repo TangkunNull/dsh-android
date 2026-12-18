@@ -43,7 +43,7 @@
 | 能力 | 原因 | 证据 |
 |---|---|---|
 | video / audio | 没有解码器：Android 的 `MediaPlayer` 要过 platform view，而 `<video src>` 的来源（插件包内文件、blob URL）在零 WebView 下还没有统一的取法。7 + 3 个插件命中 | `evidence/P3-插件兼容矩阵.md` |
-| 外链 iframe（`src` 指向 URL / blob） | 本质是嵌入浏览器，零 WebView 下无替代物；srcdoc 已做（§11），`core-demo` 的 PDF 预览走的就是这条 | `evidence/iframe-usage.md`：`src: url` 两处 |
+| 外链 iframe（`src` 指向 URL / blob） | **默认**不加载（零 WebView 是默认策略）；打开内置插件「网页视图」后由原生 WebView 承载，只允许 http/https，导航事件（`onPageStarted` / `onPageFinished` / `doUpdateVisitedHistory`）回传给插件，地址栏与前进/后退由插件自己的历史驱动。仍然不回读页面内容、不注册 JS 桥。srcdoc 一直可用（§11） | `evidence/iframe-usage.md`；`impl/src/webview/policy.mjs`、`impl/src/dom-bridge.mjs`、`DshWebViewPlatformView.kt` |
 | WebGL | `getContext('webgl')` 返回 `null`，插件走自身降级；仅 2–4 个命中，45–60 人天 | 同上 |
 | x86_64 / armv7 | 只打包 arm64；装模拟器会 `System.loadLibrary` 失败（有意） | `abiFilters` |
 | 16 KB 页内核设备 | Flutter 3.0.0 的 `libflutter.so` 是 4 KB 段对齐，这类内核拒绝映射 | `readelf -lW` 显示 `Align 0x1000`；`SplashActivity` 在进入 Flutter 前拦下并给出说明，不是闪退 |
@@ -108,6 +108,73 @@
 
 仍然需要 full-icu 的场景（自编，APK +25 MB，见 `deliverables/libnode-rebuild/README.md` B 路径）：
 中文拼音排序、严格 CLDR 货币格式、非中文 locale 的界面。
+
+#### ICU 完整性评估（2026-12-09）：能不能用外部 dat 补全？
+
+只做评估，**没有改构建**。结论先说：当前是 **small-icu**（不是 none），而且
+`NODE_ICU_DATA` 这条路在这份二进制上**是通的** —— 但代价是 APK +约 31 MB 且
+版本必须逐字对齐，一旦不匹配进程直接起不来。
+
+**① 现状判定：small-icu，ICU 78.3，小端**
+
+| 判据 | 证据 |
+|---|---|
+| 不是 `none` | `Intl` 全局存在、`\p{...}` 可用；`nm -D libnode.so \| grep -c icu` 有 12k+ 条字符串；`u_init_78` / `udata_setCommonData_78` 都是导出符号 |
+| 是 **small-icu** | 二进制里嵌着构建期 `config.gypi` 的副本，其中 `"icu_small": true`、`"icu_data_in": "../../deps/icu-tmp/icudt78l.dat"` |
+| 数据是**裁剪过的 en+root** | `readelf -sW` 里 `icusmdt78_dat` = `0x3b9188`（3,726 KiB）—— 这个符号名只有在 `NODE_HAVE_SMALL_ICU` 下才会被引用（`src/node_i18n.cc` 的 `SMALL_ICUDATA_ENTRY_POINT` 宏），它就是被打进 `.rodata` 的 en+root 数据表 |
+| 完整数据**没有**内嵌 | `icudt78_dat` 只有 **64 字节**，是 ICU 的 stubdata（空壳）。也就是说二进制里没有一张完整数据表可以被"顺便"用到 |
+| 数据文件名 | ICU 78.3 + 小端 → `icudt78l.dat`；二进制里的错误文案逐字写着 `contains icudt78l.dat` |
+
+**② 外部 dat（`u_setCommonData` / `NODE_ICU_DATA`）在这份构建上有效**
+
+`src/node.cc`（24.x，`InitializeOncePerProcess`）与 `src/node_i18n.cc` 的
+`InitializeICUDirectory()` 是这条路的全部逻辑：
+
+```c
+// src/node_i18n.cc:573
+bool InitializeICUDirectory(const std::string& path) {
+  if (path.empty()) {
+    udata_setCommonData(&SMALL_ICUDATA_ENTRY_POINT, &status);  // 用内嵌的 en+root
+  } else {
+    u_setDataDirectory(path.c_str());   // 只设目录，**不**注册内嵌数据
+    u_init(&status);                    // 从 <dir>/icudt78l.dat 加载
+  }
+  return status == U_ZERO_ERROR;
+}
+```
+
+- 环境变量的读取点：`src/node.cc:874` `credentials::SafeGetenv("NODE_ICU_DATA", …)`
+  → 优先级低于 `--icu-data-dir`，高于"用内嵌数据"。
+- 二进制作证：`NODE_ICU_DATA`、`--icu-data-dir`、`u_setDataDirectory_78`、
+  `udata_setCommonData_78` 四个字符串/符号**都在** `libnode.so` 里，说明这个分支
+  被编进去了（不是被 `#ifdef` 掉的那种）。
+- 为什么内嵌数据不会"抢先"：small-icu 的内嵌数据走的是**另一个**入口
+  （`icusmdt78_dat`），而不是 ICU 的 `U_ICUDATA_ENTRY_POINT`（那个是 64 字节
+  stub）。所以给了目录之后，small 数据根本没被注册，ICU 只能去文件里找。
+- **硬失败**：`u_init()` 出错时 node 会 `errors->push_back("could not initialize
+  ICU …")` 并以 **9** 退出。我们是 JNI 调 `node::Start`，等于**整个运行时起不来**
+  —— 所以外部 dat 必须先校验版本再设环境变量，不能"试了再说"。
+
+🟡 未验证的部分：真拿一份 `icudt78l.dat` 跑一次 `Intl.Collator('zh')`。要跑通得先
+有那份 31 MB 数据文件（见下表"取数"一行），本轮没有下载，也没有改构建。
+
+**③ 三条路的成本与收益**
+
+| 路 | 成本 | 收益 | 风险 |
+|---|---|---|---|
+| ① 外部 dat（`NODE_ICU_DATA`） | 取数：ICU 78.3 的 data-bin（解出 `icudt78l.dat` 约 31 MB）；分发：塞进 APK（+31 MB）或首次启动下载（要网络 + 校验）；接线：`HarnessService` 只在文件头版本匹配时设环境变量；防护：读 dat 头（`UDataInfo` 的 version 必须 78.3）不匹配就当没设 | 全 CLDR：拼音排序、严格货币、`RelativeTimeFormat`/`ListFormat`、全部 locale；**不用重编 libnode**，可随时开关 | 版本漂移（换 libnode → ICU 版本变 → dat 必须同步换，否则 exit 9）；数据目录要可 mmap；APK 体积翻倍级增长 |
+| ② 重编 full-icu | 实测 **26 小时**（cgroup 4 核，见 `AGENTS.md` §6）；产物 +约 28 MB；之后所有验证（16 KB 对齐、`readelf` 断言、`scan-plugins`、98 个插件回归）要重跑一遍 | 数据随二进制，**没有**环境变量、没有版本漂移；默认就对 | 一整轮不可中断的机器时间；中途失败要重来；对"能不能用"没有任何新信息 |
+| ③ 维持现状 + 中文补丁 | 0 | 日期/时间已中文化（`dsh-intl-zh`，38 KB，210 条断言）；`\p{...}` 与 en 数据都在 | 拼音排序仍错、货币仍按 en、非中文 locale 仍按 en |
+
+**建议**：走 ①，但做成**可选增强包**而不是默认：
+
+1. dat 不进 APK，首次用到多语言能力时下载（31 MB 对手机流量不友好，必须显式同意）；
+2. 落盘后校验 `UDataInfo` 的 `formatVersion`/`dataVersion`（必须 78.3）与文件长度，
+   不通过就**不设** `NODE_ICU_DATA`（继续用 en+root，界面降级但能起来）；
+3. `libnode.so` 升级时把 ICU 版本写进构建产物（`process.versions.icu`），运行时对比
+   dat 版本，不一致直接不加载 —— 这条是唯一能防 exit 9 的硬约束。
+
+② 只在"有一台多核大内存机器 + 想要默认全 locale"时才做；③ 是当前基线，不动。
 
 ## 4. 能力命中率（97 个成功取到产物的插件）
 
@@ -451,3 +518,39 @@ JS 侧 14 + 7 条、Dart 侧 5 条，全部断言线上格式。`tools/ability-s
 `srcDoc: null`）把「哪些插件真的用 iframe」变成可复核的数字，输出
 `evidence/iframe-usage.md` —— 整包 grep 会把每个 React 应用都算成 iframe 使用者，
 因为 react-dom 自己的属性名表里就有 `srcDoc`。
+
+## 12. 右侧栏（`sidebar.right`）：tab 从导出里来，dock 状态不在
+
+上游的右栏是 dockkit 的**停靠面板**：tab 有 id、能拖、能浮动、能分栏，状态落在
+会话 store 里。我们这一版只做了"看得见 + 能切"，边界如下。
+
+### tab 从哪来（结论，先跑导出确认过）
+
+- 一个 tab = `sidebar.right.pane.tab` 的一条 entry，**正文就在这条 entry 里**
+  （上游 `TabSlot` 用 `entryKey` 只渲染该 tab 类型的注册组件）。
+  `sidebar.right.tab.document` / `.tab.files.actions` / `.tab.guide*` 是那一个
+  tab 内部再往下分的座位，不参与"有哪些 tab"。
+- 名字按**同序号**取 `sidebar.right.pane.tab.title`。IR 里没有 tab id，序号是唯一
+  可用的对应关系；某个包只注册正文没注册标题时，多出来的那条退回"正文第一段文字
+  → 面板 N"，不会串位但也不完美。
+- 没有正文的条目（`children` 空、无 `text`、无内嵌 frame）**不占 tab 位**：导出
+  那一刻它们本来就没画出东西（例如 `sidebar.chat` 那条要会话上下文），点了只会得到
+  一块空白。
+
+### 缺的（都不影响"看得到网页"）
+
+- **dock 状态**：哪条 tab 开着、右栏宽度偏好、全屏/浮动，都在会话 store 里，不进
+  IR。所以"关掉 tab""切换 tab"是本帧的本地状态，下一次全量导出会回到导出那一刻。
+- **tab 条是重建的**：`rightbar` / `rightbar.session` 两个座位导出的是空盒子
+  （dockkit 靠 DOM 命令式渲染），条上的视觉全部按 dockkit 的 CSS 手写（高度 38、
+  chip 28 / 字号 13 / 选中底色 `markdown-tag` / 关闭键 20×20）。dockkit 包本身
+  不在已装依赖里，样式取自桌面端编译产物 `dsh-web-frontend/dist/assets/index-*.css`。
+- **拖拽 / 分栏 / 浮动**：没做。移动端右栏是整页（窄屏）或固定一列（宽屏），没有
+  拖拽的目标形态。
+
+### 验证边界
+
+Dart 侧 24 条（`test/right_sidebar_test.dart`）：列宽与上游 `computeColumns` 逐分支
+对齐（1280→576 / 900→0 / 1024→344）、宽窄两种形态、空态、tab 切换与关闭、以及两份
+**真导出**夹具（`test/fixtures/sidebar_right{,_webview}.json`，`node` 侧
+`exportSlots` + `mergeSlotsInto` 产出）上"工具栏地址栏 + 网页视图"两种开关状态各一条。
