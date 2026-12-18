@@ -11,6 +11,9 @@ import { parseCss } from './css.mjs';
 import { matchesSelector, parseSelectorList, matchesChain } from './selector.mjs';
 import { toDomRect, ZERO_RECT, getActiveBus } from './measure.mjs';
 import { Canvas2DRecorder } from './canvas2d.mjs';
+// 结构桥：React 渲染出来的 IR 节点在 shim document 里也有一个入口
+// （`getElementById`），命令式 append 因此能落回 IR 树。见 dom-bridge.mjs 顶部。
+import { findIrNodeById, attachStructuralBridge } from './dom-bridge.mjs';
 
 let EID = 0;
 const nextMid = () => `e${++EID}`;
@@ -577,7 +580,30 @@ class DshDocument extends DshNode {
     this.appendChild(this.__documentElement);
     this.__documentElement.appendChild(this.__head);
     this.__documentElement.appendChild(this.__body);
-    this.fonts = { ready: Promise.resolve(), status: 'loaded', add() {}, check: () => true, load: () => Promise.resolve([]) };
+    // `Document.fonts` 是真实的浏览器 API（`FontFaceSet`），组件靠它监听字体
+    // 加载完成以重新测量宽度：`conversation` 的 `observeControlRow` 写的是
+    //   `const fonts = document.fonts; fonts.addEventListener('loadingdone', measure)`
+    // 影子 DOM 里以前只有 `add/check/load`，没有 `addEventListener` →
+    // "fonts.addEventListener is not a function"，整条 composer 变空。
+    // 这里补的是**同一套 API 的最小实现**：监听器真的有地方存（dispose 时
+    // `removeEventListener` 才对得上），只是这个影子文档永远不会加载真字体，
+    // 所以 `dispatch` 永远不会有事件 —— 与"设备上没有 Web 字体"是一致的。
+    const fontListeners = new Map();
+    this.fonts = {
+      ready: Promise.resolve(),
+      status: 'loaded',
+      add() {},
+      check: () => true,
+      load: () => Promise.resolve([]),
+      addEventListener(type, fn) {
+        if (typeof fn !== 'function') return;
+        if (!fontListeners.has(type)) fontListeners.set(type, new Set());
+        fontListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) { fontListeners.get(type)?.delete(fn); },
+      /** 测试/宿主用：派发一次字体事件（真实环境由排版引擎触发）。 */
+      dispatch(type) { for (const fn of [...(fontListeners.get(type) ?? [])]) fn({ type, target: this }); },
+    };
   }
 
   get documentElement() { return this.__documentElement; }
@@ -593,6 +619,29 @@ class DshDocument extends DshNode {
   createComment(data) { return new DshComment(this, data); }
   createDocumentFragment() { return new DshFragment(this); }
   createAttribute(name) { return { name, value: '', setValue(v) { this.value = v; } }; }
+
+  /**
+   * `document.importNode(node, deep)` —— 把另一个文档（DOMParser 产出的 SVG
+   * 解析树、模板片段）的节点收编进本文档。实现就是深拷贝 + 把沿途节点的
+   * `ownerDocument` 改指到本文档 —— 与规范语义一致（拷贝不附着）。
+   *
+   * 现场是 0.2.2 ui-theme 的图标 sprite：`toSymbol()` 把每个图标的 SVG 标记
+   * `parseFromString` 成树后逐节点 `importNode(node, true)` 塞进 `<symbol>`。
+   * 没有这个方法，theme 的 apply 第一句就死（"document.importNode is not a
+   * function"），28 个节点的主题面板整体归零。
+   */
+  importNode(node, deep = false) {
+    if (!node || typeof node.cloneNode !== 'function') return node;
+    const copy = node.cloneNode(deep);
+    const repoint = (n) => {
+      if (n && typeof n === 'object') {
+        try { n.ownerDocument = this; } catch { /* 只读实现保持原样 */ }
+        for (const c of n.childNodes || []) repoint(c);
+      }
+    };
+    repoint(copy);
+    return copy;
+  }
 
   createRange() {
     const doc = this;
@@ -611,7 +660,25 @@ class DshDocument extends DshNode {
     };
   }
 
-  getElementById(id) { return queryAll(this, `#${id}`)[0] || null; }
+  /**
+   * `document.getElementById(id)` —— 先找 shim 树，再找**当前渲染中的 IR 树**。
+   *
+   * 第二档是结构桥的入口（见 dom-bridge.mjs）：插件的 `<div id={viewportId}>`
+   * 是 React 渲染出来的，只存在于 IR 树里。以前这里只查 shim 树，于是
+   * sidebar-browser 的 `IframePresentation.mount()` 拿到 null 直接抛
+   * "viewport is not mounted"，整个浏览器面板空白。
+   *
+   * 找到的 IR 节点会被装上结构门面（`append` / `appendChild` 等真的写进
+   * `children`），这样"命令式建视图"与"声明式渲染"在序列化时是同一条出口。
+   * 没有渲染作用域时（构建期单测直接 `createDom()`）行为与从前完全一致。
+   */
+  getElementById(id) {
+    let hit = null;
+    try { hit = queryAll(this, `#${id}`)[0] || null; } catch { hit = null; }
+    if (hit) return hit;
+    const ir = findIrNodeById(id);
+    return ir ? attachStructuralBridge(ir) : null;
+  }
   querySelector(sel) { return queryOne(this, sel); }
   querySelectorAll(sel) { return queryAll(this, sel); }
   getElementsByTagName(t) { return queryAll(this, t); }
@@ -647,19 +714,43 @@ class DshDocument extends DshNode {
   getComputedStyle(el) {
     const decl = new Map();
     const chain = [];
+    // 两级节点：真 DshElement，和 refdom 交给组件的 **IR 节点**（ref 回调里拿到
+    // 的那个，`nodeType` 也是 1，但只有 props/style，没有 `__adapter`）。
+    // 对一个 IR 节点做选择器匹配没有意义（它没有真实的 class/id 归属），但它
+    // **有内联样式** —— 那就是这段布局真实读得到的全部。以前这里直接
+    // `n.__adapter is not a function`，把 conversation 的整个 composer 打空。
     for (let n = el; n && n.nodeType === 1; n = n.parentNode) chain.unshift(n);
     for (const n of chain) {
-      const rules = this.__styleRules();
-      const hits = [];
-      for (let i = 0; i < rules.length; i += 1) {
-        if (matchesSelector(n.__adapter(), rules[i].selector)) hits.push({ decls: rules[i].decls, i, w: specificityOf(rules[i].selector) });
+      if (typeof n.__adapter === 'function') {
+        const rules = this.__styleRules();
+        const hits = [];
+        for (let i = 0; i < rules.length; i += 1) {
+          if (matchesSelector(n.__adapter(), rules[i].selector)) hits.push({ decls: rules[i].decls, i, w: specificityOf(rules[i].selector) });
+        }
+        hits.sort((a, b) => a.w - b.w || a.i - b.i);
+        for (const h of hits) for (const [k, v] of Object.entries(h.decls)) decl.set(k, v);
+        if (n._styleDecl) for (const [k, v] of n._styleDecl._props) decl.set(k, v);
+        continue;
       }
-      hits.sort((a, b) => a.w - b.w || a.i - b.i);
-      for (const h of hits) for (const [k, v] of Object.entries(h.decls)) decl.set(k, v);
-      for (const [k, v] of n._styleDecl._props) decl.set(k, v);
+      // IR 节点：只有内联 style（`styleView` 读 props.style）。
+      const inline = n.style && typeof n.style === 'object' ? n.style : null;
+      if (!inline) continue;
+      if (typeof inline.getPropertyValue === 'function' && typeof inline.item === 'function') {
+        const count = Number(inline.length) || 0;
+        for (let i = 0; i < count; i += 1) {
+          const key = inline.item(i);
+          if (key) decl.set(key, inline.getPropertyValue(key));
+        }
+        continue;
+      }
+      for (const [k, v] of Object.entries(inline)) {
+        if (v === undefined || v === null) continue;
+        decl.set(k, String(v));
+      }
     }
     if (!decl.has('display')) {
-      decl.set('display', INLINE_TAGS.has(el.localName) ? 'inline' : el.localName === 'body' || el.localName === 'html' ? 'block' : 'block');
+      const tag = typeof el?.localName === 'string' ? el.localName : String(el?.type || 'div');
+      decl.set('display', INLINE_TAGS.has(tag) ? 'inline' : 'block');
     }
     const api = {
       getPropertyValue: (k) => decl.get(String(k)) ?? '',

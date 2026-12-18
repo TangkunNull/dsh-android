@@ -45,9 +45,11 @@
       "@deepseek-ai/dsh-llm-retry",
       "@deepseek-ai/dsh-mcp-resources",
       "@deepseek-ai/dsh-plan-mode",
+      "@deepseek-ai/dsh-plugin-market",
       "@deepseek-ai/dsh-plugin-package-inventory-deepseek",
       "@deepseek-ai/dsh-repeat-tool-reminder",
       "@deepseek-ai/dsh-sandbox-policy",
+      "@deepseek-ai/dsh-schedule",
       "@deepseek-ai/dsh-session",
       "@deepseek-ai/dsh-session-checkpoint-policy",
       "@deepseek-ai/dsh-session-log-deepseek",
@@ -94,8 +96,7 @@
       "@deepseek-ai/dsh-web-fetch-http",
       "@deepseek-ai/dsh-web-search-deepseek",
       "@deepseek-ai/dsh-working-directory",
-      "@deepseek-ai/dsh-workspace",
-      "@dsh-android/session-query"
+      "@deepseek-ai/dsh-workspace"
     ],
     "expression": [
       "@deepseek-ai/dsh-bash-local",
@@ -106,8 +107,7 @@
       "@deepseek-ai/dsh-plugin-manager",
       "@deepseek-ai/dsh-sandbox-local",
       "@deepseek-ai/dsh-settings",
-      "@deepseek-ai/dsh-tool-bash",
-      "@dsh-android/sandbox"
+      "@deepseek-ai/dsh-tool-bash"
     ],
     "bundles": [
       "@deepseek-ai/dsh-base"
@@ -120,13 +120,13 @@
       "@deepseek-ai/dsh"
     ]
   },
-  "packages": 380,
+  "packages": 388,
   "pruned": [
     {
       "rule": "sourcemaps",
       "why": "本项目没有 JS 调试器，.map 没有任何读者",
-      "files": 4459,
-      "bytes": 35088214
+      "files": 4465,
+      "bytes": 35253545
     },
     {
       "rule": "node-pty-upstream",
@@ -143,8 +143,8 @@
     {
       "rule": "test-fixtures",
       "why": "测试目录（@mixmark-io/domino/test 一个就 7 MB），运行时不会 require 它",
-      "files": 1378,
-      "bytes": 9545479
+      "files": 1380,
+      "bytes": 9637144
     },
     {
       "rule": "ripgrep-platform-binaries",
@@ -157,6 +157,18 @@
       "why": "openai/src 是 TS 源码，运行时走 resources/ 里的编译产物",
       "files": 404,
       "bytes": 4123051
+    },
+    {
+      "rule": "zod-typescript-sources",
+      "why": "zod 包里的 src/（2.9 MB TypeScript 源码）在运行时没有读者，产物是 index.cjs / index.js。它之所以进包是因为 npm 把 src 一起发了。",
+      "files": 250,
+      "bytes": 2409334
+    },
+    {
+      "rule": "zod-v3-legacy-tree",
+      "why": "插件用的是 zod 4 的 API（`z.record(k, v)` / `z.json()`），import 的是裸 \"zod\"。v3 兼容树（604 KB）只有显式 import \"zod/v3\" 才走得到，已 grep 全量插件确认无人使用。万一将来有插件要它，报错是清楚的 MODULE_NOT_FOUND: zod/v3。",
+      "files": 80,
+      "bytes": 775596
     },
     {
       "rule": "node-addon-api",

@@ -2,6 +2,8 @@
 // A plugin's client half is a plain script that calls load({id, factory}); the
 // only thing that makes it "web" is what require() hands back.
 import vm from 'node:vm';
+import { join } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
 import * as React from 'react';
 import { createRequire } from 'node:module';
 import { createDom, MutationObserver, ResizeObserver, IntersectionObserver, DshEvent, DshElement, DshDOMParser } from './dom.mjs';
@@ -153,8 +155,10 @@ export function createHostEnvironment({
   onError,
   modules = null,
   fetchImpl = null,
-} = {}) {
-  const loaded = new Map();
+  // 插件目录（绝对路径）。只给 `require.async` 解析自己目录下的分包用；
+  // 构建期/测试可以不给，此时 async 明确拒绝而不是假装成功。
+  entryDir = null,
+} = {}) {  const loaded = new Map();
   const busRef = setActiveBus(bus || createMeasurementBus());
   const doc = dom || createDom({ bus: busRef });
   const runtime = { dom: doc, bus: busRef, services, errors: [] };
@@ -230,6 +234,37 @@ export function createHostEnvironment({
      */
     req.asset = (assetPath) => String(assetPath ?? '');
     req.resolve = (spec) => hostModule(spec) ?? null;
+    /**
+     * `require.async("./client.pdf.js")` —— bundler 的分包加载入口。
+     *
+     * 上游把 PDF / Excel 这类重渲染器拆成独立 chunk，chunk 的产物**就是**一段
+     * `window.__ModuleLoader__.load({ id, factory })` 脚本（与主包同一种格式，
+     * 见 `sidebar-documentpreview/lib/client.pdf.js:944`）。所以它能真的跑起来：
+     * 读文件 → 在当前 vm 里 runScript → 取这次新增的模块 id 当返回值。
+     *
+     * 以前没有 `.async` → `require.async is not a function`，pdf 那条 entry 在
+     * `React.lazy` 初始化时抛，整块空白。
+     *
+     * 解析范围只有**插件自己的目录**，且只接受 `./` 相对路径：这不是一个模块
+     * 解析器，是"取自己的分包"的入口。越界（`..`）、绝对路径、裸包名一律拒绝。
+     */
+    req.async = (spec) => new Promise((resolve, reject) => {
+      const rel = typeof spec === 'string' ? spec.replace(/^\.\//, '') : '';
+      const fail = (why) => reject(new Error(`MODULE_NOT_FOUND: ${spec} (${why}; required by ${pluginId})`));
+      if (!entryDir) return fail('no plugin dir');
+      if (!rel || rel.startsWith('/') || rel.includes('..')) return fail('outside plugin dir');
+      const file = join(entryDir, rel);
+      if (!existsSync(file)) return fail('no such chunk');
+      const before = new Set(loaded.keys());
+      // runScript 自己会 catch（并把错误记进 runtime.errors），所以这里看返回值
+      // 与新增的模块 id：两者都空才算失败。
+      runScript(readFileSync(file, 'utf8'), `${pluginId}/${rel}`);
+      const added = [...loaded.keys()].filter((k) => !before.has(k));
+      if (!added.length) return fail('chunk registered nothing');
+      const mod = loaded.get(added[added.length - 1]);
+      if (mod?.__error) return reject(mod.__error);
+      return resolve(mod);
+    });
     return req;
   };
 
@@ -277,21 +312,60 @@ export function createHostEnvironment({
 
   // Plugin timers are tracked and unref'd: a clock in a status pill must not be
   // the reason a CLI tool or a test run never exits. dispose() reclaims them.
+  //
+  // 回调**必须**包一层 try/catch：浏览器里定时器回调抛错只会在控制台留一条
+  // 错误，页面继续跑；裸的 `setTimeout(fn)` 在 Node 里是一次进程级
+  // uncaughtException —— 一个 `<Toast text={…}/>`（onDone 缺省）3.5 秒后
+  // `latestOnDone.current()` 就把整个 libnode 带走。壳层要的是浏览器语义：
+  // 记账 + 上报，插件降级，宿主活着。
   const timers = new Set();
+  // 真正的定时器函数在**模块加载时**抓一次。不能直接写 `setTimeout(...)`：
+  // `withHostEnvironment` 会把 globalThis.setTimeout 换成 trackTimeout 本身，
+  // 那时函数体里的 `setTimeout` 解析到的就是自己 —— 一次无限递归
+  //（"Maximum call stack size exceeded"，而且只在提升窗口里才炸）。
+  const realSetTimeout = globalThis.setTimeout;
+  const realSetInterval = globalThis.setInterval;
+  const realClearTimeout = globalThis.clearTimeout;
+  const realClearInterval = globalThis.clearInterval;
+  const guardTimer = (fn, kind) => {
+    if (typeof fn !== 'function') return fn;
+    return (...args) => {
+      try {
+        return fn(...args);
+      } catch (e) {
+        runtime.errors.push({ message: String(e?.message ?? e), stack: e?.stack, stage: kind });
+        try { onError?.(e, kind); } catch { /* 上报本身不该再抛 */ }
+        return undefined;
+      }
+    };
+  };
   const trackTimeout = (fn, ms, ...args) => {
-    const t = setTimeout(fn, ms, ...args);
+    const t = realSetTimeout(guardTimer(fn, 'timer'), ms, ...args);
     t?.unref?.();
     timers.add(t);
     return t;
   };
   const trackInterval = (fn, ms, ...args) => {
-    const t = setInterval(fn, ms, ...args);
+    const t = realSetInterval(guardTimer(fn, 'timer'), ms, ...args);
     t?.unref?.();
     timers.add(t);
     return t;
   };
-  const untrack = (t) => { timers.delete(t); clearTimeout(t); };
+  const untrack = (t) => { timers.delete(t); realClearTimeout(t); };
   Object.assign(win, { setTimeout: trackTimeout, setInterval: trackInterval, clearTimeout: untrack, clearInterval: untrack });
+  // 提升窗口用的 ref 版（不 unref）：语义见 loader.mjs 顶部的 HOST_TIMER_KEYS 注释。
+  win.setTimeoutRef = (fn, ms, ...args) => {
+    const t = realSetTimeout(guardTimer(fn, 'timer'), ms, ...args);
+    timers.add(t);
+    return t;
+  };
+  win.setIntervalRef = (fn, ms, ...args) => {
+    const t = realSetInterval(guardTimer(fn, 'timer'), ms, ...args);
+    timers.add(t);
+    return t;
+  };
+  win.clearTimeoutRef = (t) => { timers.delete(t); realClearTimeout(t); realClearInterval(t); };
+  win.clearIntervalRef = win.clearTimeoutRef;
   win.requestAnimationFrame = (fn) => trackTimeout(() => fn(win.performance.now()), 16);
   win.cancelAnimationFrame = untrack;
 
@@ -381,4 +455,90 @@ export function createHostEnvironment({
   // `timers` is exported so a leak test can assert "0 timers after unload"
   // instead of guessing from process._getActiveHandles().
   return { loader, window: win, document: doc, sandbox, runScript, loaded, bus: busRef, runtime, dispose, timers, hostModules: hostModuleNames() };
+}
+
+// ── 渲染期的全局提升 ─────────────────────────────────────────────────────────
+//
+// loadPlugin 在加载期把影子 DOM 的 window/document 提升到 globalThis（apply 里
+// `document.createElement` 这类调用才不炸），加载完再还原。但导出/渲染期没有
+// 同样的提升 —— 0.2.2 的 primitives 里有组件在 **render 里**读
+// `document.documentElement.dataset.platform`（isDarwinDesktop）、
+// `document.activeElement`（焦点管理）。于是 apply 一切正常、一渲染就
+// "document is not defined"，整棵子树变空。
+//
+// 修法不是造一个假 document：这里提升的是**插件自己的影子 DOM**（loadPlugin
+// 传给它的同一份 env.window），dataset.platform 未设置 → isDarwinDesktop()
+// 得到 false —— 这在 Android 上正是正确答案。集中一份键表，加载期与渲染期
+// 必须提升同一组全局，否则两边行为漂移。
+export const HOST_GLOBAL_KEYS = Object.freeze([
+  'window', 'document', 'self', 'navigator', 'localStorage',
+  'requestAnimationFrame', 'cancelAnimationFrame', 'matchMedia', 'getComputedStyle',
+  'HTMLElement', 'Element', 'MutationObserver', 'ResizeObserver', 'IntersectionObserver',
+]);
+
+/**
+ * 定时器也要进提升窗口，但**用另一套实现**。
+ *
+ * 为什么要提升：ESM 插件用的是**全局** setTimeout，不是沙箱里那个。不提升就等于
+ * "插件树里的 Toast / 轮询用裸的 Node 定时器"—— 回调抛错是一次进程级
+ * uncaughtException（`<Toast/>` 少给 onDone，3.5 秒后 libnode 直接退）。
+ * 浏览器语义是"回调抛错只留一条日志"，见 guardTimer。
+ *
+ * 为什么不能用 `win.setTimeout`（沙箱那个）：它 `unref()` 过一次 —— `unref` 的
+ * 定时器不撑住事件循环，而我们都靠 `await sleep(ms)` 采样 canvas 帧、插件也靠
+ * `await` 串异步；提升之后这些 await 会在事件循环空掉时永远挂起
+ *（node:test 报 "Promise resolution is still pending but the event loop has
+ * already resolved"）。所以提升的是 ref 版：不 unref、但照样包 try/catch。
+ */
+export const HOST_TIMER_KEYS = Object.freeze(['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval']);
+
+/** 全局名 → window 上的实际字段名（只有定时器换了实现，其余同名）。 */
+const TIMER_SOURCE = Object.freeze({
+  setTimeout: 'setTimeoutRef',
+  clearTimeout: 'clearTimeoutRef',
+  setInterval: 'setIntervalRef',
+  clearInterval: 'clearIntervalRef',
+});
+
+/**
+ * 在 `env.window` 被提升为全局的环境里跑 `fn`，结束后精确还原。
+ *
+ * 与 loadPlugin 里的同款逻辑（save → define → finally restore）逐行一致；
+ * 抽出来是因为渲染期（export-slots / dispatchSlotEvent）需要同一份保证，
+ * 而两处各抄一份必然漂移。
+ *
+ * @param {{window?: object}|null} env 插件加载时拿到的宿主环境
+ * @param {() => Promise<T>|T} fn 在提升环境下执行的函数
+ * @returns {Promise<T>|T} fn 的返回值
+ */
+export function withHostEnvironment(env, fn) {
+  const g = globalThis;
+  const saved = new Map();
+  if (env && typeof env.window === 'object' && env.window) {
+    for (const k of [...HOST_GLOBAL_KEYS, ...HOST_TIMER_KEYS]) {
+      const desc = Object.getOwnPropertyDescriptor(g, k);
+      saved.set(k, desc);
+      const source = TIMER_SOURCE[k] ?? k;
+      try {
+        Object.defineProperty(g, k, { value: env.window[source], configurable: true, writable: true });
+      } catch { /* getter-only globals stay as they are */ }
+    }
+  }
+  const restore = () => {
+    for (const [k, desc] of saved) {
+      try {
+        if (desc) Object.defineProperty(g, k, desc); else delete g[k];
+      } catch { /* leave it */ }
+    }
+  };
+  let out;
+  try {
+    out = fn();
+  } catch (e) {
+    restore();
+    throw e;
+  }
+  if (out && typeof out.then === 'function') return out.finally(restore);
+  restore();
+  return out;
 }

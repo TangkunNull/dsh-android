@@ -24,6 +24,7 @@
 | 12 | `dsh-workspace` / `dsh-client-file-upload` | 上面控制器的依赖 | 插入 | web-app 里的 host 侧行 |
 | 13 | `dsh-office-to-pdf` / `dsh-skill-office` | 依赖 LibreOffice，不在 base 里 | 不安装即不启用 | sdk-app 里用环境变量门控 |
 | 14 | `dsh-session-query-sqlite` | `node:sqlite` **已编入** libnode 24 | 保持默认 `openAt: never` | 官方默认就是懒加载 |
+| 15 | `dsh-schedule` / `dsh-plugin-market` | **base 里没有**：两个服务只在各自平台的 bundle patch 里注册，缺了就是 RPC `namespace-unavailable` | 插入（**service 形态**，`export default` 是服务类；不是 bundle，别再加进 `profile/package.json` 的 `bundles`） | web-app / sdk-app 各自的 patch |
 
 ---
 

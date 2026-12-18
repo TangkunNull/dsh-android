@@ -34,6 +34,10 @@ export function hostModuleMap() {
     'ui-layout': '../host/layout.mjs',
     'ui-sidebar-right': '../host/sidebar-right.mjs',
     'ui-slots': '../host/ui-slots.mjs',
+    // `@deepseek-ai/dsh-client-store`：上游 runtime 的快照 store 引擎。0.2.2 的
+    // primitives 也 import 它；registry 上没有这个包（和 runtime 同仓），这里
+    // 指向宿主实现（host/client-store.mjs，字段名与上游契约逐条对齐）。
+    store: '../host/client-store.mjs',
     locale: '../host/locale.mjs',
     connection: '../host/connection.mjs',
     runtime: '../host/runtime.mjs',

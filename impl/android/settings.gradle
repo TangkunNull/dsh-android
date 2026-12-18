@@ -10,6 +10,9 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        // libadb-android（无线调试配对）只在 JitPack 发布，Maven Central 上没有。
+        // 配对用的 SPAKE2 实现（com.github.MuntashirAkon.spake2-java）同样在 JitPack。
+        maven { url 'https://jitpack.io' }
     }
 }
 

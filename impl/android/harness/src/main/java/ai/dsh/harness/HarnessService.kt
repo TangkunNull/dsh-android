@@ -4,6 +4,10 @@
 
 package ai.dsh.harness
 
+import ai.dsh.harness.icu.IcuData
+import ai.dsh.harness.icu.IcuDatHeader
+import ai.dsh.harness.phone.PhoneToolServer
+import ai.dsh.harness.phone.PhoneToolService
 import ai.dsh.runtime.NodeRuntime
 import android.app.Notification
 import android.app.NotificationChannel
@@ -150,6 +154,9 @@ class HarnessService : Service() {
             ACTION_STOP -> {
                 NodeRuntime.stop()
                 running = false
+                // 手机助手的本地端点随运行时一起停：留着它，模型下一次调用会连上
+                // 一个没有运行时在等的端口，错误看起来像「服务坏了」而不是「已停止」。
+                PhoneToolService.stop(this)
                 // 没有「stopped」这个状态：复用 failed 表示「没在跑」，原因写进
                 // message，UI 侧就不用为停止多认一个分支。
                 HarnessStatus.write(this, HarnessStatus.STATE_FAILED, message = "stopped by user")
@@ -184,6 +191,14 @@ class HarnessService : Service() {
         goForeground("starting")
         // 通知里的状态只在本进程可见；状态文件是 UI 进程能读到的唯一副本。
         HarnessStatus.write(this, HarnessStatus.STATE_STARTING)
+
+        // 手机助手的本地端点。**在 node 起来之前**启动：Node 侧第一次调用
+        // `phone_screen` 时端点文件必须已经存在，否则得到的是 `phone-unavailable`，
+        // 而那不是真的不可用，只是还没起来。
+        //
+        // 它跑在默认进程（组件没声明 android:process），因此能与无障碍服务同进程；
+        // 从 `:harness` start 它是正常的组件归属，不是跨进程调用。
+        PhoneToolService.start(this)
 
         val workDir = filesDir.absolutePath
         File(workDir, "tmp").mkdirs()
@@ -271,6 +286,10 @@ class HarnessService : Service() {
             File(filesDir, ENDPOINT_NAME),
             HarnessStatus.file(this),
             File(filesDir, SOCKET_NAME),
+            // 手机助手的端点也带着**上一轮的 token**：留着它，Node 侧会拿旧 token
+            // 去连新端口，得到 401（映射成 phone-unavailable）。与 harness 端点
+            // 同一个道理，同一个处理。
+            File(filesDir, PhoneToolServer.ENDPOINT_NAME),
         )
         for (file in stale) {
             if (!file.exists()) continue
@@ -305,6 +324,45 @@ class HarnessService : Service() {
             }
         }
         goForeground("running")
+    }
+
+    /**
+     * `NODE_ICU_DATA`：只有在「完整 ICU 数据」装好**且当场校验通过**时才给值。
+     *
+     * 这是整条 ICU 链路上唯一一处能保证「不让运行时起不来」的闸门。node 侧的逻辑
+     * （`src/node_i18n.cc` 的 `InitializeICUDirectory`）是：给了目录就
+     * `u_setDataDirectory(dir)` + `u_init()`，**不**注册内嵌的 small 数据。于是
+     * `<dir>/icudt78l.dat` 版本不符 / 是半截文件 / 是大端包时，`u_init()` 失败，
+     * node 以 **9** 退出 —— 我们走 JNI 调 `node::Start`，那是**整个运行时起不来**，
+     * 不是 Intl 退化成 en。所以：
+     *
+     * * 文件不存在 → 不设（继续用内嵌 en+root，这是默认状态）；
+     * * 文件在但校验不过 → 不设，并往 `harness.log` 写一行说清为什么。
+     *   日志是离线用户唯一能交出来的现场，静默回落等于「用户以为装了但没生效」；
+     * * 校验通过 → 设，并把版本与字节数写进日志（下次对不上时这条是起点）。
+     *
+     * 只读文件头（64 字节）+ 长度，不读 31 MB：这里在启动路径上，多读一遍全文件
+     * 会让冷启动多出几百毫秒。
+     */
+    private fun icuEnv(): Array<String> {
+        val dat = IcuData.file(this)
+        if (!dat.isFile) return emptyArray()
+        val verdict = IcuData.verify(dat)
+        if (!verdict.ok) {
+            append(
+                true,
+                "[icu] 已忽略 ${dat.absolutePath}：${verdict.reason}" +
+                    "（继续用内嵌的 en+root；重新安装可修复）",
+            )
+            return emptyArray()
+        }
+        val dir = IcuData.dir(this).absolutePath
+        append(
+            false,
+            "[icu] NODE_ICU_DATA=$dir icu=${IcuDatHeader.ICU_MAJOR}.${IcuDatHeader.ICU_MINOR} " +
+                "bytes=${verdict.sizeBytes}",
+        )
+        return arrayOf("NODE_ICU_DATA=$dir")
     }
 
     /**
@@ -476,6 +534,10 @@ class HarnessService : Service() {
                 "DSH_WORKSPACE_ROOT=${workspace.absolutePath}",
                 "DSH_SOCKET=${File(workDir, SOCKET_NAME).absolutePath}",
                 "DSH_ENDPOINT=${File(workDir, ENDPOINT_NAME).absolutePath}",
+                // 手机助手端点：把**确切路径**给 Node 侧，别让它从 DSH_HOME 推算。
+                // 推算要经过 dsh-home → runtime → filesDir 三层，任何一层目录改名
+                // 都会静默断掉这条链（表现为 phone-unavailable，最难查的一类）。
+                "DSH_PHONE_ENDPOINT=${File(workDir, PhoneToolServer.ENDPOINT_NAME).absolutePath}",
                 "DSH_BASE_URL=${System.getProperty("dsh.baseUrl") ?: DEFAULT_BASE_URL}",
                 // ripgrep 的 arm64 静态二进制以 librg.so 的名字躺在 nativeLibraryDir：
                 // 那是进程唯一能 execve 的目录（dataDir 挂 noexec），而 Android 只
@@ -485,6 +547,9 @@ class HarnessService : Service() {
                 // 以它自己的 SEARCH_FAILED 报错，而不是指到一个不存在的路径。
                 *rgEnv(),
                 *ptyEnv(),
+                // 完整 ICU 数据（可选下载）。没装 / 校验不过 = 不设这个变量，
+                // 运行时用内嵌的 en+root。见 icuEnv() 的注释。
+                *icuEnv(),
                 // Android's default PATH varies by ROM; make it explicit so a
                 // spawn from inside node still finds /system/bin/sh.
                 "PATH=/system/bin:/system/xbin:${File(runtimeDir, BIN_DIR_NAME).absolutePath}",
@@ -619,6 +684,8 @@ class HarnessService : Service() {
     override fun onDestroy() {
         NodeRuntime.stop()
         running = false
+        // 手机助手端点不随 node 一起消失（它在另一个进程里），必须显式停。
+        PhoneToolService.stop(this)
         // Interrupts an in-flight unpack; the partially written tree lives in
         // `runtime.tmp/` and is wiped on the next boot, so it can never be
         // mistaken for a complete one.

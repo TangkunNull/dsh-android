@@ -13,6 +13,9 @@ import * as conversation from './conversation.mjs';
 import * as uiRenderer from './ui-renderer.mjs';
 import * as layout from './layout.mjs';
 import * as sidebarRight from './sidebar-right.mjs';
+import * as clientStore from './client-store.mjs';
+import { createUiConversation } from './ui-conversation-defs.mjs';
+import { applyCompat } from './compat.mjs';
 
 /**
  * A host module must never hand back `undefined` for a component name.
@@ -91,6 +94,12 @@ const MAP = new Map([
   ['ui-layout', layout],
   ['client-ui-sidebar-right', sidebarRight],
   ['ui-sidebar-right', sidebarRight],
+  // `@deepseek-ai/dsh-client-store` —— 快照 store 引擎。52 个插件在模块顶层
+  // require 它；registry 上没这个包（它和 runtime 同源），以前落到哑元上 →
+  // `defineStore()` 返回 null → context-menu / shortcuts / workspace / layout /
+  // permission-presets 的 apply 第一句就死。实现在 host/client-store.mjs。
+  ['client-store', clientStore],
+  ['store', clientStore],
 ]);
 
 /**
@@ -146,7 +155,11 @@ export function warmRealHostModules() {
     for (const spec of REAL_SPECS) {
       try {
         const mod = await import(spec);
-        REAL.set(spec, flexOnce(mod));
+        const flexed = flexOnce(mod);
+        // 真包可能比插件旧：缺的纯函数在这里补（否则会变成兜底 Noop 返回 null，
+        // 伪装成语义错误）。见 host/compat.mjs 的说明。
+        applyCompat(spec, flexed);
+        REAL.set(spec, flexed);
         REAL_ERRORS.delete(spec);
       } catch (e) {
         REAL_ERRORS.set(spec, e.message);

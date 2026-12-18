@@ -10,6 +10,7 @@
 // jittered curve the transport uses so the two cannot drift.
 import * as React from 'react';
 import { nextDelayMs } from './protocol/transport.mjs';
+import { createSnapshotStore } from './client-store.mjs';
 
 const VALID = ['idle', 'connecting', 'connected', 'reconnecting', 'offline', 'error'];
 
@@ -30,8 +31,27 @@ export function createConnection({ transport = null, retryLimit = 0 } = {}) {
   const listeners = new Set();
   const emit = () => { for (const fn of [...listeners]) { try { fn(state); } catch { /* ignore */ } } };
 
+  /**
+   * 连接代数（`connection.generation`）。
+   *
+   * 上游每个成功握手给一个不透明 token，插件拿它当"这份缓存属于哪一代连接"的
+   * 判据（permission-presets 的 `syncGeneration()`、ui-session 的绑定重建都读它）。
+   * 这里由 conn 自己铸造：**只在真的连上时**才有一个 id —— 构建期没有传输，
+   * 快照就是 undefined，插件走"还没有连接代数"的分支（也就是"什么都不缓存"）。
+   * 不预先给一个假 id：那会让插件以为已经握手过、去读过期的远端数据。
+   */
+  const generation = createSnapshotStore(undefined);
+  let generationCount = 0;
+
   const set = (patch) => {
+    const prevStatus = state.status;
     state = { ...state, ...patch, since: patch.status ? Date.now() : state.since };
+    // 从"没连上"进入 connected 时铸造一代新 id；已经连上时的重复 set 不再铸
+    // （否则每一条状态事件都会让插件的缓存失效一次）。
+    if (state.status === 'connected' && prevStatus !== 'connected') {
+      generationCount += 1;
+      generation.set({ id: `gen-${Date.now().toString(36)}-${generationCount}` });
+    }
     emit();
   };
 
@@ -39,6 +59,10 @@ export function createConnection({ transport = null, retryLimit = 0 } = {}) {
     get state() { return state; },
     get status() { return state.status; },
     get online() { return state.online; },
+    /** 连接代数快照 store（`getSnapshot()` / `subscribe()`）。没连上时是 undefined。 */
+    generation,
+    /** 当前代数的 id（`null` = 还没连过）。插件里两种读法都有。 */
+    get generationId() { return generation.getSnapshot()?.id ?? null; },
 
     setStatus(status, extra = {}) {
       if (!VALID.includes(status)) return state;

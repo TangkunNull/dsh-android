@@ -277,3 +277,77 @@
           name: '@dsh-android/session-query'
         - id: tool-session-query
           name: '@deepseek-ai/dsh-tool-session-query'
+
+# ── 手机操控（内置插件）──────────────────────────────────────────────────────
+# 无障碍读屏 / 手势 / 截图 / 启动应用，共 8 个工具（phone_screen / phone_tap /
+# phone_swipe / phone_text / phone_key / phone_screenshot / phone_open_app /
+# phone_apps）。
+#
+# 实现分两半：原生侧（`ai.dsh.harness.phone.*`）提供执行能力与本地端点，Node 侧
+# （`src/phone/`）只是把端点注册成工具。所以这一行**不需要任何 config** —— 开关、
+# 确认档位、截图模式都在 `filesDir/phone-settings.json` 里，由 Flutter 设置页写、
+# 由原生侧读；在这里再放一份配置会出现两个真值。
+#
+# `@dsh-android/phone-control` 是一个空壳 bundle（`profile/node_modules/.../lib/
+# index.js`），它 re-export `node/phone/plugin.mjs`。为什么不用相对路径直接指到
+# node/phone/：那条路径相对的是 `$DSH_HOME/profiles/android/`，写成 `../../../..`
+# 之后任何布局调整都会静默失效（工具消失，日志里只有一句 ERR_MODULE_NOT_FOUND）。
+#
+# 激活条件不加 `disabled`：插件注册是**惰性**的 —— 总开关关着时工具仍然可见，但
+# 每次调用返回 phone-not-enabled。让模型「看到一个明确说没打开的开关」，比让它
+# 「看不到工具所以猜自己不能操作手机」更好排错。
+- insert:
+    - id: phone-control
+      name: '@dsh-android/phone-control'
+
+# ── 网页视图（内置插件，默认关闭）────────────────────────────────────────────
+# 一个能力插件：`iframe` 带 `src` 时不再一律落到「零 WebView」占位，而是由原生侧
+# 创建一块系统 WebView 承载（`renderer.dart` 的 `t:'webview'` 分支 + Kotlin 的
+# `ai.dsh.webview` PlatformView）。
+#
+# **默认关闭**，开关在 `filesDir/settings.json` 的 `plugins.webview.enabled`
+# （设置 → 插件 → 内置插件配置 → 网页视图）。这一行只负责把能力挂进 cordis，
+# 让别的 host 插件能 `ctx.get('webview').available` 问出来 —— 序列化那条链
+# （`src/ir.mjs`）不经过 cordis，它自己读同一个键，见 `src/webview/policy.mjs`
+# 的头注释。两处读同一个文件，所以不会出现两套真值。
+#
+# 关掉时**不产出 webview 节点**：原生侧只在拿到 `t:'webview'` 时才创建 WebView，
+# 没有节点就没有实例（不是创建后隐藏）。
+- insert:
+    - id: webview
+      name: '@dsh-android/webview'
+
+# ── 自动化任务与插件市场：两个 host 服务 ─────────────────────────────────────
+# Flutter 的「自动化任务」页和「插件市场」页走的是桥的通用直通
+# （`{t:'rpc', ns:'schedule'|'pluginMarket', method, args}` → typert Remote），
+# 命名空间由服务自己在 `super(ctx, '<ns>')` 里声明。这两个包在 dsh-base 里
+# **不存在**（它们只在自己的 bundle 里注册），所以必须在这里 insert；不 insert
+# 的症状是设备上 RPC 返回 `namespace-unavailable`，页面空着但不报错。
+#
+# 形态：两者都是 **service**，不是 bundle ——
+#   * `@deepseek-ai/dsh-schedule` 的 `lib/index.js` 顶层
+#     `export { ScheduleService as default }`，是一个 `TypertRemoteService` 子类；
+#   * `@deepseek-ai/dsh-plugin-market` 顶层 `export { PluginMarket as default }`，
+#     同样是 Remote 服务。
+# 所以按 `webserver` / `connection` 那种 `- insert: - id/name` 的写法挂，
+# **不要**再重复加到 `profile/package.json` 的 `dsh.profile.bundles` 里 ——
+# 那个列表只收带 `dsh.bundle` 声明的包（`dsh-experimental-plugin-market-bundle`
+# 才是那种形态），两套都加会让同一份 patch 被应用两次。
+#
+# 依赖靠 cordis 的 inject 排队，不靠这里的行序：
+#   * schedule  inject `agents` / `sessions` / `storageDomain` / `sessionPersistence`
+#     —— 这四个行 dsh-base 已经挂了（agent / session / storage-domain /
+#     session-persistence-jsonl）；
+#   * pluginMarket inject `pluginManager`（已在，插件页 #10 用的就是它），
+#     并从 `profileContext.dir` 推出详情缓存目录。`profileContext` 由宿主入口
+#     `@deepseek-ai/dsh/profile-boot` 在 boot 时 provide，真机必然存在，所以这里
+#     不加 `disabled: !!js "!ctx.get('profileContext')"` —— 加了只会把「装配失败」
+#     伪装成「页面没数据」。
+#
+# schedule 的 `list` 参数是 `{request: {}}`（可带 active/limit/offset）；
+# pluginMarket 的 `listIndexes` 无形参，必须发空对象 `{}`。
+- insert:
+    - id: schedule
+      name: '@deepseek-ai/dsh-schedule'
+    - id: plugin-market
+      name: '@deepseek-ai/dsh-plugin-market'

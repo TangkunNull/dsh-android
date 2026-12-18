@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  「DSH 手机助手」无障碍服务的声明。
+
+  属性逐条对应参考实现（DSH Go 的 phone_accessibility_service.xml），每一条都有
+  实际用途，删任何一条都会让某一类动作静默失效：
+
+  * canRetrieveWindowContent   —— 读屏的前提。没有它 rootInActiveWindow 是 null。
+  * canPerformGestures         —— dispatchGesture（tap / swipe）。
+  * canTakeScreenshot          —— API 30+ 的无障碍截图（takeScreenshot）。
+  * accessibilityEventTypes    —— 系统只为声明的类型投递事件；一个都不声明时服务
+                                  会被判成「没有在做事」而降权，窗口变化也收不到。
+  * accessibilityFlags         —— flagReportViewIds（节点 id 是定位控件的关键）、
+                                  flagRetrieveInteractiveWindows（多窗口/分屏）、
+                                  flagIncludeNotImportantViews（自绘控件常被标成
+                                  not important，漏了它读出来是空树）。
+  * notificationTimeout=0      —— 不合并事件，读屏时拿到的是当前状态而不是节流后的。
+  * isAccessibilityTool=false  —— 这个服务不是「帮助残障用户操作」的工具类应用。
+                                  Play 政策要求如实声明；声明成 true 还会让系统把
+                                  敏感视图（密码框等）的内容对服务隐藏，读屏直接残缺。
+                                  false 意味着本服务必须自己遵守「密码/验证码/支付
+                                  交还用户」的规则 —— 那是工具描述与模型侧的事。
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeWindowsChanged|typeViewTextChanged|typeViewTextSelectionChanged|typeViewScrolled"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="true"
+    android:description="@string/phone_a11y_description"
+    android:isAccessibilityTool="false"
+    android:notificationTimeout="0" />

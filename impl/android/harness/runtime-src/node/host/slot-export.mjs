@@ -196,6 +196,14 @@ export async function exportInstalledSlots({
   loadPlugin = loadPluginAsync,
   exportSlotsImpl = exportSlots,
   resolveBundleDir = null,
+  // ── 本轮新增：把「宿主侧的能力入口」传进每一次 loadPlugin ─────────────────
+  // sessionId：桥握手带来的当前会话（uiSession.id 的唯一真实来源）。
+  // hostRequest：宿主 → 界面的反向请求总线（clipboard 走它）。
+  // 三个都可空：构建期没有界面，传 null 即可 —— 那时 clipboard 会以 E_NO_UI
+  // 拒绝，而不是返回空串。
+  sessionId = null,
+  hostRequest = null,
+  workspaceRoot = process.env.DSH_WORKSPACE_ROOT ?? null,
 } = {}) {
   const t0 = Date.now();
   const slots = {};
@@ -213,6 +221,8 @@ export async function exportInstalledSlots({
   const packages = [];
   let truncated = false;
   let considered = 0;
+  /** 第一个真正导出的包才重置 id 计数（见 export-slots 的 `fresh` 注释）。 */
+  let exportedAny = false;
 
   // 必须先预热，否则 require 命中的是替身，量到的插槽是空盒子。
   let host = { loaded: [], errors: {} };
@@ -235,9 +245,19 @@ export async function exportInstalledSlots({
       const name = typeof b?.name === 'string' ? b.name : '';
       if (!name) continue;
       if (names && !names.includes(name)) continue;
-      // 只处理设备上真的有文件的包：missing / 未安装的条目连目录都解析不出来；
-      // 停用的包 cordis 根本没装载，导出它的 UI 等于给没跑的插件发座位。
-      if (b?.installed !== true || b?.availability === 'missing' || b?.enabled === false) continue;
+      // 只处理设备上**真的有文件**的包。
+      //
+      // 判据是 availability，不是 installed：pluginManager 的 `installed` 语义是
+      // 「用户是否显式装过这个包」，而 `availability: 'installation'`（随安装
+      // 一起发的插件，设备上最常见的一类）的 installed 恰是 false。用它当闸门
+      // 的结果是**运行期导出恒为 0 个包** —— 界面永远停在构建期快照，而且没有
+      // 任何错误日志（0 个包不是失败）。这是本轮审计里发现的真 bug。
+      //   installation / profile → 文件在，导
+      //   missing                → 一个都没有，跳过
+      //   availability 缺失      → 退回 installed 判断（老形状的兼容）
+      const availability = b?.availability ?? null;
+      if (b?.enabled === false || availability === 'missing') continue;
+      if (availability === null && b?.installed !== true) continue;
       considered += 1;
 
       const dir = resolveDir(name, b.availability);
@@ -249,14 +269,26 @@ export async function exportInstalledSlots({
 
       crash.enter(dir, name);
       try {
-        const plugin = await loadPlugin(dir, { bus: null });
+        const plugin = await loadPlugin(dir, {
+          bus: null,
+          services: { hostRequest, sessionId, workspaceRoot },
+        });
         // loadPlugin 自己归不到"崩溃"级的错（缺 hook、缺 ctx 方法）会记在
         // plugin.errors 里 —— 那正是「哪个插件被哪个 hook 卡住」的一手资料，
         // 也是下一轮的输入。丢掉它们，这一轮的"空渲染"就查不出原因。
+        const seenErrors = (plugin.errors ?? []).length;
         for (const le of (plugin.errors ?? []).slice(0, 10)) {
           pushError({ name, stage: `load:${le.stage ?? 'unknown'}`, message: String(le.message ?? le).slice(0, ERROR_MESSAGE_MAX) });
         }
-        const bundle = await exportSlotsImpl(plugin, { frames: 1 });
+        const bundle = await exportSlotsImpl(plugin, { frames: 1, fresh: !exportedAny });
+        exportedAny = true;
+        // 导出期间**新冒出来**的错误：插件的定时器 / rAF 回调抛错被装载器的
+        // 定时器守护收进 `plugin.errors`（`stage: 'timer'`）。它们发生在
+        // loadPlugin 返回之后，上面那一轮读不到 —— 不补读这一段，"异步抛错"
+        // 就变成了"进程没死，但错误消失"，比崩掉更难查。
+        for (const le of (plugin.errors ?? []).slice(seenErrors)) {
+          pushError({ name, stage: `async:${le.stage ?? 'unknown'}`, message: String(le.message ?? le).slice(0, ERROR_MESSAGE_MAX) });
+        }
         const bytes = mergeSlotsInto(slots, bundle.slots ?? {});
         // 渲染错误是"有界面但部分子树空白"，与整包失败分开记。
         const renderCount = bundle.renderErrorCount ?? 0;

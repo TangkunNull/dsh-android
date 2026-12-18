@@ -29,6 +29,8 @@
 //   C->S  {"t":"approval","callId":"...","allow":true}
 //   C->S  {"t":"models"}
 //   C->S  {"t":"sessions"}                          list visible sessions
+//   C->S  {"t":"workspace-state","id":n}            read workspace/follow baseline (archive set)
+//   S->C  {"t":"workspace-state","id":n,"v":{archivedSessionIds:[...],"pinnedSessionIds":[...]}}
 //   S->C  {"t":"event","v":{kind,sessionId,...}}     normalised DshEventView
 //   S->C  {"t":"state","v":"connected"|"reconnecting"}
 //   S->C  {"t":"models","v":["..."]}
@@ -36,7 +38,19 @@
 //   S->C  {"t":"ack","id":7}                        command accepted
 //   C->S  {"t":"slots","id":n,"names"?:["..."]}    导出已装插件的插槽 UI
 //   S->C  {"t":"slots","id":n,"v":{plugin:"runtime",slots,errors,stats,packages}}
+//   C->S  {"t":"slots-event","id":n,"eventId":"n12:onInput","payload":{...}}
+//   S->C  {"t":"slots-event","id":n,"v":{ok:true,"slot":"..."}}
+//   S->C  {"t":"slots-patch","v":{slot,index,ir}}   事件回传后的那一条新 IR
+//   S->C  {"t":"event","v":{"kind":"host.request","rid":"...","method":"clipboardGet",...}}
+//   C->S  {"t":"host.reply","rid":"...","ok":true,"value":"..."}   反向请求的回程
 //   S->C  {"t":"error","id":7,"code":"...","message":"..."}
+//
+// 最后三行是 §插件 UI 能力 那一轮加的。它们不是"第二套协议"：
+//   * `host.request` 复用已有的 `event` 广播通道（后端 push 给 UI 的事件本来就是
+//     一个 `{kind,...}` 视图），只是 kind 换成一个界面认识的名字；
+//   * `host.reply` 是按 `rid` 关联的**一条**回程帧，等价于命令的 `{id}` 关联；
+//   * `slots-event` / `slots-patch` 是「界面 → 插件 handler → 新 IR」这一次往返，
+//     与 `slots` 共用同一份 IR 形状，界面侧只需要替换一个条目。
 //
 // 后端有两种接法（见 createBridgeServer 的 gateway/connection 参数）：
 //   同进程 —— harness.js 起来后把 typertGateway + connection 交给 attachGateway()，
@@ -55,8 +69,17 @@ import { StringDecoder } from 'node:string_decoder';
 import { createSessionLink } from './protocol/session-link.mjs';
 import { createInprocTransport } from './protocol/transport-inproc.mjs';
 import { exportInstalledSlots, SLOTS_EXPORT_TIMEOUT_MS } from './slot-export.mjs';
+import { createHostRequestBus } from './host-requests.mjs';
+import { dispatchSlotEvent, requestWebviewBack } from '../export-slots.mjs';
+import {
+  installPlugin as installPluginWithBuiltin,
+  resolveProfileDir as defaultInstallProfileDir,
+} from '../installer/index.mjs';
 
 export const PROTO = 1;
+
+/** `workspace/follow` baseline 的一次性读取预算（毫秒）。 */
+export const WORKSPACE_STATE_TIMEOUT_MS = 5_000;
 
 // ── PTY ────────────────────────────────────────────────────────────────────
 // `node-pty` 在 Android 上是我们的 shim（android/pty-shim），底下是
@@ -162,6 +185,8 @@ function atomicWriteJson(file, value, mode = 0o600) {
  * @param {number} [opts.handshakeTimeoutMs]
  * @param {number} [opts.maxQueuedBytes]
  * @param {Function} [opts.onLog]
+ * @param {string} [opts.profileDir]             内置安装器的目标 profile（默认由 DSH_HOME 推）
+ * @param {Function} [opts.installPlugin]        内置安装器（测试注入）
  */
 export function createBridgeServer(opts = {}) {
   const {
@@ -182,6 +207,12 @@ export function createBridgeServer(opts = {}) {
     slotsTimeoutMs = SLOTS_EXPORT_TIMEOUT_MS,
     /** `slots` 的导出本体，测试注入假实现来钉住桥自身的合并/缓存契约。 */
     exportSlotsImpl = exportInstalledSlots,
+    /** 内置安装器的 profile 目录；null = 每次安装时按 DSH_HOME 推。 */
+    profileDir = null,
+    /** 内置安装器本体，测试注入假实现（真机上是纯 JS 的那一份）。 */
+    installPlugin: installPluginImpl = installPluginWithBuiltin,
+    /** `workspace-state` 等首帧 baseline 的硬超时；测试把它调短。 */
+    workspaceStateTimeoutMs: workspaceStateTimeoutOpt = WORKSPACE_STATE_TIMEOUT_MS,
     onLog = () => {},
   } = opts;
 
@@ -189,12 +220,44 @@ export function createBridgeServer(opts = {}) {
 
   const token = fixedToken || crypto.randomBytes(32).toString('base64url');
   const clients = new Set();
+  const workspaceStateTimeoutMs = clampInt(workspaceStateTimeoutOpt, 1, 60_000, WORKSPACE_STATE_TIMEOUT_MS);
 
   /// 每个客户端名下的终端：`client -> Map<sid, {term, decoder}>`。
   ///
   /// 用 Map 而不是 WeakMap：客户端断开时必须能遍历它把进程收掉，而 WeakMap
   /// 拿不到 key 列表。代价是「忘了删」会泄漏 —— 断开路径已经显式 delete。
   const terminals = new Map();
+
+  /**
+   * 宿主 → 界面 的反向请求总线（clipboard 走它）。
+   *
+   * transport 每次调用时**现挑**一个 ready 客户端，而不是在 listen 时绑死：
+   * 界面会重连（进程被重启、旋转屏幕、返回前台），绑死一个 socket 的后果是
+   * 第一次重连之后剪贴板永久 E_NO_UI。剪贴板是设备级资源，任何一个客户端
+   * 都能代表用户，所以"挑第一个 ready 的"语义是对的。
+   */
+  const hostRequests = createHostRequestBus({
+    transport: (rid, method, params) => {
+      for (const c of clients) {
+        if (!c.ready || c.doomed) continue;
+        return send(c, { t: 'event', v: { kind: 'host.request', rid, method, params: params ?? {} } });
+      }
+      return false;
+    },
+    // 单向广播（「现在有 N 条待处理交互」）。复用同一条 event 通道，没有回程。
+    // 返回值是"有没有界面收到"：没人听时 hub 不重试 —— 界面每次重连都会重新问
+    // 一次 `slots`，那时的快照就是最新的。
+    notifyTransport: (view) => {
+      let delivered = 0;
+      for (const c of clients) {
+        if (!c.ready || c.doomed) continue;
+        send(c, { t: 'event', v: view });
+        delivered += 1;
+      }
+      if (delivered > 0) stats.eventsOut += 1;
+      return delivered > 0;
+    },
+  });
 
   /// 进行中的插件安装：`requestId -> { startedAt, promise, settled, result }`。
   ///
@@ -243,6 +306,26 @@ export function createBridgeServer(opts = {}) {
   }
 
   /**
+   * 把事件回传后的新 IR 写回缓存。
+   *
+   * 不 invalidate：下一次 `slots` 请求（切页/重连）应当拿到**包含用户刚输入
+   * 内容**的那一份。整包重导会重建组件实例，输入内容与滚动位置都会归零 ——
+   * 那是最容易被当成"输入框坏了"的行为。
+   *
+   * 缓存值是我们自己造的对象，就地替换条目是安全的（不跨进程共享）。
+   */
+  function patchSlotsCache(slot, index, ir) {
+    if (!slotsCache || !slotsCache.value?.slots) return;
+    const cur = slotsCache.value.slots[slot];
+    if (cur === undefined) return;
+    if (Array.isArray(cur)) {
+      if (Number.isInteger(index) && index >= 0 && index < cur.length) cur[index] = ir;
+      return;
+    }
+    if (!Number.isInteger(index) || index === 0) slotsCache.value.slots[slot] = ir;
+  }
+
+  /**
    * 处理 `slots` 命令。
    *
    * 挂 whenGateway 的理由与 `plugins` 一致：listBundles 是 profile 服务，后端
@@ -281,6 +364,11 @@ export function createBridgeServer(opts = {}) {
           bundles,
           names,
           timeoutMs: slotsTimeoutMs,
+          // 会话 id 来自握手：`uiSession.id` 的唯一真实来源。以前这里没有，
+          // 插件拿到的是 `undefined`，于是"当前会话标题"永远渲染不出来。
+          sessionId: client.sessionId ?? null,
+          // 宿主能力入口：clipboard 要借它反向问界面。
+          hostRequest: hostRequests,
         }))
         .then((value) => {
         if (names === null) slotsCache = { key, value, at: Date.now() };
@@ -363,6 +451,123 @@ export function createBridgeServer(opts = {}) {
     return Promise.resolve()
       .then(awaitGateway)
       .then(() => fn(ensureLink()));
+  }
+
+  /**
+   * 读一次 `workspace/follow` 的 baseline 帧，取 registry 的归档集合。
+   *
+   * 为什么是一次性读而不是长驻订阅：归档状态的所有写都来自本机 UI 的
+   * `archiveSession` / `unarchiveSession`（返回值就是完整集合），手机端只缺
+   * 一个启动基线。长驻流要多一套重连/去重/关闭的生命周期，收益只有「别的
+   * 设备归档时这边实时变化」这一条，不是当前需求。
+   *
+   * 流只读第一帧，读完立刻 `return()` + abort，不留在后台占资源。
+   */
+  async function readWorkspaceState() {
+    if (!inproc || !inproc.gateway || typeof inproc.gateway.stream !== 'function') {
+      throw Object.assign(
+        new Error('workspace-state 需要同进程 gateway（当前载体不支持）'),
+        { code: 'workspace-state-unsupported' },
+      );
+    }
+    const connection = inproc.connection;
+    if (!connection || typeof connection.createPeer !== 'function') {
+      throw Object.assign(
+        new Error('workspace-state 需要 connection.createPeer()'),
+        { code: 'workspace-state-unsupported' },
+      );
+    }
+
+    const peer = connection.createPeer({ principal: { kind: 'owner' } });
+    const controller = new AbortController();
+    let timer = null;
+    let iterator = null;
+
+    const closeStream = () => {
+      try { controller.abort(Object.assign(new Error('workspace-state closed'), { code: 'workspace-state-closed' })); } catch { /* 已中止 */ }
+      const it = iterator;
+      iterator = null;
+      try {
+        const ret = it?.return?.();
+        if (ret && typeof ret.catch === 'function') ret.catch(() => {});
+      } catch { /* 已结束 */ }
+    };
+
+    try {
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(Object.assign(
+            new Error(`workspace/follow baseline 在 ${workspaceStateTimeoutMs}ms 内未返回`),
+            { code: 'workspace-state-timeout' },
+          ));
+        }, workspaceStateTimeoutMs);
+        timer.unref?.();
+      });
+
+      const opening = Promise.resolve().then(() => inproc.gateway.stream({
+        namespace: 'workspace',
+        method: 'follow',
+        args: {},
+        peer,
+        signal: controller.signal,
+      }));
+      // 超时后流才打开时也要关掉，否则会留下一台没人读的流。
+      opening.then((late) => {
+        if (controller.signal.aborted) {
+          try {
+            const ret = late?.return?.();
+            if (ret && typeof ret.catch === 'function') ret.catch(() => {});
+          } catch { /* 已结束 */ }
+        }
+      }, () => {});
+
+      const stream = await Promise.race([opening, timeout]);
+      iterator = stream && typeof stream.next === 'function'
+        ? stream
+        : (stream && typeof stream[Symbol.asyncIterator] === 'function' ? stream[Symbol.asyncIterator]() : null);
+      if (!iterator) {
+        throw Object.assign(
+          new Error('workspace/follow 没有返回可迭代的流'),
+          { code: 'workspace-state-bad-frame' },
+        );
+      }
+      const nextPromise = Promise.resolve(iterator.next());
+      nextPromise.catch(() => {});
+      const step = await Promise.race([nextPromise, timeout]);
+      if (!step || step.done === true) {
+        throw Object.assign(
+          new Error('workspace/follow 在 baseline 之前就结束了'),
+          { code: 'workspace-state-bad-frame' },
+        );
+      }
+      let frame = step.value;
+      if (typeof frame === 'string') {
+        try { frame = JSON.parse(frame); } catch { /* 按坏帧处理 */ }
+      }
+      if (!frame || typeof frame !== 'object' || frame.type !== 'baseline') {
+        throw Object.assign(
+          new Error(`workspace/follow 首帧不是 baseline（type=${frame?.type ?? typeof frame}）`),
+          { code: 'workspace-state-bad-frame' },
+        );
+      }
+      const value = frame.value && typeof frame.value === 'object' ? frame.value : null;
+      if (!value) {
+        throw Object.assign(
+          new Error('workspace/follow baseline 缺少 value'),
+          { code: 'workspace-state-bad-frame' },
+        );
+      }
+      const archivedSessionIds = Array.isArray(value.archivedSessionIds)
+        ? value.archivedSessionIds.filter((id) => typeof id === 'string')
+        : [];
+      const pinnedSessionIds = Array.isArray(value.pinnedSessionIds)
+        ? value.pinnedSessionIds.filter((id) => typeof id === 'string')
+        : [];
+      return { archivedSessionIds, pinnedSessionIds };
+    } finally {
+      if (timer) clearTimeout(timer);
+      closeStream();
+    }
   }
 
   // ---- 载体的选择 --------------------------------------------------------
@@ -800,7 +1005,7 @@ export function createBridgeServer(opts = {}) {
     }, 10 * 60_000);
     entry.expiry.unref?.();
 
-    entry.promise = whenGateway((l) => pmCall(l, 'installBundle', { spec, options }))
+    entry.promise = whenGateway((l) => runInstall(l, { spec, options, entry }))
       .then((value) => {
         entry.settled = true;
         entry.result = trimChangeResult(value);
@@ -808,6 +1013,7 @@ export function createBridgeServer(opts = {}) {
         invalidateSlotsCache(); // 安装完成 = 已装包列表变了，UI 导出必须重算
         onLog('plugin install finished', {
           requestId, target: entry.result?.target, application: entry.result?.application,
+          via: entry.via ?? 'pnpm',
         });
         return entry.result;
       })
@@ -820,6 +1026,184 @@ export function createBridgeServer(opts = {}) {
       });
 
     send(client, { t: 'plugins', op: 'install', v: installSnapshot(requestId, entry), id });
+  }
+
+  // ---- 安装：pnpm 优先，没有 pnpm 时走内置安装器 --------------------------
+  //
+  // 设备上没有 pnpm（runtime.zip 不带它，也没有可执行的 node），
+  // `installBundle` 必然以 `pnpm-missing` 结束。这一条分支就是为那个事实写的：
+  //
+  //   1. 先按原路径调 `installBundle`。桌面/开发机上 pnpm 在，行为完全不变
+  //      （包括 registry 回退、bundles 选择、pnpm 的诊断）。
+  //   2. 只有**明确**是 pnpm 缺失时才换内置安装器。其它失败（网络、404、
+  //      版本冲突）原样报出去 —— 换一条实现重试只会把原因盖掉。
+  //   3. 内置安装器只写 node_modules 与 profile 的 dependencies。启用仍交给
+  //      `setBundleEnabled`（它不跑 pnpm，只改 patch + 重载），这样「装完就能用」
+  //      与 pnpm 路径一致；它失败（比如包没声明 dsh.bundle）降级成 warning。
+
+  /**
+   * 这条结果是不是「这台设备没有 pnpm」。
+   *
+   * 为什么不能只看 `kind === 'pnpm-missing'`：那个 kind 只有 classifyInstallFailure
+   * 拿到 `cause.code === 'ENOENT'` 时才会产生，而 installBundle 走的是
+   * `runPnpm` 的「输出分类」那条路 —— 它只把 pnpm 的 stdout/stderr 拼进 log，
+   * 没有 cause。于是真实设备上的结果是 `kind: 'unknown'` + 一句
+   * `Command failed with ENOENT: pnpm add …`。两个形状都要认，否则降级永远
+   * 不触发（本机实测就是这个结果）。
+   *
+   * 判据必须同时有 ENOENT 与 pnpm：`git` 缺失的 ENOENT 不该把安装切到内置
+   * 安装器（那会把「git 地址不支持」伪装成「能装」）。
+   *
+   * @param {object|null} value ChangeResult
+   */
+  function isPnpmMissing(value) {
+    if (!value || typeof value !== 'object') return false;
+    // 装成功了就不再猜：`changed: true` 说明 pnpm 真的跑完了。否则一句恰好含
+    // 「ENOENT」「pnpm」的警告文本会把一次成功的安装再走一遍内置安装器。
+    if (value.changed === true) return false;
+    if (value.packageResult?.kind === 'pnpm-missing') return true;
+    const text = `${value.packageResult?.output ?? ''}\n${value.packageResult?.diagnostic ?? ''}\n`
+      + `${value.error?.diagnostic ?? ''}`;
+    return /ENOENT/.test(text) && /\bpnpm\b/.test(text);
+  }
+
+  /** 抛出来的错误版本：`pnpm-missing`，或「operation-error + spawn pnpm ENOENT」。 */
+  function isPnpmMissingError(error) {
+    if (!error) return false;
+    if (error.code === 'pnpm-missing') return true;
+    const text = `${error.message ?? ''}\n${error.diagnostic ?? ''}`;
+    return (error.code === 'operation-error' || error.code === undefined)
+      && /ENOENT/.test(text) && /\bpnpm\b/.test(text);
+  }
+
+  /**
+   * 跑一次安装：pnpm 优先，`pnpm-missing` 时改用内置安装器。
+   *
+   * @param {object} l link（`transport.call`）
+   * @param {{spec: string, options: object, entry: object}} job
+   * @returns {Promise<object>} ChangeResult 形状
+   */
+  async function runInstall(l, { spec, options, entry }) {
+    try {
+      const value = await pmCall(l, 'installBundle', { spec, options });
+      if (!isPnpmMissing(value)) return value;
+      onLog('plugin install: pnpm missing, using builtin installer', { spec });
+    } catch (e) {
+      if (!isPnpmMissingError(e)) throw e;
+      onLog('plugin install: pnpm missing, using builtin installer', { spec });
+    }
+    entry.via = 'builtin';
+    return runBuiltinInstall(l, { spec, options, entry });
+  }
+
+  /**
+   * 内置安装器的一次安装。
+   *
+   * 失败**不抛**：桥把失败翻译成 `ChangeResult{application:'failed', error}`，
+   * 这样界面拿到的文案与 pnpm 路径完全同源（`changeFailureText`），而不是一条
+   * `[code] message` 的兜底字符串。
+   *
+   * @param {object} l link
+   * @param {{spec: string, options: object, entry: object}} job
+   * @returns {Promise<object>}
+   */
+  async function runBuiltinInstall(l, { spec, options, entry }) {
+    let report;
+    try {
+      report = await installPluginImpl(spec, {
+        registry: options.registry,
+        profileDir: profileDir ?? defaultInstallProfileDir(),
+        onLog: (event) => {
+          // 阶段只用于文案（resolving → downloading → extracting → done），
+          // 界面按 700ms 轮询，看到的是「正在干什么」，不是精确进度。
+          if (typeof event?.stage === 'string') entry.stage = event.stage;
+          onLog('plugin install stage', {
+            spec, stage: event?.stage, name: event?.name, version: event?.version,
+            index: event?.index, total: event?.total, message: event?.message,
+          });
+        },
+      });
+    } catch (e) {
+      const code = e?.code || 'operation-error';
+      const message = e?.message || String(e);
+      entry.stage = 'done';
+      onLog('plugin install (builtin) failed', { spec, code, message });
+      return builtinFailure(spec, code, message);
+    }
+
+    const warnings = (report.warnings ?? []).map((w) => (typeof w === 'string' ? w : w.message ?? String(w)));
+    let enabled = null;
+    if (options.enabled !== false) {
+      try {
+        // 启用走插件管理器自己的 patch 写入：它知道这个包有没有 dsh.bundle、
+        // 平台是否支持、有没有版本豁免。失败不算安装失败 —— 包已经在盘上了。
+        enabled = await pmCall(l, 'setBundleEnabled', { name: report.root.name, enabled: true });
+        if (enabled?.application === 'failed') {
+          const code = enabled.error?.code ?? 'not-enabled';
+          const diagnostic = typeof enabled.error?.diagnostic === 'string' ? `：${enabled.error.diagnostic}` : '';
+          warnings.push(`已安装，但未能启用（${code}）${diagnostic}`);
+          onLog('plugin install: enable refused', { spec, code });
+        }
+      } catch (e) {
+        warnings.push(`已安装，但未能自动启用（${e?.code || 'plugin-manager'}）：${e?.message || e}`);
+        onLog('plugin install: enable failed', { spec, code: e?.code, message: e?.message });
+      }
+    }
+
+    entry.stage = 'done';
+    const application = typeof enabled?.application === 'string'
+      ? enabled.application
+      : 'restart-required';
+    const result = {
+      changed: true,
+      application: application === 'failed' ? 'restart-required' : application,
+      stage: 'install',
+      target: report.root.name,
+      version: report.root.version,
+      restartReason: application === 'applied' ? null : 'no-hmr',
+      warnings: warnings.length > 0 ? warnings : null,
+      bundle: { name: report.root.name, version: report.root.version, installed: report.installed },
+      // 没有 pnpm 的 packageResult 可给，但界面会用它显示「这次是怎么装的」。
+      packageResult: {
+        kind: 'builtin',
+        exitCode: 0,
+        timedOut: false,
+        truncated: false,
+        logPath: null,
+        output: `builtin installer: ${report.root.name}@${report.root.version}`,
+        outputBytes: 0,
+      },
+    };
+    onLog('plugin install (builtin) finished', {
+      spec, name: report.root.name, version: report.root.version, packages: report.installed.length,
+    });
+    return result;
+  }
+
+  /**
+   * 内置安装器失败 → ChangeResult。
+   *
+   * @param {string} spec
+   * @param {string} code 失败码（见 installer/index.mjs 的表）
+   * @param {string} message
+   */
+  function builtinFailure(spec, code, message) {
+    return {
+      changed: false,
+      application: 'failed',
+      stage: 'install',
+      target: spec,
+      error: { code, diagnostic: message },
+      packageResult: {
+        kind: code,
+        exitCode: null,
+        timedOut: false,
+        truncated: false,
+        logPath: null,
+        output: message,
+        outputBytes: message.length,
+      },
+    };
   }
 
   function handlePlugins(client, msg, id) {
@@ -1140,6 +1524,97 @@ export function createBridgeServer(opts = {}) {
         handleSlots(client, msg, msg.id ?? null);
         return;
 
+      // 界面把一次插件 UI 事件送回来（输入框变了、列表项被拖到新位置）。
+      // 派发到 JS 侧的那个 handler，再把**受影响那一条**重渲染后广播出去。
+      //
+      // 为什么不整包重导：打字时每 150ms 一次，一次全量导出要重新 loadPlugin
+      // 40 个包（秒级），而且会把用户正在输入的组件实例整个换掉 —— 输入框焦点
+      // 与光标位置全丢。这里只重渲染那一条，界面侧替换一个条目。
+      case 'slots-event': {
+        const id = msg.id ?? null;
+        if (typeof msg.eventId !== 'string' || !msg.eventId) {
+          send(client, { t: 'error', id, code: 'slots-event', message: 'slots-event needs eventId' });
+          return;
+        }
+        dispatchSlotEvent(msg.eventId, msg.payload && typeof msg.payload === 'object' ? msg.payload : {})
+          .then((r) => {
+            if (!r.ok) {
+              send(client, { t: 'error', id, code: r.code || 'slots-event', message: r.message || 'event failed' });
+              return;
+            }
+            if (r.ir && r.slot) {
+              patchSlotsCache(r.slot, r.index, r.ir);
+              broadcast({ t: 'slots-patch', v: { slot: r.slot, index: r.index, ir: r.ir } });
+            }
+            send(client, { t: 'slots-event', id, v: { ok: true, slot: r.slot ?? null, stale: !!r.stale } });
+          })
+          .catch((e) => send(client, {
+            t: 'error', id, code: e?.code || 'slots-event', message: e?.message || String(e),
+          }));
+        return;
+      }
+
+      // ── 网页视图的反向命令（返回键）─────────────────────────────────────
+      // 一条命令一族 op，与 `plugins` / `pty` 同一套风格：`{t:'webview', op:'back',
+      // viewId}`。帧的形状没有新东西 —— requestId（`id`）、`v` 载荷、`error` 回包
+      // 全沿用既有约定，所以 Dart 侧那条 `request()` 直接就能用。
+      //
+      // 为什么需要反向命令：返回键先到**原生**（Activity 的 onBackPressed），而
+      // 导航历史的真相在**插件**那一侧（`BrowserNavigation.entries/index`）。原生
+      // 直接 `webView.goBack()` 的话，插件会把这次回退当成一次新的导航继续往后
+      // 追加，历史越走越偏（[A,B] 按一次返回变成 [A,B,A]）。所以原生把意图送到
+      // 这里，由这里调插件自己的 `goBack(tabId)`，再由它重建 iframe → 新 IR →
+      // Flutter 下发 `navigate` → 原生 WebView 真的后退一步。只有**没有控制器**
+      // 时才退回原生 goBack（见 `requestViewBack` 的 code 表）。
+      //
+      // `handled:false` 是正常回包（不是 `error`）：Dart 侧要按 `code` 分派下一步，
+      // 而"这块视图没有插件控制器"恰恰是最常见的一支。
+      case 'webview': {
+        const id = msg.id ?? null;
+        const op = typeof msg.op === 'string' && msg.op ? msg.op : 'back';
+        if (op !== 'back') {
+          send(client, { t: 'error', id, code: 'webview', message: `unknown webview op ${op}` });
+          return;
+        }
+        const viewId = typeof msg.viewId === 'string' ? msg.viewId.trim() : '';
+        if (!viewId) {
+          send(client, { t: 'error', id, code: 'webview', message: 'webview back needs a viewId' });
+          return;
+        }
+        Promise.resolve()
+          .then(() => requestWebviewBack(viewId))
+          .then((r) => {
+            if (r.ir && r.slot) {
+              patchSlotsCache(r.slot, r.index, r.ir);
+              broadcast({ t: 'slots-patch', v: { slot: r.slot, index: r.index, ir: r.ir } });
+            }
+            if (!r.handled) onLog('webview back not handled', { viewId, code: r.code ?? null });
+            send(client, {
+              t: 'webview',
+              op: 'back',
+              id,
+              v: {
+                handled: r.handled === true,
+                code: r.code ?? null,
+                slot: r.slot ?? null,
+                index: r.index ?? null,
+                stale: r.stale === true,
+              },
+            });
+          })
+          .catch((e) => send(client, {
+            t: 'error', id, code: e?.code || 'webview', message: e?.message || String(e),
+          }));
+        return;
+      }
+
+      // 反向请求的回程（`host.request` 的应答）。`rid` 由 Node 侧生成并随请求
+      // 发出，界面原样带回；未知 rid 静默丢弃（重复回包 / 超时后才到）。
+      case 'host.reply': {
+        const settled = hostRequests.resolve(msg.rid, msg.ok !== false, msg.value, msg.error ?? null);
+        if (!settled) onLog('host.reply for unknown rid', String(msg.rid).slice(0, 8));
+        return;
+      }
       case 'models': {
         const id = msg.id ?? null;
         whenGateway((l) => l.loadModels({ sessionId: msg.sessionId || client.sessionId }))
@@ -1181,6 +1656,19 @@ export function createBridgeServer(opts = {}) {
           })
           .catch((e) => send(client, {
             t: 'error', id, code: e?.code || 'rpc', message: e?.message || String(e),
+          }));
+        return;
+      }
+
+      // 归档集合的初始基线。归档状态不存在于 `SessionSummary` 里，也不在
+      // `session.list` 里，它是 workspace registry 的一份独立集合；`workspace/follow`
+      // 是 stream（不是 unary），所以这里直接开流读第一帧 baseline，读完关掉。
+      case 'workspace-state': {
+        const id = msg.id ?? null;
+        whenGateway(() => readWorkspaceState())
+          .then((v) => send(client, { t: 'workspace-state', id, v }))
+          .catch((e) => send(client, {
+            t: 'error', id, code: e?.code || 'workspace-state', message: e?.message || String(e),
           }));
         return;
       }
@@ -1368,6 +1856,9 @@ export function createBridgeServer(opts = {}) {
     get transportKind() { return inproc ? 'inproc' : 'http'; },
     /** Test hook: push a view as if the host emitted it. */
     _emit: (view) => broadcast({ t: 'event', v: view }),
+    /** Test hook: 走一次反向请求（真实路径是插件调 ctx.clipboard）。 */
+    _hostRequest: (method, params, o) => hostRequests.request(method, params, o),
+    _hostRequestStats: () => hostRequests.stats(),
     _state: (state) => broadcast({ t: 'state', v: state }),
     stats: () => ({ ...stats, clients: clients.size }),
     clientCount: () => clients.size,

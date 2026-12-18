@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      无障碍设置页里展示给用户的说明。必须写清「读什么、为什么读、什么时候读」：
+      这是用户在系统设置里授权前唯一能看到的一段文字，含糊其辞的说明等于骗授权。
+    -->
+    <string name="phone_a11y_description">让 DSH 手机助手读取当前屏幕上的文字与控件、执行点击和滑动、并在你要求时截图，以便按你的指令操作手机。只在任务进行中读取，不会在后台持续录制；密码、验证码、支付和系统设置始终交还给你自己处理。</string>
+
+    <!--
+      录屏（MediaProjection）前台服务的通知。前台服务必须有一条可见通知，
+      文案只说明「正在录屏、用户可随时停止」，不暗示任何具体画面内容。
+    -->
+    <string name="screen_capture_channel">屏幕截取</string>
+    <string name="screen_capture_channel_description">截图方式选择「录屏授权」时显示；停止授权后这条通知消失</string>
+    <string name="screen_capture_notification_title">正在使用录屏授权</string>
+    <string name="screen_capture_notification_text">截图方式为录屏；在「设置 → 手机助手」里可随时停止授权</string>
+</resources>

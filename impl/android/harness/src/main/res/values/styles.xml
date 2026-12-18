@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      录屏授权页（ScreenCaptureActivity）的主题。
+
+      它不是给用户看的页面：用户看到的应该是系统的「开始录屏」弹窗。所以这里
+      把能去掉的全部去掉 —— 背景透明、没有标题栏、没有淡入淡出、不调暗背景。
+      少一条的表现都是「点授权时界面闪一下黑屏」，在低端机（鸿蒙 3 / Android 10
+      底座）上尤其明显。
+    -->
+    <style name="Theme.Dsh.Transparent" parent="@android:style/Theme.Translucent.NoTitleBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
+</resources>

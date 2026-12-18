@@ -16,6 +16,16 @@ const JUSTIFY = { 'flex-start': 'JUSTIFY_FLEX_START', center: 'JUSTIFY_CENTER', 
 const num = (v, fb) => (typeof v === 'number' ? v : fb);
 const isPct = (v) => v && typeof v === 'object' && 'pct' in v;
 
+/**
+ * 有"固有小尺寸"的替换元素：`<iframe>` / webview 载体 / `<canvas>` / 视频。
+ *
+ * 这些标签在浏览器里没有 CSS 尺寸也不是 0×0 —— HTML 规范给它们 300×150 的默认
+ * 尺寸。布局引擎必须照做，否则"插件只给了 class、尺寸写在样式表里"的那种 iframe
+ * 会量成 0，而 `getBoundingClientRect()` 恰恰是要与浏览器对齐的东西。
+ * `<img>` 不在里面：它的固有尺寸来自图片本身，我们拿不到。
+ */
+const REPLACED_LIMITS = new Set(['iframe', 'webview', 'canvas', 'video']);
+
 /** Rough advance width: CJK ~1em, latin ~0.55em, space 0.28em, mono ~0.6em. */
 function measureText(text, size, mono) {
   let w = 0;
@@ -92,6 +102,15 @@ function applyStyled(yoga, node) {
     else if (typeof v === 'number') yoga[set](v);
     else if (v === 'auto') yoga[set + 'Auto']?.();
   };
+  // 替换元素（replaced element）的默认尺寸：CSS 2.1 §10.6.2 / HTML 规范里
+  // `<iframe>`、`<canvas>`、`<video>` 在没有 CSS 尺寸时都是 300×150。少了这一条，
+  // 一个"插件只写了 class、尺寸交给样式表"的 iframe 会量成 0×0 —— 与浏览器里
+  // 的实际结果不一致，而 `getBoundingClientRect()` 的用途正是对上浏览器。
+  // 显式 CSS 尺寸仍然优先（下面 dim() 会覆盖）。
+  if (REPLACED_LIMITS.has(node.t) && l.width == null && l.height == null) {
+    yoga.setWidth(300);
+    yoga.setHeight(150);
+  }
   dim('setWidth', 'setWidthPercent', l.width);
   dim('setHeight', 'setHeightPercent', l.height);
   dim('setMinWidth', 'setMinWidthPercent', l.minWidth);

@@ -1,7 +1,58 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!--
+      录屏（MediaProjection）用的前台服务类型权限。
+
+      targetSdk 34+ 时，`startForeground(type=mediaProjection)` 没有这条声明会直接
+      抛 SecurityException —— 而调用点在「用户刚点完授权」之后，失败形态是
+      「点了允许，截图仍然报错」，很难从日志里联想到权限。声明是 API 34 才引入的，
+      装在旧系统上只是一条被忽略的普通权限，不影响安装。
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+
+    <!--
+      操作悬浮条（PhoneOverlay）。
+
+      `SYSTEM_ALERT_WINDOW` 是**普通权限**：声明即有，但真正能不能画悬浮窗由用户决定
+      —— 系统设置里的「显示在其他应用上层」开关，真值以 `Settings.canDrawOverlays`
+      为准（PhoneOverlay.show 在没有它时返回 overlay-permission-required，而不是崩）。
+      声明缺失的话 `addView(TYPE_APPLICATION_OVERLAY)` 会直接 SecurityException。
+    -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <!--
+      Android 11 起有包可见性限制：不声明这条 <queries>，queryIntentActivities 对
+      桌面启动图标返回空列表，`phone_apps` 会看起来像「这台机器没装应用」。
+      只声明 MAIN/LAUNCHER 是官方允许的最小范围 —— 不需要 QUERY_ALL_PACKAGES。
+    -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <application>
+        <!--
+          Shizuku provider：Shizuku 用它把 binder 交给本应用（`Shizuku.pingBinder()`
+          能返回 true 的唯一前提）。
+
+          * authority 必须是 `<applicationId>.shizuku` —— Shizuku 应用按这个字符串
+            找 provider，写成固定包名的话探针包（ai.dsh.probe）会认不到。
+          * `exported=true` + `INTERACT_ACROSS_USERS_FULL` 权限：这两条来自官方 README，
+            不是可选项。没有权限声明时 provider 会被系统拦住，表现是 pingBinder 永远 false。
+          * `multiprocess=false`：只在主进程注册。`:harness` 进程不需要 binder，
+            在那里也注册一份会让 Shizuku 侧看到两个同 authority 的 provider。
+        -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
         <!--
           A dedicated process, not a thread. node's event loop is process-global,
           libnode cannot be restarted in-process, and fd 1 is redirected for
@@ -34,6 +85,61 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="on-device coding agent runtime: runs a local Node.js harness that answers the user's requests without any server-side processing" />
         </service>
+
+        <!--
+          「DSH 手机助手」无障碍服务。
+
+          * `BIND_ACCESSIBILITY_SERVICE` 是系统权限：只有系统（AccessibilityManagerService）
+            能绑定这个服务，普通应用拿到 exported=true 也绑不上。
+          * `exported=true` + intent-filter 是系统发现服务的唯一方式，缺一不可。
+          * label 用中文：用户在系统无障碍列表里看到的名字，与 App 内设置页同一串字。
+
+          不写 `android:process` —— 它要跑在默认进程（见 PhoneAccessibilityService 的类注释）。
+        -->
+        <service
+            android:name=".phone.PhoneAccessibilityService"
+            android:exported="true"
+            android:label="DSH 手机助手"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/phone_accessibility_service" />
+        </service>
+
+        <!--
+          工具服务（本地 HTTP 端点）的宿主。不导出、不给 intent-filter：只有本 App
+          的 `:harness` 进程与无障碍服务会 start 它。
+        -->
+        <service
+            android:name=".phone.PhoneToolService"
+            android:exported="false" />
+
+        <!--
+          截图方式选「录屏授权」时的两个组件。
+
+          * ScreenCaptureActivity：透明、无动画、不进最近任务。它只负责弹一次
+            `createScreenCaptureIntent()` 并把 resultCode/data 交回
+            ScreenCaptureManager，然后 finish()。`noHistory` 让它不会在返回栈里留
+            一层（用户按返回不该回到一个空白的授权页）。
+          * ScreenCaptureService：`foregroundServiceType="mediaProjection"`。API 34
+            起，`getMediaProjection()` 必须在一个已经以该类型走到前台的服务里调用。
+            代码顺序见 ScreenCaptureManager 的类注释，manifest 只是让类型合法。
+        -->
+        <activity
+            android:name=".phone.ScreenCaptureActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.Dsh.Transparent" />
+
+        <service
+            android:name=".phone.ScreenCaptureService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
     </application>
 
 </manifest>

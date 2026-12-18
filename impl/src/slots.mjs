@@ -23,17 +23,26 @@ export function toDisposable(v) {
 export function createSlotRegistry({ owner = null } = {}) {
   const byName = new Map();
   const disposables = [];
+  /** `provideRoot()` 收下的根声明（只记账，见该方法注释）。 */
+  const rootDeclarations = [];
+  /** `installScope()` 装的作用域适配器（同上）。 */
+  const scopes = new Map();
   let disposed = false;
 
   const push = (entry) => {
     if (disposed) return { dispose() {} };
-    if (!byName.has(entry.name)) byName.set(entry.name, []);
-    byName.get(entry.name).push(entry);
-    byName.get(entry.name).sort((a, b) => (a.meta.order ?? 0) - (b.meta.order ?? 0));
+    // 上游的条目是 `{ options, Component }` —— `options` 就是注册时那份声明。
+    // 插件里 `entry.options.key` / `entry.options.id` 的写法很常见
+    // （plugin-manager 的 `keysOf()` 直接读它），只挂 `meta` 会让它们读到
+    // undefined 并静默少算一批贡献。两个名字指向同一个对象，老代码不受影响。
+    const record = { ...entry, options: entry.meta };
+    if (!byName.has(record.name)) byName.set(record.name, []);
+    byName.get(record.name).push(record);
+    byName.get(record.name).sort((a, b) => (a.meta.order ?? 0) - (b.meta.order ?? 0));
     return {
       dispose() {
-        const list = byName.get(entry.name) || [];
-        const i = list.indexOf(entry);
+        const list = byName.get(record.name) || [];
+        const i = list.indexOf(record);
         if (i !== -1) list.splice(i, 1);
       },
     };
@@ -144,6 +153,36 @@ export function createSlotRegistry({ owner = null } = {}) {
     names() {
       return [...byName.keys()];
     },
+    /**
+     * `slots.provideRoot(decl)` —— 根作用域的标准 kit 来源。
+     *
+     * 上游 SlotCore 用它把"这棵树根上该注入哪些 hook"登记进去
+     * （session 包：`hooks: { sessions, sessionStatus }`、
+     * `keyedHooks: { sessionRetainInfo, sessionAccess }`）。我们不去执行这些
+     * 声明（构建期没有会话树），但**必须收下并返回可用的 dispose** ——
+     * 少了这个方法，session / chat / context-menu / workspace 四个包的 apply
+     * 立刻抛 `provideRoot is not a function`，插槽数归零。
+     */
+    provideRoot(decl) {
+      if (!decl || typeof decl !== 'object') return { dispose() {} };
+      rootDeclarations.push(decl);
+      let active = true;
+      return { dispose() { if (!active) return; active = false; const i = rootDeclarations.indexOf(decl); if (i !== -1) rootDeclarations.splice(i, 1); } };
+    },
+    /** 诊断：根上被声明过的 kit（插件数量不多，读它比读代码快）。 */
+    rootDecls: () => [...rootDeclarations],
+    /**
+     * `slots.installScope(name, adapter)` —— 装一个作用域适配器。
+     * 用途同 provideRoot：登记 + 可释放。scope 名字会出现在诊断里。
+     */
+    installScope(name, adapter) {
+      if (typeof name !== 'string' || !name) return { dispose() {} };
+      scopes.set(name, adapter ?? null);
+      let active = true;
+      return { dispose() { if (!active) return; active = false; scopes.delete(name); } };
+    },
+    /** 诊断：装了哪些作用域。 */
+    scopeNames: () => [...scopes.keys()],
     count() {
       let n = 0;
       for (const list of byName.values()) n += list.length;
@@ -152,6 +191,8 @@ export function createSlotRegistry({ owner = null } = {}) {
     dispose() {
       disposed = true;
       while (disposables.length) { try { disposables.pop().dispose?.(); } catch { /* keep draining */ } }
+      rootDeclarations.length = 0;
+      scopes.clear();
       byName.clear();
     },
   };
@@ -216,12 +257,21 @@ function isPluginClass(fn) {
 export function createPluginContext({ slots, services = null, table = {}, registry = null, owner = null, stack = null, onError = null }) {
   // services.get is already registry-aware (provided -> per-plugin base ->
   // shared -> stub), so this stays a one-line delegation.
+  // ── 但插件的**自 provide** 必须先查 ─────────────────────────────────────
+  // `ctx.plugin(Service)` 让服务把自己的实例 reflect.provide 到**这个 ctx** 上
+  // （cordis Service 构造函数干的事）。那个实例落在 per-ctx 的 table 里，如果
+  // resolve 先问 services.get，就会拿到 laxService 兜底 —— commands 的
+  // `scope.commandUi`、input-trigger 的 `scope.inputTriggers`、model-selection
+  // 的 `scope.modelDirectories` 全是这么变哑的（inject 拿 Promise 当控制器）。
+  // cordis 语义本来就是"ctx 自己 provide 的名字在本 ctx 上可见"，所以 table 优先。
   const resolve = (name) => {
+    if (name in table) return table[name];
     if (services?.get) return services.get(name);
     if (registry) return registry.get(name);
     return table[name];
   };
   const hasService = (name) => {
+    if (name in table) return true;
     if (registry) return registry.has(name);
     if (services?.has) return services.has(name);
     return name in table;

@@ -1,12 +1,12 @@
 // Load a plugin the way the app will: script -> __ModuleLoader__ -> apply(ctx).
 import { readFileSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { registerHostModules } from './esm/register.mjs';
 import { createRoot } from './reconciler.mjs';
 import { createSlotRegistry, createPluginContext } from './slots.mjs';
 import { createServices } from './services.mjs';
-import { createHostEnvironment } from './loader.mjs';
+import { createHostEnvironment, HOST_GLOBAL_KEYS, HOST_TIMER_KEYS } from './loader.mjs';
 import { collectCss, parseCss } from './css.mjs';
 import { createMeasurementBus } from './measure.mjs';
 import { withCrashGuard, withCrashGuardSync } from './crash-guard.mjs';
@@ -128,11 +128,19 @@ async function loadEsmUnlocked(dir, opts = {}) {
   const serviceTable = createServices({
     slots, bus: measureBus, dom: null, transport: services.transport || null,
     shared: host?.shared || null, registry,
+    // 本轮：宿主能力的入口随 loadPlugin 传进来（见 host/slot-export.mjs）。
+    // 构建期这些都缺省为 null，此时 clipboard 以 E_NO_UI 拒绝而不是给空串。
+    hostRequest: services.hostRequest ?? null,
+    sessionId: services.sessionId ?? null,
+    workspaceRoot: services.workspaceRoot ?? null,
   });
   const env = createHostEnvironment({
     createRootImpl: createRoot, bus: measureBus, services: serviceTable.base,
     fetchImpl: serviceTable.base.io.fetch,
     onError: (e, who) => errors.push({ stage: `factory:${who}`, message: e.message, stack: e.stack }),
+    // `require.async` 只允许从插件自己的目录取分包（见 loader.mjs）。
+    // require.async 的分包在入口文件旁边（lib/client.pdf.js），不是包根。
+    entryDir: dirname(clientPath),
   });
   serviceTable.base.dom = env.document;
   serviceTable.local.dom = env.document;
@@ -140,11 +148,18 @@ async function loadEsmUnlocked(dir, opts = {}) {
   // Promote the shim to the real global scope for the duration of the load.
   const g = globalThis;
   const saved = new Map();
-  for (const k of ['window', 'document', 'self', 'navigator', 'localStorage', 'requestAnimationFrame', 'cancelAnimationFrame', 'matchMedia', 'getComputedStyle', 'HTMLElement', 'Element', 'MutationObserver', 'ResizeObserver', 'IntersectionObserver']) {
+  // 定时器一起提升：ESM 插件用的是**全局** setTimeout，不换掉的话插件树里的
+  // Toast / 轮询回调抛错就是一次进程级 uncaughtException（见 loader.mjs 的
+  // HOST_TIMER_KEYS）。用 ref 版而不是沙箱那个 unref 版 —— 后者的定时器不撑住
+  // 事件循环，插件的 `await` 会在循环空掉时永远挂起。
+  for (const k of [
+    ...HOST_GLOBAL_KEYS, ...HOST_TIMER_KEYS,
+  ]) {
     const desc = Object.getOwnPropertyDescriptor(g, k);
     saved.set(k, desc);
+    const value = env.window[HOST_TIMER_KEYS.includes(k) ? `${k}Ref` : k];
     try {
-      Object.defineProperty(g, k, { value: env.window[k], configurable: true, writable: true });
+      Object.defineProperty(g, k, { value, configurable: true, writable: true });
     } catch { /* getter-only globals stay as they are */ }
   }
 
@@ -226,6 +241,11 @@ export function loadPlugin(dir, { services = {}, bus = null, entry = null, host 
   const serviceTable = createServices({
     slots, bus: measureBus, dom: null, transport: services.transport || null,
     shared: host?.shared || null, registry,
+    // 本轮：宿主能力的入口随 loadPlugin 传进来（见 host/slot-export.mjs）。
+    // 构建期这些都缺省为 null，此时 clipboard 以 E_NO_UI 拒绝而不是给空串。
+    hostRequest: services.hostRequest ?? null,
+    sessionId: services.sessionId ?? null,
+    workspaceRoot: services.workspaceRoot ?? null,
   });
   const env = createHostEnvironment({
     createRootImpl: createRoot,
@@ -233,6 +253,8 @@ export function loadPlugin(dir, { services = {}, bus = null, entry = null, host 
     services: serviceTable.base,
     fetchImpl: serviceTable.base.io.fetch,
     onError: (e, who) => errors.push({ stage: `factory:${who}`, message: e.message, stack: e.stack }),
+    // `require.async` 只允许从插件自己的目录取分包（见 loader.mjs）。
+    entryDir: dirname(clientPath),
   });
   serviceTable.base.dom = env.document;
   serviceTable.local.dom = env.document;

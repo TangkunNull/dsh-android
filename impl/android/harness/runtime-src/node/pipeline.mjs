@@ -4,11 +4,12 @@
 import * as React from 'react';
 import { createRoot } from './reconciler.mjs';
 import { serialize, resetIds } from './ir.mjs';
+import { openIrScope, closeIrScope } from './dom-bridge.mjs';
 import { compileIR } from './compile.mjs';
 import { layoutIR } from './layout.mjs';
 import { pluginBoundary } from './errors.mjs';
 import { getActiveBus, setActiveBus, createMeasurementBus } from './measure.mjs';
-import { createSlotProps } from './host/slot-props.mjs';
+import { createSlotProps, propsForEntry } from './host/slot-props.mjs';
 
 /** Render any React component to a styled IR tree. */
 export function renderComponent(Component, props = {}, { width = 390, height = 844, bus = null, rules = [] } = {}) {
@@ -19,7 +20,15 @@ export function renderComponent(Component, props = {}, { width = 390, height = 8
   if (active?.viewport) { active.viewport.width = width; active.viewport.height = height; }
   const container = { children: [], onCommit: null };
   const root = createRoot(container);
-  root.render(React.createElement(Component, props));
+  // 渲染作用域：`useLayoutEffect` 里 `document.getElementById(viewportId)` 要能
+  // 找到这次渲染出来的 IR 节点（结构桥，见 dom-bridge.mjs）。传的是**同一个**
+  // children 数组引用 —— commit 阶段往里 push，effect 触发时它已经填好了。
+  const scope = openIrScope(container.children);
+  try {
+    root.render(React.createElement(Component, props));
+  } finally {
+    closeIrScope(scope);
+  }
   const nodes = container.children.filter(Boolean);
   if (!nodes.length) return { styled: null, tree: null, rects: {}, nodes: 0 };
 
@@ -28,19 +37,6 @@ export function renderComponent(Component, props = {}, { width = 390, height = 8
   const tree = layoutIR(styled, null, { width, height, bus });
   return { styled, tree, rects: countNodes(styled), empty: false };
 }
-
-/** Props the host owns. A plugin's `inject()` must not be able to replace the
- *  context or the React identity of the element: that turns a panel into a
- *  remote control for the renderer.
- *
- *  `t` and `locale` are deliberately NOT here. `register({ inject: () => ({ t }) })`
- *  is how a plugin hands its component a translation function bound to its own
- *  namespace — filtering it out silently gave relay the global `t`, and
- *  `t('panelDeleteDone')` then returned a string where the caller expected a
- *  formatter. That regression is why this list is short and specific. */
-const HOST_PROPS = new Set([
-  '__ctx', 'ctx', 'children', 'key', 'ref', '__proto__', 'constructor', 'prototype',
-]);
 
 /** 每个插件一份 props（196 个 hook 的快照必须稳定引用，见 slot-props.mjs）。 */
 const PROPS_CACHE = new WeakMap();
@@ -80,37 +76,20 @@ export function renderSlot(plugin, slotName, props = {}, opts = {}) {
     // service, the slot name and the entry meta. Plugins destructure `{ t }` in
     // their component signature, so omitting it breaks them at first render.
     const ctx = plugin.ctx;
-    // `register({ inject: () => ({ api }) }, Component)` is how a plugin hands
-    // its own runtime to its panel — the console plugin's whole settings tab
-    // renders from `api.bootstrap`, so skipping this leaves props.api undefined.
-    let injected = {};
-    if (typeof entry.meta.inject === 'function') {
-      try {
-        const v = entry.meta.inject();
-        if (v && typeof v === 'object') {
-          // Copy inside the try: a getter that throws would otherwise escape
-          // pluginBoundary and blank the whole screen during a render pass.
-          for (const k of Object.keys(v)) {
-            if (HOST_PROPS.has(k)) continue;
-            injected[k] = v[k];
-          }
-        }
-      } catch { injected = {}; }   // an injector that throws contributes nothing
-    }
-    const out = renderComponent(Component, {
-      // base 先铺：t / renderSlot / 196 个 hook / 动作全都是 own property，
-      // 插件里 `{...props}` 展开时不会丢（Proxy 会丢，见 slot-props.mjs 注释）。
-      ...base,
+    // 持有方字段的空态 + `entry.meta.inject()` + store 的 `useStore`/`actions`
+    // 全部走**同一张表**（host/slot-contract.mjs）。这里以前是手抄的一份简化
+    // 逻辑：inject 拿到的是空动作面、`hooks`/`keyedHooks` 根本没绑成 hook。
+    // 两条路径不一致的后果是"扫描说有内容、真机上是空盒子"。
+    const entryProps = propsForEntry(base, slotName, entry, {
       __ctx: ctx, ctx, sessionId: 's', slot: slotName, meta: entry.meta,
-      getLang: ctx.locale?.getLang, subscribeLang: ctx.locale?.subscribe,
+      getLang: ctx?.locale?.getLang, subscribeLang: ctx?.locale?.subscribe,
       // Plugin-manager slots are rendered per entry; give them the shape the
       // real host passes instead of leaving `subject` undefined.
       subject: props.subject || { kind: 'bundle', pkg: { name: plugin.id, version: plugin.pkg?.version || '0.0.0' } },
-      // inject 在 host props **之后**：`register({ inject: () => ({ t }) })` 是
-      // 插件把自己的命名空间 t 交给组件的方式，必须能覆盖宿主那份。
-      ...injected,
+      // 调用方显式传的 props 最优先（上游 ownerProps 也是最后铺的一层）。
       ...props,
-    }, { rules: plugin.rules, bus: plugin.bus, ...opts });
+    });
+    const out = renderComponent(Component, entryProps, { rules: plugin.rules, bus: plugin.bus, ...opts });
     results.push({ meta: entry.meta, ...out });
   }
   const ok = results.filter((r) => r.styled);
@@ -181,8 +160,10 @@ export function gradePlugin(plugin, opts = {}) {
   if (rendered === 0) return { grade: 'C', reason: 'no slot rendered', slots: report, nodes, caps };
   if (heavy.length) {
     // `iframe` 已经能画 srcdoc；剩下画不出来的是「只有 src、内容要真去加载」
-    // 的那一类。原因写清楚，否则读矩阵的人会以为桥还没做。
-    const why = heavy.map((c) => (c === 'iframe' ? 'iframe(src-only)' : `${c} bridge (P3.5)`)).join('/');
+    // 的那一类。这里**不是**说"桥还没做" —— 是产品决策：零 WebView，
+    // 所以外链 iframe 永远不会被加载。原因必须写成策略，否则读矩阵的人会
+    // 一直等一个不会来的实现。
+    const why = heavy.map((c) => (c === 'iframe' ? 'iframe(零 WebView 策略)' : `${c} bridge (P3.5)`)).join('/');
     return { grade: 'B', reason: `needs ${why}`, slots: report, nodes, caps };
   }
   if (rendered < slots.length) return { grade: 'B', reason: 'partial slots', slots: report, nodes, caps };
