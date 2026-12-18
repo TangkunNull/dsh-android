@@ -257,6 +257,13 @@ void main() {
     testWidgets('返回键回到列表后不会被再次推进对话', (tester) async {
       final source = BackendLikeSource();
 
+      // 显式铺成竖屏（窄屏）：这一条测的是**压栈导航**的返回键。测试默认面
+      // 800×600 是横屏，会走三栏（侧栏常驻、没有压栈路由）。
+      tester.binding.window.physicalSizeTestValue = const Size(400, 900);
+      tester.binding.window.devicePixelRatioTestValue = 1;
+      addTearDown(tester.binding.window.clearPhysicalSizeTestValue);
+      addTearDown(tester.binding.window.clearDevicePixelRatioTestValue);
+
       await tester.pumpWidget(shell(source));
       await tester.pump();
       await tester.pump();

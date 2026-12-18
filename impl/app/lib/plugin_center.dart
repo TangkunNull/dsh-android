@@ -7,7 +7,7 @@
 /// 插件                                    刷新    + 添加插件 ▾
 /// 安装、启用和配置插件
 /// ── 内置插件配置 ────────────────────────────────
-///   子智能体 / 网页搜索 / Agent 循环 / 终端      （箭头 → 只读配置详情）
+///   子智能体 / 网页搜索 / Agent 循环 / 终端      （箭头 → schema 驱动的配置表单）
 /// ── 实验性插件 ──────────────────────────────────
 ///   语音输入 / 自定义插件索引 / 自动授权审查 /
 ///   变更请求与工作树                            （开关 → setBundleEnabled）
@@ -29,12 +29,17 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import 'builtin_config_editor.dart';
 import 'dsh_tokens.dart';
 import 'harness_client.dart';
+import 'market_page.dart';
+import 'phone_control_screen.dart';
 import 'plugin_api.dart';
 import 'plugin_console.dart';
 import 'plugin_manager.dart';
+import 'settings_prefs.dart';
 import 'slots.dart';
+import 'webview_screen.dart';
 
 // ---- 文案 -------------------------------------------------------------------
 //
@@ -47,6 +52,8 @@ const String kTRefresh = '刷新';
 const String kTAddPlugin = '添加插件';
 const String kTInstallThirdParty = '安装第三方插件';
 const String kTInstallThirdPartyDesc = '支持 npm 包、Git 仓库和本地目录';
+const String kTBrowseMarket = '浏览插件市场';
+const String kTBrowseMarketDesc = '按索引搜索插件，看说明再装';
 const String kTBasicGroup = '内置插件配置';
 const String kTExperimentalGroup = '实验性插件';
 const String kTBundlesGroup = '已安装插件';
@@ -65,8 +72,8 @@ const String kTSnapshotMissing = '构建期快照里没有这个包';
 /// 上游这四项是各插件往 `plugins.item` 槽位注册的（`dsh-client-ui-settings-subagent`
 /// 等），标题与说明来自它们自己的词典；这一轮改成静态表 —— 手机端没有那套槽位
 /// 运行时，而**这四项必须在 `settings/describe` 失败时也显示**（否则一个配置服务
-/// 挂掉的部署会看起来像「没有内置插件」）。数据仍然是活的：点进去读的是
-/// `settings/describe` 对应命名空间的当前值。
+/// 挂掉的部署会看起来像「没有内置插件」）。数据仍然是活的：点进去是一个由
+/// `settings/describe` 的 schema 生成的表单，保存走 `settings/mutate`。
 class BuiltinConfigItem {
   /// `plugins.item` 的注册 id（上游同为 `subagent` / `web-search` / …）。
   final String id;
@@ -81,6 +88,11 @@ class BuiltinConfigItem {
   /// 上游注册时的 `order`（10/20/30/40），决定渲染顺序。
   final int order;
 
+  /// 多个命名空间是否**平台互斥**（`bash-sandbox` 与 `pwsh-sandbox` 只会有一个
+  /// 被宿主提供）。false 的多命名空间项（网页搜索：搜索 API + 抓取 API）在
+  /// 详情页里用切换器让两个都能改，而不是把第二个降级成只读。
+  final bool platformExclusive;
+
   const BuiltinConfigItem({
     required this.id,
     required this.title,
@@ -88,10 +100,12 @@ class BuiltinConfigItem {
     required this.namespaces,
     required this.icon,
     required this.order,
+    this.platformExclusive = false,
   });
 }
 
-/// 内置的四项配置。`order` 与上游注册值一致，渲染前按它排序。
+/// 内置的五项配置。前四项 `order` 与上游注册值一致；第五项 `phone` 是本项目
+/// 自己的（见 kSettingsSections 的注释）。渲染前统一按 `order` 排序。
 const List<BuiltinConfigItem> kBuiltinConfigItems = <BuiltinConfigItem>[
   BuiltinConfigItem(
     id: 'subagent',
@@ -124,6 +138,38 @@ const List<BuiltinConfigItem> kBuiltinConfigItems = <BuiltinConfigItem>[
     namespaces: ['bash-sandbox', 'pwsh-sandbox'],
     icon: Icons.terminal,
     order: 40,
+    platformExclusive: true,
+  ),
+  // 第 5 项：手机助手。order 50 排在四项原生配置之后 —— 它不是上游
+  // `plugins.item` 的注册项，而是本项目自己的分区（见 settings_screen.dart 的
+  // kSettingsSections 注释）。**点击进的是设置页，不是只读详情**：这一项有真开关，
+  // 只读详情会让人以为「这里只能看」。
+  //
+  // namespaces 为空是如实的：它的配置存在 `filesDir/phone-settings.json`，不在
+  // settings.describe 的命名空间里，所以详情页那套渲染对它不适用。
+  BuiltinConfigItem(
+    id: 'phone',
+    title: '手机助手',
+    description: '无障碍读屏、点击、滑动、输入、截图与启动应用；开启时自动跳到无障碍设置。'
+        '虚拟屏（在对话里开其他应用的小窗）另需 Shizuku 或无线调试。',
+    namespaces: [],
+    icon: Icons.phone_android,
+    order: 50,
+  ),
+  // 第 6 项：网页视图。与「手机助手」同一类 —— 本项目自己的内置插件，有真开关，
+  // 点进去是设置页而不是只读详情。
+  //
+  // 说明文案是**功能契约**，不是营销词：它要说清"什么时候才创建 WebView"
+  // （打开这类插件时）、"会不会改变应用的性质"（核心界面不使用 WebView）。
+  // 用户对"应用里突然多出个浏览器内核"是有戒心的，这段文字就是回答那个戒心。
+  BuiltinConfigItem(
+    id: 'webview',
+    title: '网页视图',
+    description: '启用后，需要内嵌网页的插件会创建系统 WebView。'
+        '仅在打开这类插件时加载，核心界面不使用 WebView。默认关闭。',
+    namespaces: [],
+    icon: Icons.public,
+    order: 60,
   ),
 ];
 
@@ -191,15 +237,27 @@ class PluginCenterScreen extends StatefulWidget {
   /// 运行期插槽导入出的诊断。null = 这个构建没接这条通路。
   final ValueListenable<SlotDiagnostics?>? slotInfo;
 
-  /// 从侧栏「更多 → 浏览更多插件」进来：滚到「已安装插件」并直接打开安装框。
-  final bool focusInstall;
+  /// 从侧栏「更多 → 浏览更多插件」进来：直接进插件市场（Discover）。
+  ///
+  /// 上一版是「滚到已安装组 + 弹安装框」。改掉的理由很直接：从「浏览更多插件」
+  /// 点进来的人是来找东西的，一个空的 spec 输入框不知道要输入什么；市场的搜索
+  /// 框才是那个入口。已安装组仍在同一页上方，往上一划就到。
+  final bool focusDiscover;
+
+  /// 壳层共用的偏好存储。null = 自造一个（单独进插件页时）。
+  ///
+  /// 「网页视图」那一项要写 `settings.json`；**必须是同一个实例** —— 每个页面
+  /// 自造一个 store 会让后落盘的那份用旧快照盖掉别人刚写的键（见
+  /// `_HomeShellState._store` 的注释）。
+  final SettingsStore? settingsStore;
 
   const PluginCenterScreen({
     super.key,
     this.bridge,
     this.registry,
     this.slotInfo,
-    this.focusInstall = false,
+    this.focusDiscover = false,
+    this.settingsStore,
   });
 
   @override
@@ -232,15 +290,13 @@ class _PluginCenterScreenState extends State<PluginCenterScreen> {
   final ScrollController _scroll = ScrollController();
   final GlobalKey _installedAnchor = GlobalKey();
 
-  bool _focusScheduled = false;
-
   @override
   void initState() {
     super.initState();
     _bind();
-    if (widget.focusInstall) {
-      // 一帧之后再动：这时候列表已经铺开，「已安装」那一组的 anchor 才有 context。
-      WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_focusInstallGroup()));
+    if (widget.focusDiscover) {
+      // 一帧之后再动：这时候路由才挂好，push 才有 Navigator 可用。
+      WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_openMarket()));
     }
   }
 
@@ -337,24 +393,17 @@ class _PluginCenterScreenState extends State<PluginCenterScreen> {
     );
   }
 
-  /// 「浏览更多插件」进来时：滚到「已安装插件」这一组，再把安装框打开。
+  /// 进插件市场（Discover）。装成功之后回来要重拉列表，否则「已安装」那组
+  /// 还是旧的（市场页里装的那个包看起来没装上）。
   ///
-  /// 两步都要做：只滚不开框，用户看到的是一张列表、不知道要干什么；只开框不滚，
-  /// 关掉对话框之后落点在页面顶部，仍然找不到安装入口。
-  Future<void> _focusInstallGroup() async {
-    if (_focusScheduled) return;
-    _focusScheduled = true;
-    final anchor = _installedAnchor.currentContext;
-    if (anchor != null) {
-      await Scrollable.ensureVisible(
-        anchor,
-        alignment: 0.1,
-        duration: const Duration(milliseconds: 220),
-        curve: Curves.easeOutCubic,
-      );
-    }
+  /// 没有运行时也照常进：市场页自己会说「运行时未连接」。在这里拦一句 toast
+  /// 会让「浏览更多插件」变成一个点了没反应的行 —— 用户看不出区别在哪。
+  Future<void> _openMarket() async {
+    final installed = await Navigator.of(context).push<bool>(MaterialPageRoute(
+      builder: (_) => PluginMarketPage(api: _api, registries: _catalog?.registries),
+    ));
     if (!mounted) return;
-    await _openInstall();
+    if (installed == true) await _loadCatalog();
   }
 
   Future<void> _openInstall() async {
@@ -366,6 +415,26 @@ class _PluginCenterScreenState extends State<PluginCenterScreen> {
     final installed = await showInstallDialog(context, api: api, registries: _catalog?.registries);
     if (!mounted) return;
     if (installed) await _loadCatalog();
+  }
+
+  /// 点卡片进详情：名称 / 版本 / 来源 / 说明（`readBundleDetail`）/ 组件开关 /
+  /// 版本与更新都在那一页（复用 `plugin_console.dart` 的 `BundleDetailPage`，
+  /// 从设置页进来看到的是同一个页面，两处不会给出两套行为）。
+  Future<void> _openBundleDetail(PluginBundle bundle) async {
+    final api = _api;
+    if (api == null) {
+      _toast(kTUnavailable);
+      return;
+    }
+    await Navigator.of(context).push<void>(MaterialPageRoute(
+      builder: (_) => BundleDetailPage(
+        api: api,
+        name: bundle.name,
+        initial: bundle,
+      ),
+    ));
+    if (!mounted) return;
+    await _loadCatalog();
   }
 
   /// 实验性包 / 已安装包的启停。失败要把原因说出来 —— 尤其是
@@ -522,6 +591,7 @@ class _PluginCenterScreenState extends State<PluginCenterScreen> {
           _AddPluginButton(
             enabled: _api != null,
             onInstall: () => unawaited(_openInstall()),
+            onMarket: () => unawaited(_openMarket()),
             onBlocked: () => _toast(kTUnavailable),
           ),
         ],
@@ -552,14 +622,35 @@ class _PluginCenterScreenState extends State<PluginCenterScreen> {
   }
 
   void _openBuiltinDetail(BuiltinConfigItem item) {
-    Navigator.of(context).push<void>(MaterialPageRoute(
-      builder: (_) => BuiltinConfigDetailPage(
-        item: item,
-        settings: _settings,
-        error: _settingsError,
-        loading: _loadingSettings,
-      ),
-    ));
+    // 「手机助手」不是只读配置：它有总开关、截图模式和确认档位。走详情页会让
+    // 用户看到一个只能读的界面，然后以为这里改不了。
+    if (item.id == 'phone') {
+      Navigator.of(context).push<void>(MaterialPageRoute(
+        builder: (_) => const PhoneControlScreen(),
+      ));
+      return;
+    }
+    // 「网页视图」同理：它是内置插件，有真开关（默认关闭）。只读详情说不出
+    // "打开之后会发生什么、关掉之后会发生什么"，而这两句话正是用户要的。
+    if (item.id == 'webview') {
+      Navigator.of(context).push<void>(MaterialPageRoute(
+        builder: (_) => WebviewScreen(store: widget.settingsStore),
+      ));
+      return;
+    }
+    Navigator.of(context)
+        .push<void>(MaterialPageRoute(
+          builder: (_) => BuiltinConfigEditorPage(
+            item: item,
+            api: _api,
+            initialSettings: _settings,
+            initialError: _settingsError,
+          ),
+        ))
+        .then((_) {
+      // 详情页里可能已经保存过：回来重读一次，列表上的状态才不会停在旧值。
+      if (mounted && _api != null) unawaited(_loadSettings());
+    });
   }
 
   // ---- 第二组：实验性插件 -----------------------------------------------------
@@ -652,6 +743,9 @@ class _PluginCenterScreenState extends State<PluginCenterScreen> {
                     busy: _busy.contains(installed[i].name),
                     snapshot: widget.registry?.byId(installed[i].name),
                     slotInfo: widget.slotInfo,
+                    onOpen: _api == null
+                        ? null
+                        : () => unawaited(_openBundleDetail(installed[i])),
                     onToggleExpand: () => setState(() {
                       if (!_expanded.remove(installed[i].name)) _expanded.add(installed[i].name);
                     }),
@@ -703,125 +797,6 @@ String _restartReason(String? reason) {
   }
 }
 
-// ---- 内置配置的详情页 ---------------------------------------------------------
-
-/// 一项内置配置的只读详情。
-///
-/// 只读是这一轮的边界：写回需要 `settings/update` 的完整表单语义（各命名空间的
-/// schema 不一样，有的还有凭据字段），而手机上没有表单渲染器。这里把
-/// `settings/describe` 给出的值原样列出来，并明确标注「只读」—— 比做一个点了没
-/// 反应的开关诚实。
-class BuiltinConfigDetailPage extends StatelessWidget {
-  final BuiltinConfigItem item;
-  final SettingsDescription? settings;
-  final String? error;
-  final bool loading;
-
-  const BuiltinConfigDetailPage({
-    super.key,
-    required this.item,
-    this.settings,
-    this.error,
-    this.loading = false,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final t = DshTokens.of(context);
-    final ns = settings?.firstOf(item.namespaces);
-    return Scaffold(
-      backgroundColor: t.bgBase,
-      appBar: AppBar(
-        leading: IconButton(
-          key: const Key('builtin-detail-back'),
-          icon: const Icon(Icons.arrow_back, size: 18),
-          tooltip: kTPlugins,
-          onPressed: () => Navigator.of(context).pop(),
-        ),
-        title: Text(
-          item.title,
-          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: t.labelPrimary),
-        ),
-      ),
-      body: ListView(
-        key: const Key('builtin-detail-list'),
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(bottom: 12),
-            child: Text(
-              item.description,
-              style: TextStyle(fontSize: DshTokens.fontSecondary, height: 1.5, color: t.labelSecondary),
-            ),
-          ),
-          _Card(children: [
-            _InfoRow(label: '命名空间', value: ns?.ns ?? item.namespaces.join(' / ')),
-            _InfoRow(label: '读写', value: '只读（设置项的数据来自 settings/describe）'),
-          ]),
-          if (loading)
-            const Padding(
-              padding: EdgeInsets.only(top: 14),
-              child: _Skeleton(label: '正在读取配置…'),
-            )
-          else if (error != null)
-            Padding(
-              padding: const EdgeInsets.only(top: 14),
-              child: _Notice(
-                key: const Key('builtin-detail-error'),
-                text: '$kTSettingsUnavailable\n$error',
-                tone: t.stateError,
-              ),
-            )
-          else if (ns == null)
-            Padding(
-              padding: const EdgeInsets.only(top: 14),
-              child: _Notice(
-                key: const Key('builtin-detail-missing'),
-                text: '这个部署没有提供 ${item.namespaces.join(' / ')} 命名空间，这一项在当前环境里没有可改的配置。',
-                tone: t.labelTertiary,
-              ),
-            )
-          else ...[
-            const SizedBox(height: 14),
-            _GroupHead(title: '当前值'),
-            _Card(children: [
-              if (ns.value == null || ns.value!.isEmpty)
-                _InfoRow(label: '值', value: '未设置（全部使用默认值）')
-              else
-                for (final entry in ns.value!.entries)
-                  _InfoRow(label: entry.key, value: _renderValue(entry.value)),
-              if (ns.revision > 0) _InfoRow(label: '修订', value: '${ns.revision}'),
-            ]),
-            if (ns.secretPaths.isNotEmpty) ...[
-              const SizedBox(height: 6),
-              _Notice(
-                text: '凭据字段（不下发具体值）：${ns.secretPaths.join('、')}',
-                tone: t.labelTertiary,
-              ),
-            ],
-          ],
-        ],
-      ),
-    );
-  }
-
-  /// 值可能是嵌套对象/数组：JSON 化的单行文本比 Flutter 里的树形控件更容易读，
-  /// 也不会因为命名空间各异而崩掉。
-  static String _renderValue(Object? value) {
-    if (value == null) return 'null';
-    if (value is String) return value.isEmpty ? '（空）' : value;
-    if (value is num || value is bool) return '$value';
-    if (value is List) {
-      if (value.isEmpty) return '（空列表）';
-      return value.map(_renderValue).join('、');
-    }
-    if (value is Map) {
-      if (value.isEmpty) return '（空对象）';
-      return value.entries.map((e) => '${e.key}: ${_renderValue(e.value)}').join('；');
-    }
-    return '$value';
-  }
-}
 
 // ---- 行与卡片 -----------------------------------------------------------------
 
@@ -951,10 +926,13 @@ class _ExperimentalRow extends StatelessWidget {
 
 /// 已安装插件的一张卡片。
 ///
-/// 折叠态是上游 `PackageCard` 的信息（标题/版本/状态/开关）；展开态是**兼容性
-/// 诊断** —— 原来在设置页「插件」分区里那几段（构建期快照、运行期 UI 导出、
-/// 「为什么装了却不出界面」），现在挂在每个包自己下面：用户问的是「这个插件」，
-/// 不是「所有插件」。
+/// 折叠态是上游 `PackageCard` 的信息（标题/版本/状态/开关）；点卡片进**详情页**
+/// （名称、来源、说明、组件开关、版本与更新）；展开态留在原地，是**兼容性诊断**
+/// —— 原来在设置页「插件」分区里那几段（构建期快照、运行期 UI 导出、「为什么
+/// 装了却不出界面」）。用户问的是「这个插件」，不是「所有插件」。
+///
+/// 点击分工：整行点进详情，右侧的箭头是展开诊断。两件事都要有独立入口 ——
+/// 把「看详情」和「看诊断」塞进同一次点击，总有一个要藏起来。
 class _InstalledCard extends StatelessWidget {
   final PluginBundle bundle;
   final bool expanded;
@@ -964,6 +942,9 @@ class _InstalledCard extends StatelessWidget {
   final PluginInfo? snapshot;
   final ValueListenable<SlotDiagnostics?>? slotInfo;
   final VoidCallback onToggleExpand;
+
+  /// 进详情页。null = 没有运行时（卡片仍然显示，但不假装能点进去）。
+  final VoidCallback? onOpen;
   final ValueChanged<bool>? onToggle;
   final VoidCallback? onRemove;
 
@@ -975,6 +956,7 @@ class _InstalledCard extends StatelessWidget {
     this.busy = false,
     this.snapshot,
     this.slotInfo,
+    this.onOpen,
     this.onToggle,
     this.onRemove,
   });
@@ -988,7 +970,7 @@ class _InstalledCard extends StatelessWidget {
       children: [
         InkWell(
           key: Key('plugin-card-head-${bundle.name}'),
-          onTap: onToggleExpand,
+          onTap: onOpen ?? onToggleExpand,
           child: Padding(
             padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
             child: Row(
@@ -1062,10 +1044,20 @@ class _InstalledCard extends StatelessWidget {
                         value: bundle.enabled,
                         onChanged: onToggle,
                       ),
-                    AnimatedRotation(
-                      turns: expanded ? 0.5 : 0,
-                      duration: const Duration(milliseconds: 150),
-                      child: Icon(Icons.expand_more, size: 16, color: t.labelTertiary),
+                    // 展开诊断是**独立**的入口（一颗 28 高的箭头按钮）。整行点击
+                    // 已经用来进详情了，再把展开也挂在整行上，两者会互相吞掉。
+                    InkWell(
+                      key: Key('plugin-card-expand-${bundle.name}'),
+                      onTap: onToggleExpand,
+                      borderRadius: BorderRadius.circular(DshTokens.radiusXs),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                        child: AnimatedRotation(
+                          turns: expanded ? 0.5 : 0,
+                          duration: const Duration(milliseconds: 150),
+                          child: Icon(Icons.expand_more, size: 16, color: t.labelTertiary),
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -1310,17 +1302,25 @@ class _TextAction extends StatelessWidget {
   }
 }
 
-/// 「+ 添加插件 ▾」：一个只有一项的菜单（`安装第三方插件`），项里带说明。
+/// 「+ 添加插件 ▾」：一个两项的菜单。
 ///
-/// 做成菜单而不是直接开对话框，是因为上游就是这个形状：以后加「从索引安装」
-/// 这类入口不用再改这个按钮。菜单宽度按上游 `.menu{min-width:280px}` 给足，
-/// 说明那一行才不会被折成三行。
+///   1. `安装第三方插件` —— 直接开安装框（给已知包名/地址的人）；
+///   2. `浏览插件市场` —— 进 Discover（给不知道装什么的人）。
+///
+/// 做成菜单而不是一颗按钮，是因为上游就是这个形状，而且两条路径的输入成本
+/// 差一个量级：一个是「我知道要装什么」，一个是「我想找找」。
 class _AddPluginButton extends StatelessWidget {
   final bool enabled;
   final VoidCallback onInstall;
+  final VoidCallback onMarket;
   final VoidCallback onBlocked;
 
-  const _AddPluginButton({required this.enabled, required this.onInstall, required this.onBlocked});
+  const _AddPluginButton({
+    required this.enabled,
+    required this.onInstall,
+    required this.onMarket,
+    required this.onBlocked,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -1340,30 +1340,24 @@ class _AddPluginButton extends StatelessWidget {
           return;
         }
         if (value == 'install') onInstall();
+        if (value == 'market') onMarket();
       },
       itemBuilder: (context) => [
-        PopupMenuItem<String>(
+        _menuItem(
           key: const Key('plugin-center-add-install'),
           value: 'install',
-          child: SizedBox(
-            width: 252,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Row(children: [
-                  Icon(Icons.add_box_outlined, size: 16, color: t.labelSecondary),
-                  const SizedBox(width: 8),
-                  Text(kTInstallThirdParty, style: TextStyle(fontSize: 13.5, color: t.labelPrimary)),
-                ]),
-                const SizedBox(height: 2),
-                Text(
-                  kTInstallThirdPartyDesc,
-                  style: TextStyle(fontSize: DshTokens.fontMicro, height: 1.4, color: t.labelTertiary),
-                ),
-              ],
-            ),
-          ),
+          icon: Icons.add_box_outlined,
+          title: kTInstallThirdParty,
+          description: kTInstallThirdPartyDesc,
+          tone: t,
+        ),
+        _menuItem(
+          key: const Key('plugin-center-add-market'),
+          value: 'market',
+          icon: Icons.storefront_outlined,
+          title: kTBrowseMarket,
+          description: kTBrowseMarketDesc,
+          tone: t,
         ),
       ],
       child: Container(
@@ -1380,6 +1374,39 @@ class _AddPluginButton extends StatelessWidget {
           const SizedBox(width: 2),
           Icon(Icons.expand_more, size: 14, color: tone),
         ]),
+      ),
+    );
+  }
+
+  PopupMenuItem<String> _menuItem({
+    required Key key,
+    required String value,
+    required IconData icon,
+    required String title,
+    required String description,
+    required DshTokens tone,
+  }) {
+    return PopupMenuItem<String>(
+      key: key,
+      value: value,
+      child: SizedBox(
+        width: 252,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(children: [
+              Icon(icon, size: 16, color: tone.labelSecondary),
+              const SizedBox(width: 8),
+              Text(title, style: TextStyle(fontSize: 13.5, color: tone.labelPrimary)),
+            ]),
+            const SizedBox(height: 2),
+            Text(
+              description,
+              style: TextStyle(fontSize: DshTokens.fontMicro, height: 1.4, color: tone.labelTertiary),
+            ),
+          ],
+        ),
       ),
     );
   }

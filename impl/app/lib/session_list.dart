@@ -24,12 +24,173 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import 'archive_store.dart';
 import 'brand_mark.dart';
 import 'dsh_tokens.dart';
 import 'harness_client.dart';
 import 'plugin_center.dart';
 import 'plugin_manager.dart';
+import 'schedule_page.dart';
+import 'settings_prefs.dart';
 import 'slots.dart';
+import 'workspace_picker.dart';
+
+/// 「创建你的插件」预填到新会话输入框的提示词。
+///
+/// 要求里刻意把「先问、再出方案」排在前面：插件最终要能装到设备上（插件页的
+/// 安装入口），先把需求问清再写代码，比模型直接生成一版无法安装的目录树强。
+const String kCreatePluginDraft =
+    '帮我创建一个 DSH 插件：先问我它要解决什么问题，再给出目录结构、manifest 和最小实现。';
+
+/// 会话没有工作目录（`cwd` 为 null）时的分组名。
+///
+/// 措辞是「未指定」而不是「未归属」：`cwd` 是会话**跑在哪个目录**的事实，
+/// 不是「属于哪个工作区」的引用。空着只说明后端没记录过，不代表它不属于谁。
+const String kUngroupedWorkspace = '未指定工作区';
+
+/// `cwd` 是根目录 / 空串时用的分组名。
+///
+/// 根目录取不到有意义的目录名（`basename("/")` 是环境相关的），而 `cwd` 恰好是
+/// 根或空串的会话在语义上就是「进程默认位置」，直接说清楚。
+const String kDefaultWorkspaceLabel = '默认位置';
+
+/// 「未指定工作区」这一组在持久化里的键。
+///
+/// 需要它是因为 `cwd` 为 null 的组没有路径可存，而 `settings.json` 的字符串数组
+/// 里存不了 null。`cwd` 是绝对路径，不可能等于 `-`，所以它不会和真实分组撞键。
+const String kNoWorkspaceGroupKey = '-';
+
+/// 「手动排序」里**新会话**该插到哪。
+///
+/// 上游的侧栏把这一步叫 `reconcileManualOrder`
+/// （`dsh-client-ui-workspace/lib/client.js:917`）：保存过的相对顺序不动，列表里
+/// 多出来的成员按规则补进去。手机端的规则就是这里这两条，实现见
+/// [reconcileManualOrder]。
+///
+/// * 新会话（`blank == true`，也就是刚建、还没发过消息的那个）→ **最前**。
+///   用户刚点「新建会话」就看不见它是最糟的；
+/// * 其余不在顺序里的（比如顺序是在别的设备上排的，或者顺序被清过）→ 按
+///   `updatedAt` 降序**追加在后**，不抢用户已经排好的位置。
+List<String> reconcileManualOrder(
+  List<SessionSummary> sessions,
+  List<String> saved, {
+  bool persistNewcomers = true,
+}) {
+  final byId = <String, SessionSummary>{for (final s in sessions) s.id: s};
+  final ordered = <String>[
+    for (final id in saved)
+      if (byId.containsKey(id)) id,
+  ];
+  final known = ordered.toSet();
+  final fresh = sessions.where((s) => !known.contains(s.id)).toList()
+    ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+  final newcomers = <String>[
+    if (persistNewcomers)
+      for (final s in fresh)
+        if (s.blank) s.id,
+  ];
+  final rest = <String>[
+    for (final s in fresh)
+      if (!newcomers.contains(s.id)) s.id,
+  ];
+  return <String>[...newcomers, ...ordered, ...rest];
+}
+
+/// `cwd` → 分组键。
+///
+/// 规范化只做一件事：去掉尾部斜杠。`/a/b` 与 `/a/b/` 是同一个目录，按原字符串
+/// 分组会把它拆成两组，用户看到两个同名分组头和两份同样的会话。
+///
+/// 根目录 / 空串归一成 `/`：两者都表示「进程默认位置」，混成一组才不会出现
+/// 「默认位置」重复两遍。`cwd == null` 是 [kNoWorkspaceGroupKey]。
+String workspaceGroupKey(String? cwd) {
+  if (cwd == null) return kNoWorkspaceGroupKey;
+  final path = cwd.trim();
+  var end = path.length;
+  while (end > 0 && path[end - 1] == '/') {
+    end--;
+  }
+  if (end == 0) return '/';
+  return path.substring(0, end);
+}
+
+/// `cwd` → 分组标题：目录的最后一段。
+///
+/// `/storage/emulated/0/foo/bar` → `bar`。手机上的工作目录动辄五六层，
+/// 全路径在 45% 宽的侧栏里只会被省略号切掉，看不出来是哪两个目录在并列。
+String workspaceGroupTitle(String? cwd) {
+  if (cwd == null) return kUngroupedWorkspace;
+  final key = workspaceGroupKey(cwd);
+  if (key == '/') return kDefaultWorkspaceLabel;
+  final cut = key.lastIndexOf('/');
+  final name = cut < 0 ? key : key.substring(cut + 1);
+  return name.isEmpty ? kDefaultWorkspaceLabel : name;
+}
+
+/// 一个按 `cwd` 分出来的组。
+class SessionGroup {
+  /// 分组键（规范化后的 `cwd`）。折叠状态按它持久化。
+  final String key;
+
+  /// 组标题（[workspaceGroupTitle]）。
+  final String title;
+
+  /// 组内会话，顺序就是传进 [groupSessionsByWorkspace] 的顺序。构造时保证非空
+  /// （分组是切桶切出来的，桶里至少有一条）。
+  final List<SessionSummary> sessions;
+
+  const SessionGroup({required this.key, required this.title, required this.sessions});
+
+  /// 是不是「未指定工作区」那一组（组内会话的 `cwd` 全是 null）。
+  bool get isUngrouped => key == kNoWorkspaceGroupKey;
+
+  /// 组内最新一条的更新时间 —— 组间排序用它，见 [groupSessionsByWorkspace]。
+  DateTime get latest {
+    var newest = sessions.first.updatedAt;
+    for (final s in sessions) {
+      if (s.updatedAt.isAfter(newest)) newest = s.updatedAt;
+    }
+    return newest;
+  }
+}
+
+/// 按 `cwd` 分组。
+///
+/// 三条规则，都是有理由的：
+///
+///   1. **组内保序**：`ordered` 已经按当前排序口径（`最近更新` / `手动排序`）
+///      排好了，这里只是切桶，不重排。分组是渲染层的视图，不该改数据口径；
+///   2. **组间按组内最新 `updatedAt` 降序**：用户找的是「最近动过的那个目录」，
+///      按字母排会把刚用过的组压到底下去；
+///   3. **`cwd` 为 null 的组永远排最后**：「未指定工作区」不是用户挑过的目录，
+///      它跟着最新时间往上飘会挤掉真实工作区的位置。
+///
+/// 同一时间戳的组按标题、再按键兜底排序：`List.sort` 不是稳定排序，不兜底的话
+/// 每次 build 都可能换一次组顺序。
+List<SessionGroup> groupSessionsByWorkspace(List<SessionSummary> ordered) {
+  if (ordered.isEmpty) return const <SessionGroup>[];
+  final buckets = <String, List<SessionSummary>>{};
+  for (final s in ordered) {
+    buckets.putIfAbsent(workspaceGroupKey(s.cwd), () => <SessionSummary>[]).add(s);
+  }
+  final groups = <SessionGroup>[
+    for (final entry in buckets.entries)
+      SessionGroup(
+        key: entry.key,
+        title: workspaceGroupTitle(entry.key == kNoWorkspaceGroupKey ? null : entry.key),
+        sessions: entry.value,
+      ),
+  ];
+  groups.sort((a, b) {
+    if (a.isUngrouped != b.isUngrouped) return a.isUngrouped ? 1 : -1;
+    final byTime = b.latest.compareTo(a.latest);
+    if (byTime != 0) return byTime;
+    final byTitle = a.title.compareTo(b.title);
+    if (byTitle != 0) return byTitle;
+    return a.key.compareTo(b.key);
+  });
+  return groups;
+}
 
 class SessionSummary {
   final String id;
@@ -45,6 +206,28 @@ class SessionSummary {
   /// 返回列表时，用户能看出「这个还没开始」。
   final bool blank;
 
+  /// 会话的工作目录（绝对路径），来自 `session/list` 每一行的 `cwd`。
+  ///
+  /// 这是**上游声明的真字段**，不是本地推测：
+  /// `impl/protocol/dsh-host-apiproxy/lib/types/api/sessions.d.ts:145-175` 的
+  /// `interface SessionSummary` 里有
+  ///
+  /// ```ts
+  /// /** Session working directory (header.cwd passthrough); absent when unrecorded. */
+  /// cwd?: string;
+  /// ```
+  ///
+  /// 真机抓到的一行（`impl/fixtures/gateway/session-list.json`）：
+  /// `{"sessionId":"session-1e06db63-…","cwd":"/tmp/probe-ws",…}`，投影里还有一份
+  /// `projections.values.workingDirectory`。所以「按工作区分组」就是**按它分组**，
+  /// 不需要另一条通道（旧实现等的是 `workspaceId` + `workspace/follow` 的流，
+  /// 那个字段根本不存在）。
+  ///
+  /// null = 这个会话没记录过工作目录（`absent when unrecorded`），界面上归到
+  /// [kUngroupedWorkspace] 组。**没有 `workspaceId` 字段**：上游的 `SessionSummary`
+  /// 里就没有这个名字，之前按它判断「有没有工作区信息」，结论自然是「没有」。
+  final String? cwd;
+
   const SessionSummary({
     required this.id,
     required this.title,
@@ -53,15 +236,34 @@ class SessionSummary {
     this.messageCount = 0,
     this.running = false,
     this.blank = false,
+    this.cwd,
   });
 }
 
-/// 分组口径（上游 `groupBy`）。`workspace` 还没有数据来源 —— `session.list`
-/// 不返回工作区字段，所以菜单里它是禁用的那一项，见 [_SessionListScreenState._showViewOptions]。
+/// 分组口径（上游 `groupBy`）。
+///
+/// `workspace` 的口径是**会话的工作目录**（[SessionSummary.cwd]），不是「工作区
+/// 引用」—— `session/list` 没有 `workspaceId`，但每一行都带 `cwd`（见
+/// [SessionSummary.cwd] 的引用）。所以这一项现在真的能用，判断依据在
+/// [groupSessionsByWorkspace]，不是常量。
+///
+/// `flat` 保留且仍是默认值：绝大多数设备上所有会话都在同一个 `cwd`，「单组」
+/// 本来就和单列表长得一样（见 [_SessionListScreenState._body] 里的单组规则），
+/// 默认改成分组只会让首帧多算一次分组。
 enum _GroupBy { workspace, flat }
 
-/// 排序口径（上游 `orderBy`）。`manual` 需要拖动排序，手机端这一轮没做。
+/// 排序口径（上游 `orderBy`）。
+///
+/// `manual` 的顺序存在本地 `settings.json`（`SettingsKeys.sessionsManualOrder`），
+/// 见 [reconcileManualOrder]。
 enum _OrderBy { updated, manual }
+
+/// 归档筛选口径（对齐上游 `archivedFilter`：`default` / `show` / `only`）。
+///
+/// 上游默认是 `default`（工作区分组里默认不显示已归档的）—— 归档的语义就是
+/// 「从工作区分组界面隐藏」。所以这里默认 [unarchived]（仅未归档），而不是
+/// [all]。
+enum _ArchiveFilter { all, unarchived, archived }
 
 /// 当前打开的面板（决定哪一行有选中底色）。页面是压栈的，所以这个值在
 /// `push` 之前置上、返回时清掉。
@@ -70,7 +272,21 @@ enum _Panel { plugins, schedules }
 class SessionListScreen extends StatefulWidget {
   final List<SessionSummary> sessions;
   final void Function(SessionSummary)? onOpen;
+
+  /// 新建会话（普通入口：「新建会话」按钮）。
   final Future<void> Function()? onCreate;
+
+  /// 带初始草稿的新建会话（「创建你的插件」用）：实现方负责新建会话、把
+  /// [kCreatePluginDraft] 预填到输入框。不并入 [onCreate] 的参数 —— 那会把
+  /// 所有现有调用点的函数形状一起改掉；两条路径做的事有差异（带草稿的那条
+  /// 还要先关闭当前栈），分开两个字段各自如实。
+  final Future<void> Function(String draft)? onCreateWithDraft;
+
+  /// 「添加工作区」的落点：拿到一个**真实目录路径**，用该 cwd 新建会话并进入对话。
+  ///
+  /// null = 这个形态没有这个入口（桌面预览 / 某些测试）：那时按「点了没反应是
+  /// 最坏的结果」处理 —— 给一句可读提示，而不是弹一个选完就丢的选择器。
+  final Future<void> Function(String cwd)? onCreateInDirectory;
   final VoidCallback? onOpenSettings;
   final Widget? header;
 
@@ -102,11 +318,25 @@ class SessionListScreen extends StatefulWidget {
   /// 运行期插槽导出诊断（同一个展开区里的「UI 导出」那一行）。
   final ValueListenable<SlotDiagnostics?>? slotInfo;
 
+  /// 本地偏好存储，只用于「手动排序」的顺序（`sessions.manualOrder`）。
+  ///
+  /// null = 这个形态不持久化（桌面预览 / 某些测试）：手动排序仍然能拖，
+  /// 但顺序只活在这一次会话里，切走就回到默认。**不假装存下来了**。
+  final SettingsStore? store;
+
+  /// 归档集合的数据源（读基线 + 归档/恢复写入口）。
+  ///
+  /// null = 这个形态没有归档数据源（桌面预览 / 某些测试）：集合按空处理，
+  /// 列表行为与未归档时一致，不假装能归档。
+  final ArchiveStore? archive;
+
   const SessionListScreen({
     super.key,
     required this.sessions,
     this.onOpen,
     this.onCreate,
+    this.onCreateWithDraft,
+    this.onCreateInDirectory,
     this.onOpenSettings,
     this.header,
     this.loading = false,
@@ -118,6 +348,8 @@ class SessionListScreen extends StatefulWidget {
     this.bridge,
     this.registry,
     this.slotInfo,
+    this.store,
+    this.archive,
   });
 
   @override
@@ -137,30 +369,166 @@ class _SessionListScreenState extends State<SessionListScreen> {
   _GroupBy _groupBy = _GroupBy.flat;
   _OrderBy _orderBy = _OrderBy.updated;
 
+  /// 默认「仅未归档」：对齐上游 `archivedFilter: "default"` —— 归档的语义就是
+  /// 「从工作区分组界面隐藏」，默认把已归档的藏起来。
+  _ArchiveFilter _archiveFilter = _ArchiveFilter.unarchived;
+
+  /// 手动排序的当前顺序（sessionId 数组）。空表 = 还没排过，此时 [reconcileManualOrder]
+  /// 会把列表按「新会话在前、其余按更新时间」铺一遍。
+  List<String> _manualOrder = const <String>[];
+
+  /// 折叠起来的工作区分组。
+  ///
+  /// 存**分组键**（[workspaceGroupKey]，也就是规范化后的 `cwd`）而不是下标或标题：
+  /// 下标会随会话更新漂移（来一条新会话，收起的组就变成别的组）；标题会撞（两个
+  /// 目录都叫 `bar` 是常事）。`cwd` 是绝对路径，唯一且稳定。
+  final Set<String> _collapsedGroups = <String>{};
+
+  bool _orderLoaded = false;
+
   _Panel? _activePanel;
 
   @override
+  void initState() {
+    super.initState();
+    widget.archive?.addListener(_onArchiveChanged);
+    unawaited(_loadLocalState());
+  }
+
+  /// 归档集合变了（基线到了 / 归档 / 恢复成功）就重绘列表与筛选。
+  void _onArchiveChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void didUpdateWidget(covariant SessionListScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.archive != widget.archive) {
+      oldWidget.archive?.removeListener(_onArchiveChanged);
+      widget.archive?.addListener(_onArchiveChanged);
+    }
+    // 列表变了（新建 / 刷新 / 后端推了新会话）且当前就在手动排序：把新成员
+    // 收进顺序里。放在 didUpdateWidget 而不是 build 里，是因为它会写盘 ——
+    // build 里做副作用会在一次帧里写三五遍。
+    if (_orderBy == _OrderBy.manual && oldWidget.sessions != widget.sessions) {
+      _foldManualOrder();
+    }
+  }
+
+  @override
   void dispose() {
+    widget.archive?.removeListener(_onArchiveChanged);
     _search.dispose();
     _searchFocus.dispose();
     super.dispose();
   }
 
-  /// 搜索 + 排序之后要显示的行。`_groupBy` 目前只有一个可选项（单列表），所以
-  /// 这里没有分组步骤 —— 留着这个字段是为了让菜单选中态有真值可读。
+  /// 读一次本地视图状态：手动排序的顺序 + 折叠起来的工作区分组。
+  ///
+  /// 一次 [SettingsStore.load] 读两样，不是两次读盘 —— 两个键在同一个文件里。
+  /// 读不到（没有 store / 没有文件 / 坏 JSON）就是空表 / 空集合，两者都等价于
+  /// 「没有用户设置」，不是错误。
+  Future<void> _loadLocalState() async {
+    final store = widget.store;
+    if (store == null) return;
+    await store.load();
+    if (!mounted) return;
+    setState(() {
+      _orderLoaded = true;
+      _manualOrder = store.stringListOf(SettingsKeys.sessionsManualOrder);
+      _collapsedGroups
+        ..clear()
+        ..addAll(store.stringListOf(SettingsKeys.sessionsCollapsedGroups));
+    });
+    // 读完补一次收口：读盘期间列表可能已经变了（后端推了新会话），
+    // 那次 didUpdateWidget 里的收口因为「还没读完」被挡掉了。
+    if (_orderBy == _OrderBy.manual) _foldManualOrder();
+  }
+
+  /// 把当前列表收进 [manualOrder]：新会话插最前，其余按更新时间追加在后。
+  ///
+  /// 只在顺序真的变了的时候写盘 —— 每次刷新都写一遍是无意义的 IO。
+  ///
+  /// 本地顺序还没读完时不收：那会把「存着 12 条顺序」当成「没有顺序」，然后把
+  /// 按更新时间排的结果写回去，用户排好的顺序就没了。读完会再收一次（见
+  /// [_loadLocalState]）。
+  void _foldManualOrder() {
+    if (widget.store != null && !_orderLoaded) return;
+    final next = reconcileManualOrder(widget.sessions, _manualOrder);
+    if (listEquals(next, _manualOrder)) return;
+    setState(() => _manualOrder = next);
+    _persistManualOrder(next);
+  }
+
+  void _persistManualOrder(List<String> order) {
+    widget.store?.putStringList(SettingsKeys.sessionsManualOrder, order);
+  }
+
+  /// 拖动结束：把被拖的那一行挪到新位置，写盘。
+  void _reorder(int oldIndex, int newIndex) {
+    final items = _filtered;
+    if (oldIndex < 0 || oldIndex >= items.length) return;
+    // ReorderableListView 的 newIndex 是「插入到删除前的这个下标」，向下拖时
+    // 要减一（这是它的约定，不是我们的 bug）。
+    final target = newIndex > oldIndex ? newIndex - 1 : newIndex;
+    final order = <String>[for (final s in items) s.id];
+    final moved = order.removeAt(oldIndex);
+    order.insert(target.clamp(0, order.length), moved);
+    setState(() => _manualOrder = order);
+    _persistManualOrder(order);
+  }
+
+  /// 「恢复默认排序」：清掉本地顺序，回到「最近更新」。
+  void _resetManualOrder() {
+    setState(() {
+      _manualOrder = const <String>[];
+      _orderBy = _OrderBy.updated;
+    });
+    // 写空表而不是不写：不写的话旧顺序会在下次启动时复活。
+    _persistManualOrder(const <String>[]);
+  }
+
+  /// 排序（与归档筛选）之后的会话，顺序就是渲染顺序（分组时组内也用它）。
   List<SessionSummary> get _filtered {
     final q = _query.trim().toLowerCase();
-    final out = q.isEmpty
-        ? List<SessionSummary>.of(widget.sessions)
-        : widget.sessions
-            .where((s) => s.title.toLowerCase().contains(q) || s.preview.toLowerCase().contains(q))
-            .toList();
+    final archivedIds = widget.archive?.archivedIds ?? const <String>{};
+    bool matchesArchive(SessionSummary s) {
+      switch (_archiveFilter) {
+        case _ArchiveFilter.all:
+          return true;
+        case _ArchiveFilter.unarchived:
+          return !archivedIds.contains(s.id);
+        case _ArchiveFilter.archived:
+          return archivedIds.contains(s.id);
+      }
+    }
+    final List<SessionSummary> out = widget.sessions
+        .where((s) =>
+            matchesArchive(s) &&
+            (q.isEmpty ||
+                s.title.toLowerCase().contains(q) ||
+                s.preview.toLowerCase().contains(q)))
+        .toList();
     if (_orderBy == _OrderBy.updated) {
       // 稳定的最近更新在前：`session.list` 本身按 updatedAt 降序，但注入的假
       // 数据源不保证，排序放在这里对两种来源都成立。
       out.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+      return out;
     }
-    return out;
+    // manual：先用本地顺序铺，再把顺序里没覆盖到的按更新时间补在后面。
+    // 这一步不写盘（写盘在 [_foldManualOrder]），所以 build 可以放心调。
+    final byId = <String, SessionSummary>{for (final s in out) s.id: s};
+    final ordered = <SessionSummary>[];
+    final taken = <String>{};
+    for (final id in _manualOrder) {
+      final s = byId[id];
+      if (s == null) continue;
+      ordered.add(s);
+      taken.add(id);
+    }
+    final rest = out.where((s) => !taken.contains(s.id)).toList()
+      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    return <SessionSummary>[...ordered, ...rest];
   }
 
   @override
@@ -346,8 +714,9 @@ class _SessionListScreenState extends State<SessionListScreen> {
   /// 「更多」菜单：两项，没有第三个。
   ///
   /// 上游 `dsh-client-ui-entry-customization` 往每个区域的「更多」里注册这两行：
-  /// `浏览更多插件`（跳插件页的发现入口）与 `创建你的插件`（在桌面端起草一个新
-  /// 插件）。手机端第二条没有落点 —— 它需要一个代码工作区 —— 所以如实说明。
+  /// `浏览更多插件`（跳插件页的发现入口）与 `创建你的插件`。第二条在手机上的
+  /// 落点是**让 Agent 把代码写出来**：关闭当前栈、新建会话、把起草提示词预填
+  /// 到输入框（见 [kCreatePluginDraft]），插件装到设备上仍走插件页的安装入口。
   Future<void> _showMoreMenu() async {
     final rowContext = _moreRowKey.currentContext;
     final overlay = Overlay.of(context)?.context.findRenderObject() as RenderBox?;
@@ -390,28 +759,40 @@ class _SessionListScreenState extends State<SessionListScreen> {
     );
     if (!mounted || picked == null) return;
     if (picked == 'browse') {
-      await _openPlugins(focusInstall: true);
+      // 「浏览更多插件」的落点是**插件市场**（Discover），不是安装输入框：
+      // 从侧栏点进来的人是来找东西的，先给一个搜索框比先给一个空输入框有用。
+      await _openPlugins(focusDiscover: true);
     } else if (picked == 'create') {
-      _toast('创建插件需要在桌面端完成');
+      // 预填不自动发送：模型要先问清「它要解决什么问题」，这段提示词本身就是
+      // 开场白，用户看一眼再发比直接替他发更稳。
+      final create = widget.onCreateWithDraft;
+      if (create != null) {
+        await create(kCreatePluginDraft);
+      } else if (widget.onCreate != null) {
+        await widget.onCreate!();
+      }
     }
   }
 
   final GlobalKey _moreRowKey = GlobalKey();
 
-  Future<void> _openPlugins({bool focusInstall = false}) async {
+  Future<void> _openPlugins({bool focusDiscover = false}) async {
     await _pushPanel(
       _Panel.plugins,
       PluginCenterScreen(
         bridge: widget.bridge,
         registry: widget.registry,
         slotInfo: widget.slotInfo,
-        focusInstall: focusInstall,
+        focusDiscover: focusDiscover,
+        // 同一份偏好存储：插件页的「网页视图」开关写 settings.json，
+        // 自造实例会用旧快照盖掉这里刚写的手动排序。
+        settingsStore: widget.store,
       ),
     );
   }
 
   Future<void> _openSchedules() async {
-    await _pushPanel(_Panel.schedules, const _SchedulesPage());
+    await _pushPanel(_Panel.schedules, SchedulesPage(bridge: widget.bridge));
   }
 
   /// 压栈并维护面板的选中态。选中态在返回时清掉：返回之后用户站在侧栏上，
@@ -429,6 +810,68 @@ class _SessionListScreenState extends State<SessionListScreen> {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(text, style: const TextStyle(fontSize: 13))),
+    );
+  }
+
+  // ---- 归档 / 恢复 -----------------------------------------------------------
+
+  /// 归档一行会话。
+  ///
+  /// 正在运行的会话先弹二次确认（归档会停掉它的 turn / 子智能体 / 后台任务 /
+  /// 计划任务）；确认后带 `stopActivity:true`，取消则一个请求都不发。
+  Future<void> _archiveSession(SessionSummary session) async {
+    final archive = widget.archive;
+    if (archive == null) {
+      _toast('这个界面没有连接运行时，无法归档');
+      return;
+    }
+    var stopActivity = false;
+    if (session.running) {
+      final confirmed = await _confirmArchiveRunning();
+      if (!mounted || confirmed != true) return;
+      stopActivity = true;
+    }
+    final result = await archive.archive(session.id, stopActivity: stopActivity);
+    if (!mounted) return;
+    if (!result.ok) {
+      // 失败不改本地集合 —— 这一行留在原地，不让用户以为归档成功了。
+      _toast('归档失败：${result.error ?? '未知原因'}');
+    }
+  }
+
+  /// 恢复一行已归档的会话。
+  Future<void> _unarchiveSession(SessionSummary session) async {
+    final archive = widget.archive;
+    if (archive == null) {
+      _toast('这个界面没有连接运行时，无法恢复');
+      return;
+    }
+    final result = await archive.unarchive(session.id);
+    if (!mounted) return;
+    if (!result.ok) {
+      _toast('恢复失败：${result.error ?? '未知原因'}');
+    }
+  }
+
+  Future<bool?> _confirmArchiveRunning() {
+    return showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('归档正在运行的会话'),
+        content: const Text('该会话正在运行，归档会停止它的任务'),
+        actions: [
+          TextButton(
+            key: const Key('archive-cancel'),
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            key: const Key('archive-confirm'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('归档'),
+          ),
+        ],
+      ),
     );
   }
 
@@ -494,7 +937,7 @@ class _SessionListScreenState extends State<SessionListScreen> {
             icon: Icons.create_new_folder_outlined,
             size: 16,
             tooltip: '添加工作区',
-            onTap: _addWorkspace,
+            onTap: () => unawaited(_addWorkspace()),
           ),
         ],
       );
@@ -556,16 +999,22 @@ class _SessionListScreenState extends State<SessionListScreen> {
     );
   }
 
-  /// 视图选项菜单：分组 + 排序。
+  /// 视图选项菜单：分组 + 排序 + 归档筛选。
   ///
-  /// 只有能真的生效的选项才可点：
+  /// 三项都已接通：
   ///
-  ///   * 分组：会话列表（`session.list`）不返回工作区，所以「按工作区」是禁用项并
-  ///     写明原因；「单列表」是当前唯一可用的口径。
-  ///   * 排序：「最近更新」可用；「手动排序」要拖动，手机端这一轮没做。
+  ///   * 分组：「按工作区」按 [SessionSummary.cwd] 分组（`session/list` 的
+  ///     `cwd?: string`）。
+  ///   * 排序：「最近更新」和「手动排序」都能用；手动排序的顺序存在本地
+  ///     `settings.json`，拖动改顺序。
+  ///   * 归档：`SessionSummary` 的成员表里**没有** `archived` 字段，归档集合
+  ///     独立在 workspace registry 里（`workspace/follow` baseline 的
+  ///     `archivedSessionIds`，写入口是 `workspace/archiveSession` /
+  ///     `workspace/unarchiveSession`）。真值由 [ArchiveStore] 维护并注入到
+  ///     [SessionListScreen.archive]。
   ///
-  /// 禁用项留在菜单里而不是删掉，是为了让用户知道**上游有这个能力**、这个版本
-  /// 只是没接 —— 删掉等于假装它不存在。
+  /// 默认筛选是「仅未归档」（对齐上游 `archivedFilter: "default"`）：工作区
+  /// 分组默认不显示已归档的，用户可切「全部」或「仅归档」。
   Future<void> _showViewOptions() async {
     final button = _viewOptionsKey.currentContext;
     final overlay = Overlay.of(context)?.context.findRenderObject() as RenderBox?;
@@ -582,10 +1031,35 @@ class _SessionListScreenState extends State<SessionListScreen> {
       items: _viewOptionItems(),
     );
     if (!mounted || picked == null) return;
-    setState(() {
-      if (picked == 'group-flat') _groupBy = _GroupBy.flat;
-      if (picked == 'order-updated') _orderBy = _OrderBy.updated;
-    });
+    switch (picked) {
+      case 'group-flat':
+        setState(() => _groupBy = _GroupBy.flat);
+        break;
+      case 'group-workspace':
+        setState(() => _groupBy = _GroupBy.workspace);
+        break;
+      case 'order-updated':
+        setState(() => _orderBy = _OrderBy.updated);
+        break;
+      case 'order-manual':
+        // 进手动排序时先把当前列表收进顺序里：否则第一帧是「本地顺序为空 →
+        // 全部按更新时间」，看起来像顺序被重置了一次。
+        setState(() => _orderBy = _OrderBy.manual);
+        _foldManualOrder();
+        break;
+      case 'order-reset':
+        _resetManualOrder();
+        break;
+      case 'filter-all':
+        setState(() => _archiveFilter = _ArchiveFilter.all);
+        break;
+      case 'filter-unarchived':
+        setState(() => _archiveFilter = _ArchiveFilter.unarchived);
+        break;
+      case 'filter-archived':
+        setState(() => _archiveFilter = _ArchiveFilter.archived);
+        break;
+    }
   }
 
   final GlobalKey _viewOptionsKey = GlobalKey();
@@ -600,7 +1074,10 @@ class _SessionListScreenState extends State<SessionListScreen> {
             style: TextStyle(fontSize: DshTokens.fontMicro, fontWeight: FontWeight.w600, color: t.labelTertiary),
           ),
         );
-    PopupMenuItem<String> row(String value, String label, {required bool selected, String? note, bool disabled = false}) {
+    // 禁用行不编假的 value：给它们编一个 `archive-*` 假值只会让人以为下面还有
+    // 一条会被执行的分支。
+    PopupMenuItem<String> row(String? value, String label,
+        {required bool selected, String? note, bool disabled = false}) {
       final tone = disabled ? t.labelTertiary : t.labelPrimary;
       return PopupMenuItem<String>(
         value: value,
@@ -630,22 +1107,85 @@ class _SessionListScreenState extends State<SessionListScreen> {
 
     return <PopupMenuEntry<String>>[
       header('分组方式'),
-      row('group-workspace', '按工作区', selected: _groupBy == _GroupBy.workspace, note: '会话列表暂不返回工作区', disabled: true),
+      row(
+        'group-workspace',
+        '按工作区',
+        selected: _groupBy == _GroupBy.workspace,
+        note: '按会话的工作目录分组，可折叠',
+      ),
       row('group-flat', '单列表', selected: _groupBy == _GroupBy.flat),
       const PopupMenuDivider(),
       header('排序方式'),
       row('order-updated', '最近更新', selected: _orderBy == _OrderBy.updated),
-      row('order-manual', '手动排序', selected: _orderBy == _OrderBy.manual, note: '手机端暂不支持拖动排序', disabled: true),
+      row(
+        'order-manual',
+        '手动排序',
+        selected: _orderBy == _OrderBy.manual,
+        note: widget.store == null ? '拖动排序（这次不保存）' : '拖动排序，顺序存在本机',
+      ),
+      // 只在手动排序时给「恢复默认」：其它口径下它没有可恢复的东西，放在菜单里
+      // 只会让人以为当前顺序是可以被重置的。
+      if (_orderBy == _OrderBy.manual)
+        row('order-reset', '恢复默认排序', selected: false, note: '清掉本机保存的顺序'),
+      const PopupMenuDivider(),
+      header('归档'),
+      // 三项都可用：归档集合来自 workspace registry（见 [_showViewOptions]）。
+      // 基线读取失败时在「仅归档」下面挂原因，不把筛选静默变成「全空」却不说为什么。
+      row(
+        'filter-all',
+        '全部',
+        selected: _archiveFilter == _ArchiveFilter.all,
+      ),
+      row(
+        'filter-unarchived',
+        '仅未归档',
+        selected: _archiveFilter == _ArchiveFilter.unarchived,
+      ),
+      row(
+        'filter-archived',
+        '仅归档',
+        selected: _archiveFilter == _ArchiveFilter.archived,
+        note: _archiveFilterNote(),
+      ),
     ];
+  }
+
+  /// 归档基线读取失败（或这个形态没有数据源）时给筛选菜单显示的一句原因。
+  String? _archiveFilterNote() {
+    final archive = widget.archive;
+    if (archive == null) return null;
+    final error = archive.loadError;
+    if (error == null) return null;
+    return '归档状态读取失败：$error';
   }
 
   /// 「添加工作区」。
   ///
-  /// 目录选择器是宿主服务（`dsh-host-directory-picker`）的能力，手机端这一轮
-  /// 没有接 —— 现在唯一能选目录的入口在对话页的工作台。没有落点时给一句实话，
-  /// 而不是弹一个空的选择器或者什么也不发生。
-  void _addWorkspace() {
-    _toast('选择工作区需要在对话页的「选择工作区」入口完成');
+  /// Android 的 SAF 只给 `content://`，DSH 要真实路径 —— 换算在原生侧
+  /// （`ai.dsh/host.pickDirectory` → `TreePaths`），这里只负责「选 → 建 → 进对话」：
+  ///
+  /// * 选到目录 → 把路径交给 [SessionListScreen.onCreateInDirectory]（实现方用
+  ///   `session/create` 的 `cwd` 建会话并进入对话）；
+  /// * 用户取消 → **静默返回**。取消是一次正常操作，报错只会让人以为点错了；
+  /// * 选不了（`path-unresolvable` 等）→ 一句可读原因。Android 10 起应用沙箱
+  ///   不允许用真实路径访问共享存储，这是**预期结果**而不是 bug，所以文案要说清
+  ///   「换个位置」而不是「出错了」。
+  Future<void> _addWorkspace() async {
+    final create = widget.onCreateInDirectory;
+    if (create == null) {
+      _toast('这个界面没有新建工作区的入口');
+      return;
+    }
+    final result = await const WorkspacePicker().pick();
+    if (!mounted) return;
+    if (result.cancelled) return;
+    final path = result.path;
+    if (path == null) {
+      final reason = result.failureText;
+      if (reason != null) _toast(reason);
+      return;
+    }
+    await create(path);
   }
 
   Widget _settingsRow(BuildContext context, DshTokens t) {
@@ -691,12 +1231,64 @@ class _SessionListScreenState extends State<SessionListScreen> {
     if (items.isEmpty) {
       // 两种空态分开说（上游 `empty.none` / `empty.noMatches`）：搜索没命中时
       // 说「暂无会话」会让人以为会话被删了。
-      return _EmptyState(
-        key: const Key('session-empty'),
-        text: _query.trim().isEmpty ? '暂无会话' : '无匹配结果',
+      final text = _query.trim().isNotEmpty
+          ? '无匹配结果'
+          : (_archiveFilter == _ArchiveFilter.archived ? '暂无归档会话' : '暂无会话');
+      return _EmptyState(key: const Key('session-empty'), text: text);
+    }
+    // 分组只影响渲染：`items` 还是那一份排好序的会话，分组只是切桶。
+    //
+    // **单组不显示组头**：绝大多数设备上所有会话都在同一个 `cwd`，那时分组没有
+    // 任何信息量，多出来的只是一行「bar 12」把首屏再压掉一条会话的位置。所以只有
+    // 真的分成两组以上才换成分组渲染 —— 只有一组时直接走单列表，和「不分组」
+    // 逐像素一致（顺带保住：单组 + 手动排序时拖动柄仍然在）。
+    final Widget list;
+    if (_groupBy == _GroupBy.workspace) {
+      final groups = groupSessionsByWorkspace(items);
+      list = groups.length > 1 ? _groupedList(groups, t) : _flatList(items, t);
+    } else {
+      list = _flatList(items, t);
+    }
+    if (widget.onRefresh == null) return list;
+    return RefreshIndicator(
+      key: const Key('session-refresh'),
+      onRefresh: widget.onRefresh!,
+      child: list,
+    );
+  }
+
+  /// 单列表。手动排序时套一层 [ReorderableListView] —— 拖动只在「单列表」里
+  /// 有意义：跨分组的拖动是另一个语义（等于换工作区），这里不做。
+  Widget _flatList(List<SessionSummary> items, DshTokens t) {
+    final archivedIds = widget.archive?.archivedIds ?? const <String>{};
+    if (_orderBy == _OrderBy.manual) {
+      return ReorderableListView.builder(
+        key: const Key('session-list'),
+        padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+        itemCount: items.length,
+        // 默认的长按拖动在侧栏里会和「长按打开菜单」抢手势；改用一个明确的
+        // 拖动柄（见 _SessionRow 的 trailing），长按仍然留给行本身。
+        buildDefaultDragHandles: false,
+        onReorder: _reorder,
+        itemBuilder: (c, i) {
+          final s = items[i];
+          return _SessionRow(
+            key: ValueKey<String>('manual-${s.id}'),
+            session: s,
+            active: widget.activeId == s.id,
+            archived: archivedIds.contains(s.id),
+            onTap: () => widget.onOpen?.call(s),
+            onArchive: widget.archive == null ? null : () => unawaited(_archiveSession(s)),
+            onUnarchive: widget.archive == null ? null : () => unawaited(_unarchiveSession(s)),
+            trailing: ReorderableDragStartListener(
+              index: i,
+              child: Icon(Icons.drag_indicator, size: 14, color: t.labelCaption),
+            ),
+          );
+        },
       );
     }
-    final list = ListView.builder(
+    return ListView.builder(
       key: const Key('session-list'),
       padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
       itemCount: items.length,
@@ -705,16 +1297,73 @@ class _SessionListScreenState extends State<SessionListScreen> {
         return _SessionRow(
           session: s,
           active: widget.activeId == s.id,
+          archived: archivedIds.contains(s.id),
           onTap: () => widget.onOpen?.call(s),
+          onArchive: widget.archive == null ? null : () => unawaited(_archiveSession(s)),
+          onUnarchive: widget.archive == null ? null : () => unawaited(_unarchiveSession(s)),
         );
       },
     );
-    if (widget.onRefresh == null) return list;
-    return RefreshIndicator(
-      key: const Key('session-refresh'),
-      onRefresh: widget.onRefresh!,
-      child: list,
+  }
+
+  /// 按工作区分组：分组头 + 折叠。
+  ///
+  /// 分组本身在 [groupSessionsByWorkspace] 里算（纯函数，单测直接打它）；
+  /// 这里只负责把它摊成行，并按 [_collapsedGroups] 决定每组下面铺不铺会话。
+  Widget _groupedList(List<SessionGroup> groups, DshTokens t) {
+    final archivedIds = widget.archive?.archivedIds ?? const <String>{};
+    // 摊平成一维再交给 ListView.builder：分组头的行高与会话行不同，
+    // 用 sliver 嵌套反而要在三个地方同步滚动偏移。
+    final rows = <Object>[];
+    for (final g in groups) {
+      final collapsed = _collapsedGroups.contains(g.key);
+      rows.add(_GroupHeader(g, !collapsed));
+      if (!collapsed) rows.addAll(g.sessions);
+    }
+    return ListView.builder(
+      key: const Key('session-list'),
+      padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+      itemCount: rows.length,
+      itemBuilder: (c, i) {
+        final row = rows[i];
+        if (row is _GroupHeader) {
+          return _GroupHeaderRow(
+            key: Key('session-group-${row.group.key}'),
+            header: row,
+            onToggle: () => _toggleGroup(row.group.key),
+          );
+        }
+        final s = row as SessionSummary;
+        return _SessionRow(
+          // 带上 key：折叠一组会让后面所有行的下标整体上移，没有 key 的话
+          // hover 之类的行内状态会跟着下标跑到别的会话上去。
+          key: ValueKey<String>('group-${s.id}'),
+          session: s,
+          active: widget.activeId == s.id,
+          archived: archivedIds.contains(s.id),
+          onTap: () => widget.onOpen?.call(s),
+          onArchive: widget.archive == null ? null : () => unawaited(_archiveSession(s)),
+          onUnarchive: widget.archive == null ? null : () => unawaited(_unarchiveSession(s)),
+        );
+      },
     );
+  }
+
+  /// 折叠 / 展开一个分组，并把结果写回 `settings.json`。
+  ///
+  /// 每次点击都写一次盘：折叠是低频操作（一次浏览顶多两三下），而「忘了写」的
+  /// 代价是用户下次启动发现自己收起来的组又全展开了。
+  void _toggleGroup(String key) {
+    setState(() {
+      if (!_collapsedGroups.remove(key)) _collapsedGroups.add(key);
+    });
+    _persistCollapsedGroups();
+  }
+
+  /// 落盘折叠状态。排序过再写，同一组折叠结果在文件里只有一种字节表示。
+  void _persistCollapsedGroups() {
+    final keys = _collapsedGroups.toList()..sort();
+    widget.store?.putStringList(SettingsKeys.sessionsCollapsedGroups, keys);
   }
 }
 
@@ -852,51 +1501,61 @@ class _EmptyState extends StatelessWidget {
   }
 }
 
-/// 「自动化任务」面板。
+/// 一个工作区分组的头（数据）。
 ///
-/// 定时任务在桌面端由 `dsh-schedule`（cron + 本机进程）提供，手机端这一轮没有
-/// 接：不做列表、不做开关、不显示一份假数据 —— 一个点进去什么都没有的页面比
-/// 一句说明更让人怀疑是 bug。
-class _SchedulesPage extends StatelessWidget {
-  const _SchedulesPage();
+/// 上游侧栏的分组头是 36 高、13px 三级色、带一个折叠箭头与条数
+/// （`WorkspaceBrowser.module.css` 的 `.sectionHeader`）。这里只留「组 + 折叠
+/// 状态」，标题与条数从 [SessionGroup] 上取，样式在 [_GroupHeaderRow]。
+class _GroupHeader {
+  final SessionGroup group;
+  final bool expanded;
+
+  const _GroupHeader(this.group, this.expanded);
+}
+
+/// 工作区分组头。
+///
+/// 这一行只承载「这个目录叫什么、里面几条、现在收没收起来」三件事。
+///
+/// 它**没有**右侧的「在该工作区新建会话」：`session/create` 的请求体里确实有
+/// `cwd` 形参，但手机端的「当前工作区」是**全局**的一个选择（对话页工作台），
+/// 从某个组头新建会让「这条会话到底跑在哪个目录」出现两个互相矛盾的来源 ——
+/// 用户以为按的是「在这个目录建」，而新建出来的会话可能落在全局那个目录。
+/// 宁可少一个入口，等「多个工作区并行」这件事在设计上定下来再说。
+class _GroupHeaderRow extends StatelessWidget {
+  final _GroupHeader header;
+  final VoidCallback onToggle;
+
+  const _GroupHeaderRow({super.key, required this.header, required this.onToggle});
 
   @override
   Widget build(BuildContext context) {
     final t = DshTokens.of(context);
-    return Scaffold(
-      backgroundColor: t.bgBase,
-      appBar: AppBar(
-        leading: IconButton(
-          key: const Key('schedules-back'),
-          icon: const Icon(Icons.arrow_back, size: 18),
-          tooltip: '返回',
-          onPressed: () => Navigator.of(context).pop(),
-        ),
-        title: Text(
-          '自动化任务',
-          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: t.labelPrimary),
-        ),
-      ),
-      body: Center(
+    return SizedBox(
+      height: 36,
+      child: InkWell(
+        onTap: onToggle,
+        borderRadius: BorderRadius.circular(DshTokens.radiusSm),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 32),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: Row(
             children: [
-              Icon(Icons.schedule, size: 28, color: t.labelTertiary),
-              const SizedBox(height: 12),
-              Text(
-                '桌面端的定时任务在手机端尚未接入',
-                key: const Key('schedules-empty'),
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: DshTokens.fontSecondary, height: 1.6, color: t.labelSecondary),
+              Icon(
+                header.expanded ? Icons.expand_more : Icons.chevron_right,
+                size: 14,
+                color: t.labelTertiary,
               ),
-              const SizedBox(height: 6),
-              Text(
-                '任务需要常驻的进程与 cron 调度，手机上的后台限制会让它不可靠。',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: DshTokens.fontCaption, height: 1.6, color: t.labelTertiary),
+              const SizedBox(width: 4),
+              Expanded(
+                child: Text(
+                  header.group.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 13, height: 20 / 13, color: t.labelTertiary),
+                ),
               ),
+              Text('${header.group.sessions.length}',
+                  style: TextStyle(fontSize: 11, color: t.labelCaption)),
             ],
           ),
         ),
@@ -909,12 +1568,34 @@ class _SchedulesPage extends StatelessWidget {
 ///
 /// 原版的会话行是 32 高、8 圆角、hover 一层 6% 的底色；标题单行，右侧时间是
 /// 12px 三级色。没有副标题 —— 侧栏很窄，两行文字会把一屏压到六条以内。
+///
+/// 操作入口是**长按**打开菜单（归档 / 恢复）；已归档的行另外带一个可见的
+/// 「恢复」按钮（「仅归档」筛选下用户一眼就能看到怎么退出归档态）。
 class _SessionRow extends StatefulWidget {
   final SessionSummary session;
   final bool active;
   final VoidCallback? onTap;
 
-  const _SessionRow({required this.session, this.active = false, this.onTap});
+  /// 这一行当前是否已归档（决定菜单项是「归档」还是「恢复」、以及是否显示
+  /// 行内「恢复」入口）。
+  final bool archived;
+
+  final VoidCallback? onArchive;
+  final VoidCallback? onUnarchive;
+
+  /// 行尾的额外控件。手动排序时是拖动柄；其余情况为 null。
+  final Widget? trailing;
+
+  const _SessionRow({
+    super.key,
+    required this.session,
+    this.active = false,
+    this.onTap,
+    this.archived = false,
+    this.onArchive,
+    this.onUnarchive,
+    this.trailing,
+  });
 
   @override
   State<_SessionRow> createState() => _SessionRowState();
@@ -923,11 +1604,46 @@ class _SessionRow extends StatefulWidget {
 class _SessionRowState extends State<_SessionRow> {
   bool _hover = false;
 
+  Future<void> _showRowMenu() async {
+    final s = widget.session;
+    final overlay = Overlay.of(context)?.context.findRenderObject() as RenderBox?;
+    final box = context.findRenderObject() as RenderBox?;
+    if (overlay == null || box == null) return;
+    final t = DshTokens.of(context);
+    final topLeft = box.localToGlobal(Offset.zero, ancestor: overlay);
+    final bottomRight = box.localToGlobal(box.size.bottomRight(Offset.zero), ancestor: overlay);
+    final archived = widget.archived;
+    final picked = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromRect(
+        Rect.fromPoints(topLeft, bottomRight),
+        Offset.zero & overlay.size,
+      ),
+      items: <PopupMenuEntry<String>>[
+        PopupMenuItem<String>(
+          key: Key('session-menu-${s.id}'),
+          value: archived ? 'unarchive' : 'archive',
+          child: Row(children: [
+            Icon(archived ? Icons.unarchive_outlined : Icons.archive_outlined,
+                size: 16, color: t.labelSecondary),
+            const SizedBox(width: 8),
+            Text(archived ? '恢复' : '归档',
+                style: TextStyle(fontSize: 13, color: t.labelPrimary)),
+          ]),
+        ),
+      ],
+    );
+    if (!mounted || picked == null) return;
+    if (picked == 'archive') widget.onArchive?.call();
+    if (picked == 'unarchive') widget.onUnarchive?.call();
+  }
+
   @override
   Widget build(BuildContext context) {
     final t = DshTokens.of(context);
     final s = widget.session;
     final selected = widget.active || _hover;
+    final hasMenu = widget.onArchive != null || widget.onUnarchive != null;
     return Padding(
       padding: const EdgeInsets.only(bottom: 1),
       child: MouseRegion(
@@ -940,6 +1656,7 @@ class _SessionRowState extends State<_SessionRow> {
             key: Key('session-${s.id}'),
             borderRadius: BorderRadius.circular(DshTokens.radiusSm),
             onTap: widget.onTap,
+            onLongPress: hasMenu ? () => unawaited(_showRowMenu()) : null,
             child: Padding(
               padding: const EdgeInsets.fromLTRB(10, 7, 8, 7),
               child: Row(
@@ -969,6 +1686,25 @@ class _SessionRowState extends State<_SessionRow> {
                     relativeTime(s.updatedAt, DateTime.now()),
                     style: TextStyle(fontSize: 11, color: t.labelTertiary),
                   ),
+                  if (widget.archived && widget.onUnarchive != null) ...[
+                    const SizedBox(width: 4),
+                    InkWell(
+                      key: Key('session-restore-${s.id}'),
+                      onTap: widget.onUnarchive,
+                      borderRadius: BorderRadius.circular(DshTokens.radiusSm),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                        child: Text(
+                          '恢复',
+                          style: TextStyle(fontSize: 11, color: t.labelSecondary),
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (widget.trailing != null) ...[
+                    const SizedBox(width: 4),
+                    widget.trailing!,
+                  ],
                 ],
               ),
             ),

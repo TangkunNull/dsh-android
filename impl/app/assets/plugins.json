@@ -221,7 +221,7 @@
     "id": "dsh-plugin-core-demo",
     "version": "0.39.0",
     "state": "enabled",
-    "error": "needs iframe(src-only)",
+    "error": "needs iframe(零 WebView 策略)",
     "slots": 2,
     "caps": [
       "iframe",
@@ -234,11 +234,9 @@
       "workspaces",
       "remote.workspaceFiles",
       "remote.officeToPdf",
-      "uiWorkspace",
-      "uiSession",
       "userQuestionPanels"
     ],
-    "description": "needs iframe(src-only)"
+    "description": "needs iframe(零 WebView 策略)"
   },
   {
     "id": "dsh-plugin-cards",

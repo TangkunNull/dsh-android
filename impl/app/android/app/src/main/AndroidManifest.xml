@@ -9,6 +9,20 @@
     -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!--
+      首启引导里的「忽略电池优化」。没有这条声明，`ACTION_REQUEST_IGNORE_BATTERY_
+      OPTIMIZATIONS` 会被系统拒（SecurityException），用户点了只看到系统设置列表页。
+      这是正常权限（normal permission），安装即授予，不弹框。
+    -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!--
+      操作悬浮条（PhoneOverlay，实现在 :harness 库模块的 manifest 里也声明了一次）。
+
+      普通权限：声明即有，但真正能不能画由用户在系统设置里决定（「显示在其他应用
+      上层」）。这里再声明一遍不是冗余 —— 库模块的 merge 顺序在 AGP 7.4 上是可靠的，
+      但主 APK 的权限清单是用户装包前唯一能看到的那一份，让它自己写清楚。
+    -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <application
         android:label="DSH Android"
@@ -37,6 +51,33 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!--
+          「DSH 输入法」：一个没有键盘的输入法，只提供一条通往 InputConnection 的
+          通路（中文/emoji 进不了 `input text`，也进不了部分自绘输入框的
+          ACTION_SET_TEXT）。
+
+          * `BIND_INPUT_METHOD` 是系统权限：只有 InputMethodManagerService 能绑定它，
+            普通应用即使看到 exported=true 也绑不上。
+          * `exported=true` + `android.view.InputMethod` intent-filter 是系统发现
+            输入法组件的唯一方式，缺一不可。
+          * label 与 method.xml 里的 subtype label 保持一致：用户在「管理键盘」列表
+            与输入法切换器里看到的是同一个名字。
+          * 不写 android:process —— 它要和工具服务、无障碍服务同进程：提交回执
+            （phone-ime-receipt.json）就是靠同一份 filesDir 传递的。
+        -->
+        <service
+            android:name=".PhoneImeService"
+            android:exported="true"
+            android:label="DSH 输入法"
+            android:permission="android.permission.BIND_INPUT_METHOD">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/method" />
+        </service>
 
         <activity
             android:name=".MainActivity"

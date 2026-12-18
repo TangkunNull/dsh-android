@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show rootBundle;
 
+import 'archive_store.dart';
 import 'boot_screen.dart';
 import 'brand_mark.dart';
 import 'chat_screen.dart';
@@ -15,13 +16,20 @@ import 'client.dart';
 import 'dsh_tokens.dart';
 import 'harness_client.dart';
 import 'host_boot.dart';
+import 'host_clipboard.dart';
+import 'ir.dart';
+import 'onboarding_permissions.dart';
 import 'plugin_manager.dart';
+import 'right_sidebar.dart';
 import 'session.dart';
 import 'session_list.dart';
 import 'session_repository.dart';
+import 'settings_prefs.dart';
 import 'settings_screen.dart';
 import 'slots.dart';
 import 'unix_bridge.dart';
+import 'webview_back.dart';
+import 'webview_gate.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -80,6 +88,10 @@ Future<UnixHarnessBridge?> _bootHost() async {
     onState: (state) => debugPrint('[host] bridge $state'),
     onLog: (message, [detail]) => debugPrint('[host] $message ${detail ?? ''}'),
   );
+  // 宿主反向请求（剪贴板）：Node 侧的 `ctx.clipboard` 最终落到这里，再由
+  // `ai.dsh/host` 的 clipboardGet/clipboardSet 进 ClipboardManager。
+  // 接在 bridge 上而不是 global：处理函数只在有连接时才有意义。
+  bridge.hostHandler = HostClipboard.handle;
   // connect() retries internally and only reports through onState; awaiting it
   // would block the first frame on a backend that may take seconds.
   unawaited(bridge.connect());
@@ -159,6 +171,8 @@ class _DshAppState extends State<DshApp> {
     // The notifier itself is created by `main` and outlives this widget; only
     // the socket inside it belongs to the widget tree.
     widget.host.removeListener(_onHostChanged);
+    // 路由器的生命周期跟桥走：桥没了（开始 dispose）就不该再有返回键往它上面发帧。
+    setWebviewBackRouter(null);
     widget.host.value?.dispose();
     super.dispose();
   }
@@ -175,12 +189,46 @@ class _DshAppState extends State<DshApp> {
     final bridge = widget.host.value;
     if (bridge == null || identical(bridge, _slotsBridge)) return;
     _slotsBridge = bridge;
+    // 返回键的出口：原生 → 这里 → Node 的插件后退（见 webview_back.dart）。
+    // 在同一个地方挂，是因为它和 `onSlotsPatch` 一样"桥换了就要重挂"。
+    setWebviewBackRouter((viewId) => _requestWebviewBack(bridge, viewId));
     unawaited(_fetchRuntimeSlots(bridge));
+  }
+
+  /// 把原生侧的一次返回转给插件自己的后退，并把结论翻成原生能直接用的分派。
+  ///
+  /// 回包见 `impl/src/host/bridge-server.mjs` 的 `case 'webview'`：
+  /// `{t:'webview', op:'back', v:{handled, code, slot, index, stale}}`。插件接住时
+  /// 那条新 IR 会通过 `slots-patch` 广播过来（与打字回传同一条路），所以这里
+  /// **不需要**自己替换界面状态。
+  ///
+  /// 失败的默认是 `fallback: native` —— 也就是这个功能之前的行为（webView.goBack）。
+  /// 只有插件明确说"我在第一页"（`at-start`）才交回 Flutter 去关面板：那种情况下
+  /// 替它退一步只会让两边的历史偏差更大。映射本身在
+  /// `webview_back.dart` 的 [outcomeOfBackFrame] 里（单独成函数是为了能单测）。
+  Future<WebviewBackOutcome> _requestWebviewBack(UnixHarnessBridge bridge, String viewId) async {
+    final Map<String, dynamic> frame;
+    try {
+      frame = await bridge.request(
+        <String, dynamic>{'t': 'webview', 'op': 'back', 'viewId': viewId},
+        // 插件那边是同步 JS（index−1 + 重建 iframe），几十毫秒的事。给 3 秒是因为
+        // 用户已经按下返回键了：等到超时也只会得到"这次按键没反应"，不如早点退。
+        timeout: const Duration(seconds: 3),
+      );
+    } catch (e) {
+      debugPrint('[webview] back $viewId failed: $e');
+      return WebviewBackOutcome.unhandled('request-failed', fallback: WebviewBackFallback.native);
+    }
+    return outcomeOfBackFrame(frame);
   }
 
   /// 成功且 slots 非空 → 替换；失败/超时/空 → 静默回退 assets，不弹错误。
   /// 诊断行（设置页）两种结局都要留痕，出问题时用户能自查。
   Future<void> _fetchRuntimeSlots(UnixHarnessBridge bridge) async {
+    // 事件回传的补丁通道：输入框/拖拽改完之后，Node 只回那一条 slot 的新 IR。
+    // 先挂上再请求 —— 请求返回前就能收到补丁（用户可能在导出完成的瞬间就开始
+    // 打字），丢掉第一个补丁的表现是"第一个字符被吞"。
+    bridge.onSlotsPatch = _applySlotPatch;
     try {
       // 命令侧有自己的 20s 硬超时并保证回包；45s 只是给 IPC 往返留余量。
       final frame = await bridge.request(
@@ -203,6 +251,53 @@ class _DshAppState extends State<DshApp> {
         note: '运行期未取得（沿用构建期快照）',
       );
     }
+  }
+
+  /// `slots-patch` 的应用：只替换一个 slot 条目的 IR。
+  ///
+  /// 不整包重导的原因写在 `SlotBundle.withEntry` 与 unix_bridge 里：重建组件
+  /// 实例会丢掉用户正在输入的内容。这里也不弹错误 —— 补丁丢了最多是显示旧
+  /// 内容，下一次全量导出会自愈。
+  void _applySlotPatch(Map<String, dynamic> patch) {
+    final slot = patch['slot'];
+    final ir = patch['ir'];
+    if (slot is! String || ir is! Map) return;
+    final current = _slots.value;
+    if (current == null) return;
+    final index = (patch['index'] as num?)?.toInt() ?? 0;
+    try {
+      _slots.value = current.withEntry(
+        slot,
+        index,
+        IrNode.fromJson(Map<String, dynamic>.from(ir)),
+      );
+    } catch (e) {
+      debugPrint('[slots] patch ignored ($slot #$index): $e');
+    }
+  }
+
+  /// 把一次插件 UI 事件送回 Node（`slots-event`）。
+  ///
+  /// 回程不走 `slots`：整包重导会重建组件实例，用户正在输入的内容、焦点、
+  /// 滚动位置全丢。Node 侧只重渲染**那一条**，然后广播一条 `slots-patch`，
+  /// 由 [_applySlotPatch] 替换掉对应条目 —— 这也是网页视图导航回传之后
+  /// 地址栏与前进/后退能跟着变的那条路。
+  ///
+  /// 失败只记日志：事件丢了最多是这一帧没更新，下一次交互会重试；把它弹成
+  /// 错误条会让用户在打字时看到一堆红字。
+  void _dispatchSlotEvent(String eventId, Map<String, dynamic>? payload) {
+    final bridge = _slotsBridge;
+    if (bridge == null) return;
+    unawaited(bridge
+        .request(<String, dynamic>{
+          't': 'slots-event',
+          'eventId': eventId,
+          if (payload != null && payload.isNotEmpty) 'payload': payload,
+        }, timeout: const Duration(seconds: 20))
+        .catchError((Object e) {
+      debugPrint('[slots] event $eventId failed: $e');
+      return <String, dynamic>{'t': 'error'};
+    }));
   }
 
   /// 主题从 `DshTokens` 生成。**主色是黑白**：桌面客户端的 `brand-primary`
@@ -328,12 +423,16 @@ class _DshAppState extends State<DshApp> {
           slotInfo: widget.slotInfo,
           dark: _dark,
           onDarkChanged: (v) => setState(() => _dark = v),
+          // 插件 UI 事件（输入、拖拽、网页视图的导航回传）统一从这里出去。
+          onSlotEvent: _dispatchSlotEvent,
           composerLeading: b == null
               ? null
               : SlotHost(
                   bundle: b,
                   name: 'conversation.input.left',
-                  onEvent: (id) => debugPrint('[slot] event $id'),
+                  // 只挂 payload 那一路：`_emit` 会同时通知两个回调，两条都挂
+                  // 等于一次点击发两帧 `slots-event`（插件会把同一个动作执行两次）。
+                  onEventPayload: _dispatchSlotEvent,
                 ),
         ),
       ),
@@ -399,6 +498,21 @@ class HomeShell extends StatefulWidget {
   /// 真机上这条路径依赖 socket，widget 测试里造不出来。
   final SessionSource? sessionSource;
 
+  /// 首启权限引导读写的偏好。null = 现造一个（`filesDir/settings.json`）。
+  /// 测试注入 `SettingsStore(persist: false)` 就能断言「标记写了没有」。
+  final SettingsStore? settingsStore;
+
+  /// 归档集合的数据源。null = 照常由 [host] 决定（有 bridge 新建一个
+  /// `ArchiveStore`，没有就是 null）。测试注入一个指向假桥的 `ArchiveStore`
+  /// 就能断言「对话页三点菜单点归档真的发出了 archiveSession」。
+  final ArchiveStore? archiveStore;
+
+  /// 插件 UI 事件的出口（送回 Node 的 `slots-event`）。
+  ///
+  /// 由 [DshApp] 注入：只有它持有那条 bridge。null（旧测试直接构造 HomeShell）
+  /// 时退化成什么都不发 —— 界面照常渲染，只是点了没回传。
+  final void Function(String eventId, Map<String, dynamic>? payload)? onSlotEvent;
+
   const HomeShell({
     super.key,
     required this.boot,
@@ -409,6 +523,9 @@ class HomeShell extends StatefulWidget {
     required this.onDarkChanged,
     this.composerLeading,
     this.sessionSource,
+    this.settingsStore,
+    this.archiveStore,
+    this.onSlotEvent,
   });
 
   @override
@@ -419,14 +536,40 @@ class _HomeShellState extends State<HomeShell> {
   /// 本帧的插件 UI：notifier 的当前值，没有 notifier 时退回 boot 快照。
   SlotBundle? get _shellSlots => widget.slots?.value ?? widget.boot.slots;
 
+  /// **一个**偏好存储，全壳层共用。
+  ///
+  /// 以前每个用它的页面各自 `SettingsStore()`：那一层每次都把**整份**
+  /// `settings.json` 写回（`SettingsStore._flush` 写的是内存里的全部键），所以
+  /// 两个实例先后落盘时，后写的那个会用自己那份旧快照把对方刚写的键盖掉。
+  /// 侧栏的「手动排序」顺序（`sessions.manualOrder`）与设置页的 `settings.*`
+  /// 正好是两个写者，共用一个实例是唯一不会互相吞键的做法。
+  ///
+  /// 测试注入 `SettingsStore(persist: false)` 就能拿到一份内存实现。
+  late final SettingsStore _store = widget.settingsStore ?? SettingsStore();
+
   SessionSource _source = const EmptySessionSource();
   List<SessionSummary> _sessions = const [];
   bool _loading = true;
   String? _error;
   UnixHarnessBridge? _bridge;
 
+  /// 归档集合（workspace registry 的 `archivedSessionIds`）。与会话列表分开：
+  /// 列表本身没有归档字段，靠这份集合交叉判断。bridge 换了就重建。
+  ArchiveStore? _archive;
+
   /// 宽屏时当前打开的会话。窄屏不用它 —— 那里的导航是压栈。
   SessionSummary? _selected;
+
+  /// 待消费的初始草稿（宽屏路径）：[_openChat] 在宽屏下不压栈，草稿要等
+  /// 下一次 build 把它递给 [_Conversation] → ChatScreen。用一次就清掉，
+  /// 避免之后的无关重建把同一句草稿又塞回去。
+  String? _pendingDraft;
+
+  String? _takePendingDraft() {
+    final d = _pendingDraft;
+    _pendingDraft = null;
+    return d;
+  }
 
   /// 侧栏是否收成 56px 的图标轨（`dsh-client-ui-layout` 的 rail）。
   bool _rail = false;
@@ -447,12 +590,26 @@ class _HomeShellState extends State<HomeShell> {
     _bridge = widget.host.value;
     _bind();
     widget.host.addListener(_onHostChanged);
+    // 网页视图开关的 Dart 侧快照（`plugins.webview.enabled`）。读到之前是关：
+    // 不知道就不创建 WebView，这比"先建一个再说"安全。
+    unawaited(_store.load().then((_) {
+      if (mounted) syncWebviewGateFrom(_store);
+    }));
   }
 
   @override
   void dispose() {
     widget.host.removeListener(_onHostChanged);
+    _archive?.removeListener(_onArchiveChanged);
+    // 注入进来的那份归调用方（测试）所有，别在这里 dispose 掉。
+    if (!identical(_archive, widget.archiveStore)) _archive?.dispose();
     super.dispose();
+  }
+
+  /// 归档集合变了（基线到了 / 列表里归档 / 对话页三点菜单归档）：重建一次，
+  /// 让 `_Conversation` 的 `isArchived` 跟着翻，三点菜单的文案不用等下次进来。
+  void _onArchiveChanged() {
+    if (mounted) setState(() {});
   }
 
   /// bridge 只在冷启动完成后**赋值一次**，所以这里不需要防抖：两次通知之间
@@ -471,6 +628,13 @@ class _HomeShellState extends State<HomeShell> {
     } else {
       _source = _bridge == null ? const EmptySessionSource() : HarnessSessionSource(_bridge!);
     }
+    // 旧的 ArchiveStore 不在这里 dispose：会话列表可能还挂着对它的监听，等
+    // 下一次重建时 didUpdateWidget 会摘掉；直接 dispose 会在摘监听时触发断言。
+    _archive?.removeListener(_onArchiveChanged);
+    _archive = widget.archiveStore ?? (_bridge == null ? null : ArchiveStore(_bridge!));
+    // 本层也听一份：对话页三点菜单的「归档 / 恢复」文案取决于归档集合，
+    // 而侧栏里归档同一个会话时本层不会自己重建。
+    _archive?.addListener(_onArchiveChanged);
     unawaited(_load());
   }
 
@@ -483,6 +647,12 @@ class _HomeShellState extends State<HomeShell> {
   ///
   /// **重试只对"可能有救"的错误**：见 [_worthRetrying]。
   Future<void> _load({int attempt = 0, bool autoRetry = true}) async {
+    // 归档基线与会话列表并行读；失败不阻塞主流程（ArchiveStore 自己吞错并记
+    // loadError，列表照常显示）。
+    final archive = _archive;
+    if (archive != null) {
+      unawaited(archive.load().then((_) {}));
+    }
     try {
       final list = await _source.list();
       if (!mounted) return;
@@ -532,11 +702,13 @@ class _HomeShellState extends State<HomeShell> {
     return true;
   }
 
-  Future<void> _newChat({bool announce = true}) async {
+  /// 新建会话。[cwd] 非 null 时在**用户选定的目录**里建（「添加工作区」那条路），
+  /// 否则沿用后端自己的工作目录（`session/create` 的默认行为）。
+  Future<void> _newChat({bool announce = true, String? draft, String? cwd, bool replace = false}) async {
     // 手动点「新建会话」= 已经在对话里了，之后不该再被自动推一次。
     _autoEntered = true;
     try {
-      final s = await _source.create();
+      final s = await _createSession(cwd);
       if (!mounted) return;
       if (s == null) {
         // 自动进入时静默返回：用户没点任何东西，弹一句"运行时还没准备好"
@@ -545,12 +717,43 @@ class _HomeShellState extends State<HomeShell> {
         return;
       }
       setState(() => _sessions = [s, ..._sessions]);
-      _openChat(s);
+      _openChat(s, initialDraft: draft, replace: replace);
     } catch (e) {
       if (!mounted) return;
       if (announce) _toast('新建会话失败：$e');
       debugPrint('[session] create failed: $e');
     }
+  }
+
+  /// 「添加工作区」的落点：选中的目录当作新会话的 `cwd`，建完直接进对话。
+  ///
+  /// 不新造路由：与 [_newChat] 同一条路径（窄屏 `Navigator.push`、宽屏切中栏），
+  /// 所以「新建会话」和「新建工作区」之后看到的是同一种对话页。
+  Future<void> _newChatInDirectory(String cwd) => _newChat(cwd: cwd);
+
+  /// 按「要不要指定目录」选择建会话的入口。
+  ///
+  /// 不支持 [SessionSourceWithCwd] 的数据源（`EmptySessionSource` 与测试里的假
+  /// 数据源）退回普通 `create()`：会话落在默认目录，界面照常进对话 —— 比抛一个
+  /// 用户看不懂的错好。这条分支只在没有内嵌运行时的环境里走到。
+  Future<SessionSummary?> _createSession(String? cwd) {
+    final source = _source;
+    if (cwd == null) return source.create();
+    if (source is SessionSourceWithCwd) return source.createIn(cwd);
+    return source.create();
+  }
+
+  /// 「让 Agent 帮我创建预设模式」/「创建你的插件」的落地路径：回到主界面，
+  /// 新建一个会话，并把提示词预填到输入框（**不自动发送** —— 预设与插件都是
+  /// 要用户看过草稿再确认的东西，替用户按发送等于跳过了确认）。
+  ///
+  /// 先 `popUntil` 回根再建会话：调用方（设置页/侧栏面板）都压在导航栈上，
+  /// 直接 push 会让返回键先落回设置页，行为变成「改完预设又回到设置」。
+  /// 宽屏三栏没有压栈问题，popUntil 是无害的空操作。
+  Future<void> _newChatWithDraft(String draft) async {
+    if (!mounted) return;
+    Navigator.of(context).popUntil((route) => route.isFirst);
+    await _newChat(announce: true, draft: draft);
   }
 
   /// 对齐桌面客户端：启动完成后**直接进一个空白新会话**，而不是停在列表页
@@ -595,17 +798,119 @@ class _HomeShellState extends State<HomeShell> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text, style: const TextStyle(fontSize: 13))));
   }
 
-  /// 宽屏（≥900）用三栏：左栏常驻，中栏换内容。窄屏仍然压栈 —— 手机上把
-  /// 两个 300+ 的栏并排，结果是两边都不能用。
-  bool get _wide => MediaQuery.of(context).size.width >= 900;
+  /// 宽屏布局的判定：**方向感知 + 平板宽度**。
+  ///
+  /// 满足任意一条就走三栏（左侧栏常驻，收起键收起成 rail）：
+  ///   * 横屏（`Orientation.landscape`，即宽 > 高）—— 横屏手机（800×400、
+  ///     732×412）宽 700–900，只看宽度会被当成窄屏，左侧栏就永远出不来；
+  ///   * 或者宽度 ≥ 600 —— 600dp 是 Android 平板的标准分界。平板竖屏（800×1280、
+  ///     600×960）低于 900 但明显比手机宽，同样该常驻侧栏；手机竖屏最宽 ~480，
+  ///     仍走抽屉。
+  ///
+  /// `build` 里的 `LayoutBuilder` 用的是同一个函数（只是宽度取 `constraints`），
+  /// 两处判断不会漂。
+  static bool _isWideLayout(double width, Orientation orientation) =>
+      width >= 600 || orientation == Orientation.landscape;
 
-  void _openChat(SessionSummary s) {
+  bool get _wide => _isWideLayout(
+        MediaQuery.of(context).size.width,
+        MediaQuery.of(context).orientation,
+      );
+
+  /// 会话归档 / 恢复：对话页三点菜单与侧栏行内归档共用同一份 [_archive]。
+  ///
+  /// 写成功之后服务端返回完整集合，`ArchiveStore` 整体替换并通知监听者 ——
+  /// 侧栏按「仅未归档」立刻把该行藏起来。这里返回是否成功，聊天页拿它决定
+  /// 菜单文案要不要翻成「恢复会话」。失败原因原样弹出来，不静默吞掉。
+  Future<bool> _archiveSession(SessionSummary session, bool stopActivity) async {
+    final archive = _archive;
+    if (archive == null) {
+      _toast('这个界面没有连接运行时，无法归档');
+      return false;
+    }
+    final result = await archive.archive(session.id, stopActivity: stopActivity);
+    if (!mounted) return false;
+    if (!result.ok) {
+      _toast('归档失败：${result.error ?? '未知原因'}');
+      return false;
+    }
+    return true;
+  }
+
+  Future<bool> _unarchiveSession(SessionSummary session) async {
+    final archive = _archive;
+    if (archive == null) {
+      _toast('这个界面没有连接运行时，无法恢复');
+      return false;
+    }
+    final result = await archive.unarchive(session.id);
+    if (!mounted) return false;
+    if (!result.ok) {
+      _toast('恢复失败：${result.error ?? '未知原因'}');
+      return false;
+    }
+    return true;
+  }
+
+  /// 窄屏对话页的侧边栏抽屉。
+  ///
+  /// 内容就是外壳那份 [SessionListScreen]（embedded 形态）：筛选、搜索、排序、
+  /// 归档与宽屏左栏完全同一条路，不是第二套列表。`onCollapse` 不传 —— 抽屉本
+  /// 来就能划走，多一颗「收起」只会让人以为它还能收成 rail。
+  Widget _narrowSidebarDrawer(SessionSummary current) {
+    final t = DshTokens.of(context);
+    return Drawer(
+      key: const Key('sidebar-drawer'),
+      width: DshTokens.sidebarWidth,
+      backgroundColor: t.sidebarFill,
+      child: SafeArea(
+        child: SessionListScreen(
+          sessions: _sessions,
+          loading: _loading,
+          error: _error,
+          onRefresh: () => _load(autoRetry: false),
+          onOpen: (s) {
+            // 关抽屉：Scaffold 打开抽屉时在当前路由上挂了一个 LocalHistoryEntry，
+            // pop 一下就是关抽屉，不会把对话页本身弹掉。
+            Navigator.of(context).pop();
+            // 对话页压在会话列表之上：换成新选中的那一页，不在栈里堆第二层。
+            _openChat(s, replace: true);
+          },
+          onCreate: _newChat,
+          onCreateWithDraft: _newChatWithDraft,
+          onCreateInDirectory: _newChatInDirectory,
+          onOpenSettings: _openSettings,
+          bridge: _bridge,
+          registry: widget.boot.plugins,
+          slotInfo: widget.slotInfo,
+          store: _store,
+          archive: _archive,
+          embedded: true,
+          activeId: current.id,
+          header: _shellSlots == null
+              ? null
+              : Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 2, 12, 4),
+                  child: SlotHost(
+                    bundle: _shellSlots!,
+                    name: 'app.status',
+                    onEventPayload: (id, data) => widget.onSlotEvent?.call(id, data),
+                  ),
+                ),
+        ),
+      ),
+    );
+  }
+
+  void _openChat(SessionSummary s, {String? initialDraft, bool replace = false}) {
     // 只要打开过任何会话，本次启动就不该再自动进入了 —— 包括用户手动点了
     // 列表里的一行：从对话返回时 `_load` 会刷新列表，那时再把人推进另一个
     // 新会话，等于返回键没用。
     _autoEntered = true;
     if (_wide) {
       setState(() => _selected = s);
+      // 宽屏的中栏由 [_Conversation] 建 ChatScreen，草稿要绕一层传下去。
+      _pendingDraft = initialDraft;
       return;
     }
     final bridge = _bridge;
@@ -615,26 +920,45 @@ class _HomeShellState extends State<HomeShell> {
         ? MockDshClient()
         : HarnessDshClient(bridge, sessionId: s.id);
     final store = SessionStore();
-    Navigator.of(context).push(MaterialPageRoute(
+    final route = MaterialPageRoute<void>(
       builder: (_) => ChatScreen(
         store: store,
         client: client,
         title: s.title,
         composerLeading: widget.composerLeading,
+        initialDraft: initialDraft,
         // 工作台要这两个才有入口：bridge 决定「能不能开终端」，sessionId 决定
         // 终端 cwd 落在哪个工作区。漏传过一次，表现是手机上终端按钮永远不出现。
         bridge: bridge,
         sessionId: s.id,
+        // 窄屏右栏：插件 UI 那一份 + 事件出口。没有它右栏按钮永远是禁用态。
+        slots: _shellSlots,
+        onSlotEvent: widget.onSlotEvent,
+        // 窄屏左上角的菜单按钮 + 抽屉（侧栏）。宽屏侧栏常驻，不走这条。
+        sidebarDrawer: _narrowSidebarDrawer(s),
+        // 三点菜单：归档 / 恢复 / 新建会话 / 设置。窄屏从这里归档后，返回列表
+        // 时那一行已经被同一份 `_archive` 的集合藏掉了。
+        isArchived: _archive?.isArchived(s.id) ?? false,
+        sessionRunning: s.running,
+        onArchive: (stopActivity) => _archiveSession(s, stopActivity),
+        onRestore: () => _unarchiveSession(s),
+        onNewChat: () => _newChat(replace: true),
+        onOpenSettings: _openSettings,
         onDispose: () {
           client.dispose();
           store.dispose();
         },
       ),
-    )).then((_) {
+    );
+    final nav = Navigator.of(context);
+    // replace：从抽屉里换会话或在对话页里新建会话时，把当前这页换掉而不是
+    // 再压一层（返回键一次就回到列表，而不是回到上一个会话）。
+    final pushed = replace ? nav.pushReplacement(route) : nav.push(route);
+    unawaited(pushed.then((_) {
       if (!mounted) return;
       // 回到列表时刷新一次：标题可能刚被首个 prompt 生成，`running` 也可能变了。
       unawaited(_load());
-    });
+    }));
   }
 
   void _openSettings() {
@@ -643,6 +967,9 @@ class _HomeShellState extends State<HomeShell> {
         registry: widget.boot.plugins,
         darkMode: widget.dark,
         onDarkModeChanged: widget.onDarkChanged,
+        // 「让 Agent 帮我创建预设模式」的落点：关闭设置页 → 新建会话 →
+        // 把草稿提示词预填进输入框。
+        onCreateSessionWithDraft: _newChatWithDraft,
         // 桌面/测试没有内嵌运行时：那一行显示「未接入」而不是抄一句假状态。
         runtimeStatus: HostBootstrap.isSupported ? HostBootstrap.status : null,
         // 插件列表 / 安装入口的数据源。空的时候设置页会说明「运行时未连接」，
@@ -650,6 +977,8 @@ class _HomeShellState extends State<HomeShell> {
         bridge: _bridge,
         // 运行期 UI 导出诊断：出问题时用户能自查「到底导没导出」。
         slotInfo: widget.slotInfo,
+        // 与侧栏共用一份偏好存储（见 _store 的注释）。
+        store: _store,
       ),
     ));
   }
@@ -665,12 +994,18 @@ class _HomeShellState extends State<HomeShell> {
       onRefresh: () => _load(autoRetry: false),
       onOpen: _openChat,
       onCreate: _newChat,
+      onCreateWithDraft: _newChatWithDraft,
+      // 「添加工作区」：选目录 → 用该 cwd 建会话 → 进对话（与新建会话同一条路由）。
+      onCreateInDirectory: _newChatInDirectory,
       onOpenSettings: _openSettings,
       // 面板行「插件」压栈的那一页要这两个：bridge 决定能不能读列表/启停，
       // registry 是它每张卡片展开区里的构建期兼容性快照。
       bridge: _bridge,
       registry: widget.boot.plugins,
       slotInfo: widget.slotInfo,
+      // 手动排序的顺序存这一份（`sessions.manualOrder`），与设置页共用同一个实例。
+      store: _store,
+      archive: _archive,
       header: _shellSlots == null
           ? null
           : Padding(
@@ -678,87 +1013,148 @@ class _HomeShellState extends State<HomeShell> {
               child: SlotHost(
                 bundle: _shellSlots!,
                 name: 'app.status',
-                onEvent: (id) => debugPrint('[slot] $id'),
+                onEventPayload: (id, data) => widget.onSlotEvent?.call(id, data),
               ),
             ),
     );
 
-    return LayoutBuilder(builder: (context, constraints) {
-      final wide = constraints.maxWidth >= 900;
-      if (!wide) return list;
-      // 三栏：侧栏 / 竖线 / 对话。右面板由 ChatScreen 自己的 LayoutBuilder 决定，
-      // 因为"够不够宽"要以对话区为准，不是整个窗口。
-      if (_rail) {
+    // 首启权限引导：包在主界面外面，需要时压栈一页。
+    //
+    // `autoShow` 跟着 `HostBootstrap.isSupported` 走：桌面与 widget 测试没有这些
+    // 系统授权，弹出来只会让每一个无关测试都多一页、让桌面用户看到一堆点不动的行。
+    return PermissionOnboardingGate(
+      autoShow: HostBootstrap.isSupported,
+      store: _store,
+      child: LayoutBuilder(builder: (context, constraints) {
+        // 与 `_wide` 同一个判定（方向感知）：横屏手机宽 700–900，只看宽度会把它
+        // 当窄屏，左侧栏永远出不来。
+        final wide = _isWideLayout(constraints.maxWidth, MediaQuery.of(context).orientation);
+        if (!wide) return list;
+
+        // 右侧栏（`sidebar.right`）：宽度按上游 `computeColumns` 算（见
+        // `right_sidebar.dart` 的 RightbarMetrics），0 = **这一列不存在**。
+        //
+        // 两条闸门都要过才建列：
+        //   * 得有选中会话 —— 上游右栏是"会话绑定"的（`rightbar.session`）；
+        //   * 得真的有 tab —— 上游没有 tab 时 `cols.rightbar` 也是 0
+        //     （client.js:359 的 `data-rightbar-collapsed`），整列消失而不是留空。
+        final rightTabs = RightPanelTabs.of(_shellSlots);
+        final selected = _selected;
+        final rightWidth = selected == null || rightTabs.isEmpty
+            ? 0.0
+            // 收起成 rail 时左栏只占 56（上游 `computeColumns` 的 collapsedWidth），
+            // 传 0 让它自己取这个值 —— 传 56 会被夹到 264，右栏白少 200 宽。
+            : RightbarMetrics.widthFor(
+                constraints.maxWidth,
+                sidebar: _rail ? 0 : DshTokens.sidebarWidth,
+              );
+
+        final Widget conversation = selected == null
+            ? const _BlankConversation()
+            : _Conversation(
+                key: ValueKey(selected.id),
+                session: selected,
+                bridge: _bridge,
+                composerLeading: widget.composerLeading,
+                initialDraft: _takePendingDraft(),
+                slots: _shellSlots,
+                onSlotEvent: widget.onSlotEvent,
+                // 右栏由本层负责时，聊天页顶部不再给"打开面板"的按钮
+                // （宽屏已经看得见，多一个入口只会让人以为能开第二个）。
+                rightPanelInShell: rightWidth > 0,
+                // 三点菜单的归档 / 恢复 / 新建会话 / 设置。宽屏没有抽屉和左上
+                // 菜单按钮（侧栏本来就常驻），所以 sidebarDrawer 不传。
+                isArchived: _archive?.isArchived(selected.id) ?? false,
+                sessionRunning: selected.running,
+                onArchive: (stopActivity) => _archiveSession(selected, stopActivity),
+                onRestore: () => _unarchiveSession(selected),
+                onNewChat: () => _newChat(),
+                onOpenSettings: _openSettings,
+              );
+
+        // 第三列本体：底色 bg-base + 左侧 0.5 描边，照上游
+        // `.pI_x6G_rightbarCol{background:bg-base}` 与
+        // `._tabHost{border-left:.5px solid border-l4}`。
+        final right = <Widget>[
+          if (rightWidth > 0)
+            Container(
+              key: const Key('right-column'),
+              width: rightWidth,
+              decoration: BoxDecoration(
+                color: t.bgBase,
+                border: Border(
+                  left: BorderSide(color: t.borderL4, width: DshTokens.hairline),
+                ),
+              ),
+              child: RightSidebarPanel(
+                bundle: _shellSlots,
+                onEventPayload: widget.onSlotEvent,
+              ),
+            ),
+        ];
+
+        // 三栏：侧栏 / 竖线 / 对话 / 右栏。
+        if (_rail) {
+          return Scaffold(
+            body: Row(
+              children: [
+                _Rail(
+                  onExpand: () => setState(() => _rail = false),
+                  onCreate: _newChat,
+                  onSettings: _openSettings,
+                ),
+                VerticalDivider(width: DshTokens.hairline, thickness: DshTokens.hairline, color: t.borderL1),
+                Expanded(child: conversation),
+                ...right,
+              ],
+            ),
+          );
+        }
         return Scaffold(
           body: Row(
             children: [
-              _Rail(
-                onExpand: () => setState(() => _rail = false),
-                onCreate: _newChat,
-                onSettings: _openSettings,
+              SizedBox(
+                width: DshTokens.sidebarWidth,
+                child: SessionListScreen(
+                  sessions: _sessions,
+                  loading: _loading,
+                  error: _error,
+                  // 手动重试就是「我现在要看」，不再走退避：立刻给结果，失败就报失败。
+                  onRefresh: () => _load(autoRetry: false),
+                  onOpen: _openChat,
+                  onCreate: _newChat,
+                  onCreateWithDraft: _newChatWithDraft,
+                  onCreateInDirectory: _newChatInDirectory,
+                  onOpenSettings: _openSettings,
+                  bridge: _bridge,
+                  registry: widget.boot.plugins,
+                  slotInfo: widget.slotInfo,
+                  // 窄屏侧栏也拿同一份：顺序在宽窄两种形态之间是同一个。
+                  store: _store,
+                  archive: _archive,
+                  embedded: true,
+                  activeId: _selected?.id,
+                  onCollapse: () => setState(() => _rail = true),
+                  header: _shellSlots == null
+                      ? null
+                      : Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 2, 12, 4),
+                          child: SlotHost(
+                            bundle: _shellSlots!,
+                            name: 'app.status',
+                            onEventPayload: (id, data) => widget.onSlotEvent?.call(id, data),
+                          ),
+                        ),
+                ),
               ),
               VerticalDivider(width: DshTokens.hairline, thickness: DshTokens.hairline, color: t.borderL1),
-              Expanded(
-                child: _selected == null
-                    ? const _BlankConversation()
-                    : _Conversation(
-                        key: ValueKey(_selected!.id),
-                        session: _selected!,
-                        bridge: _bridge,
-                        composerLeading: widget.composerLeading,
-                      ),
-              ),
+              Expanded(child: conversation),
+              ...right,
             ],
           ),
         );
-      }
-      return Scaffold(
-        body: Row(
-          children: [
-            SizedBox(
-              width: DshTokens.sidebarWidth,
-              child: SessionListScreen(
-                sessions: _sessions,
-                loading: _loading,
-                error: _error,
-                // 手动重试就是「我现在要看」，不再走退避：立刻给结果，失败就报失败。
-                onRefresh: () => _load(autoRetry: false),
-                onOpen: _openChat,
-                onCreate: _newChat,
-                onOpenSettings: _openSettings,
-                bridge: _bridge,
-                registry: widget.boot.plugins,
-                slotInfo: widget.slotInfo,
-                embedded: true,
-                activeId: _selected?.id,
-                onCollapse: () => setState(() => _rail = true),
-                header: _shellSlots == null
-                    ? null
-                    : Padding(
-                        padding: const EdgeInsets.fromLTRB(12, 2, 12, 4),
-                        child: SlotHost(
-                          bundle: _shellSlots!,
-                          name: 'app.status',
-                          onEvent: (id) => debugPrint('[slot] $id'),
-                        ),
-                      ),
-              ),
-            ),
-            VerticalDivider(width: DshTokens.hairline, thickness: DshTokens.hairline, color: t.borderL1),
-            Expanded(
-              child: _selected == null
-                  ? const _BlankConversation()
-                  : _Conversation(
-                      key: ValueKey(_selected!.id),
-                      session: _selected!,
-                      bridge: _bridge,
-                      composerLeading: widget.composerLeading,
-                    ),
-            ),
-          ],
-        ),
-      );
-    });
+      }),
+    );
   }
 }
 
@@ -790,7 +1186,42 @@ class _Conversation extends StatefulWidget {
   final UnixHarnessBridge? bridge;
   final Widget? composerLeading;
 
-  const _Conversation({super.key, required this.session, this.bridge, this.composerLeading});
+  /// 建好后预填进输入框的草稿（见 ChatScreen.initialDraft）。
+  final String? initialDraft;
+
+  /// 插件 UI 那一份：右栏从它取 `sidebar.right.pane.tab`。
+  final SlotBundle? slots;
+
+  /// 插件事件回 Node 的出口（右栏里的按钮 / 输入 / 网页视图导航都走它）。
+  final void Function(String eventId, Map<String, dynamic>? data)? onSlotEvent;
+
+  /// 宽屏右栏由外壳（本文件的三栏）负责；false 时聊天页顶部要自己给入口。
+  final bool rightPanelInShell;
+
+  /// 三点菜单：归档 / 恢复 / 新建会话 / 设置（详见 [ChatScreen] 的同名字段）。
+  final bool isArchived;
+  final bool sessionRunning;
+  final Future<bool> Function(bool stopActivity)? onArchive;
+  final Future<bool> Function()? onRestore;
+  final Future<void> Function()? onNewChat;
+  final VoidCallback? onOpenSettings;
+
+  const _Conversation({
+    super.key,
+    required this.session,
+    this.bridge,
+    this.composerLeading,
+    this.initialDraft,
+    this.slots,
+    this.onSlotEvent,
+    this.rightPanelInShell = false,
+    this.isArchived = false,
+    this.sessionRunning = false,
+    this.onArchive,
+    this.onRestore,
+    this.onNewChat,
+    this.onOpenSettings,
+  });
 
   @override
   State<_Conversation> createState() => _ConversationState();
@@ -816,8 +1247,18 @@ class _ConversationState extends State<_Conversation> {
       client: _client,
       title: widget.session.title,
       composerLeading: widget.composerLeading,
+      initialDraft: widget.initialDraft,
       bridge: widget.bridge,
       sessionId: widget.session.id,
+      slots: widget.slots,
+      onSlotEvent: widget.onSlotEvent,
+      rightPanelInShell: widget.rightPanelInShell,
+      isArchived: widget.isArchived,
+      sessionRunning: widget.sessionRunning,
+      onArchive: widget.onArchive,
+      onRestore: widget.onRestore,
+      onNewChat: widget.onNewChat,
+      onOpenSettings: widget.onOpenSettings,
     );
   }
 }

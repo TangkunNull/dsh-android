@@ -23,6 +23,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:flutter/services.dart' show PlatformException;
+
 import 'harness_client.dart';
 
 /// 一条命令被后端拒绝时的错误。
@@ -166,6 +168,65 @@ class UnixHarnessBridge implements HarnessBridge {
 
   final StreamController<Map<String, dynamic>> _events =
       StreamController<Map<String, dynamic>>.broadcast();
+
+  /// 「有待处理交互」的宿主事件通道。
+  ///
+  /// 插件通过 `ctx.uiSession.registerPendingInteraction()` 注册审批卡 / 问答卡，
+  /// 每变一次 Node 就推一条 `{kind:'host.pendingInteractions', count, bySession}`。
+  /// 这一轮只把**数据通路**打开（谁订阅谁能拿到 `count`），不在这里造界面：
+  /// 卡片本身由插件的插槽渲染，这条流只是给状态栏/角标留的入口。
+  final StreamController<Map<String, dynamic>> _pendingInteractions =
+      StreamController<Map<String, dynamic>>.broadcast();
+
+  Stream<Map<String, dynamic>> get pendingInteractions =>
+      _pendingInteractions.stream;
+
+  /// 宿主反向请求的处理函数：`(method, params) => value`。
+  ///
+  /// 由 app 注入（`main.dart` 里接到 `ai.dsh/host` 的 clipboardGet/Set）。
+  /// 为 null 时如实回 `E_NO_HANDLER` —— 让 Node 侧的 `ctx.clipboard` 明确
+  /// 失败，而不是给出一个"剪贴板是空的"的假答案。
+  Future<Object?> Function(String method, Map<String, dynamic> params)? hostHandler;
+
+  /// `slots-patch` 的消费者（替换一个 slot 条目的 IR）。
+  void Function(Map<String, dynamic> patch)? onSlotsPatch;
+
+  /// 回一条 `host.reply`。
+  ///
+  /// 直接 `_write` 而不是 `send()`：`send()` 会给帧分配命令 id，而这条帧是
+  /// 对 `rid` 的应答，凭空多一个 id 只会让 Node 侧多一条无主的 ack 关联。
+  Future<void> _answerHostRequest(Map<String, dynamic> view) async {
+    final rid = view['rid']?.toString() ?? '';
+    final method = view['method']?.toString() ?? '';
+    final params = view['params'] is Map
+        ? Map<String, dynamic>.from(view['params'] as Map)
+        : <String, dynamic>{};
+    if (!_ready || rid.isEmpty) return;
+    final handler = hostHandler;
+    if (handler == null) {
+      _write({
+        't': 'host.reply',
+        'rid': rid,
+        'ok': false,
+        'error': {'code': 'E_NO_HANDLER', 'message': 'the app has no host handler attached'},
+      });
+      return;
+    }
+    try {
+      final value = await handler(method, params);
+      _write({'t': 'host.reply', 'rid': rid, 'ok': true, 'value': value});
+    } catch (e) {
+      _write({
+        't': 'host.reply',
+        'rid': rid,
+        'ok': false,
+        'error': {
+          'code': e is PlatformException ? e.code : 'E_HOST',
+          'message': e is PlatformException ? (e.message ?? e.code) : '$e',
+        },
+      });
+    }
+  }
 
   /// 等待回复的命令，按帧里的 `id` 索引。
   ///
@@ -396,7 +457,31 @@ class UnixHarnessBridge implements HarnessBridge {
 
       case 'event':
         final v = frame['v'];
-        if (v is Map) _events.add(Map<String, dynamic>.from(v));
+        if (v is! Map) return;
+        final view = Map<String, dynamic>.from(v);
+        // `host.request` 是宿主（Node）反向问界面要东西的那条腿：剪贴板在
+        // Android 侧只有 Flutter 这个进程能碰。它的请求走的就是这条 event
+        // 广播通道（`{kind:'host.request', rid, method, params}`），回程是
+        // 一条 `host.reply` 帧 —— 见 unix_bridge 头部与 bridge-server 的注释。
+        if (view['kind'] == 'host.request') {
+          unawaited(_answerHostRequest(view));
+          return;
+        }
+        // `host.pendingInteractions` 是单向广播（没有回程），单独一条流。
+        // 不并进 `_events`：那一路上是会话事件，混进去会让"新一轮回复"之类的
+        // 消费者收到一个不属于它的 kind。
+        if (view['kind'] == 'host.pendingInteractions') {
+          if (!_pendingInteractions.isClosed) _pendingInteractions.add(view);
+          return;
+        }
+        _events.add(view);
+        return;
+
+      case 'slots-patch':
+        // 事件回传后那一条 slot 的新 IR。与 `slots` 共用 IR 形状，界面只需要
+        // 替换一个条目（不整包重导：那会重建组件实例、丢掉输入焦点）。
+        final patch = frame['v'];
+        if (patch is Map) onSlotsPatch?.call(Map<String, dynamic>.from(patch));
         return;
 
       case 'ack':
@@ -701,5 +786,6 @@ class UnixHarnessBridge implements HarnessBridge {
     _outbox.clear();
     _inflight.clear();
     _events.close();
+    _pendingInteractions.close();
   }
 }

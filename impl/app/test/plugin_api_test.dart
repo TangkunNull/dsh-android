@@ -197,6 +197,37 @@ void main() {
       expect(changeFailureText(c), '未找到相关插件');
     });
 
+    test('builtin installer codes have their own sentences', () {
+      String textFor(String code) => changeFailureText(PluginChange.fromJson({
+            'application': 'failed',
+            'error': {'code': code, 'diagnostic': code},
+            'packageResult': {'kind': code},
+          }));
+
+      // 每一条都是「用户能做什么」，不是码本身。
+      expect(textFor('unsupported-spec'), contains('只支持 npm 包名'));
+      expect(textFor('native-build-unsupported'), contains('不执行安装脚本'));
+      expect(textFor('version-conflict'), contains('同名不同版本'));
+      // 嵌套布局引入的两个码：环依赖与"装上了但加载不了"。
+      expect(textFor('dependency-cycle'), contains('版本对不上'));
+      expect(textFor('broken-package'), contains('已回滚'));
+      expect(textFor('unsafe-entry'), contains('已拒绝安装'));
+      expect(textFor('too-large'), contains('64 MB'));
+      expect(textFor('bad-tarball'), contains('不是有效的 npm 压缩包'));
+      expect(textFor('write-failed'), contains('写入 profile 目录失败'));
+      expect(textFor('profile-missing'), contains('找不到当前 profile'));
+      expect(textFor('semver-missing'), contains('semver'));
+    });
+
+    test('a builtin failure that only sets packageResult.kind is still explained', () {
+      final c = PluginChange.fromJson({
+        'application': 'failed',
+        'packageResult': {'kind': 'version-conflict', 'output': 'shared-dep 1.5.0 vs 2.1.0'},
+      });
+      expect(c.errorCode, isNull);
+      expect(changeFailureText(c), contains('同名不同版本'));
+    });
+
     test('falls back to the last line of pnpm output', () {
       final c = PluginChange.fromJson({
         'application': 'failed',

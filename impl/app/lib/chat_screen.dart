@@ -11,7 +11,9 @@ import 'dsh_tokens.dart';
 import 'harness_client.dart';
 import 'question_sheet.dart';
 import 'message_list.dart';
+import 'right_sidebar.dart';
 import 'session.dart';
+import 'slots.dart';
 import 'workspace_panel.dart';
 
 class ChatScreen extends StatefulWidget {
@@ -33,6 +35,62 @@ class ChatScreen extends StatefulWidget {
   /// 当前会话 id，透给工作台显示。
   final String? sessionId;
 
+  /// 进入会话时预填到输入框的草稿（不自动发送）。
+  ///
+  /// 「让 Agent 帮我创建预设模式」与「创建你的插件」都靠它落地：先把提示词
+  /// 写进一个新会话的输入框，用户看过、改过再自己点发送 —— 预设的内容本来就是
+  /// 要用户确认的东西，替用户按发送等于把确认环节跳过了。
+  final String? initialDraft;
+
+  /// 插件 UI 那一份（`boot.slots` / 运行期导出）。右栏的 tab 从它取
+  /// `sidebar.right.pane.tab`（见 `right_sidebar.dart` 的结论）。
+  final SlotBundle? slots;
+
+  /// 插件事件回 Node 的出口（右栏里的按钮、地址栏输入、网页视图导航都走它）。
+  final void Function(String eventId, Map<String, dynamic>? data)? onSlotEvent;
+
+  /// 宽屏右栏由外壳负责时为 true —— 那时这里不再给"打开面板"的按钮
+  /// （多一个入口会让人以为能开第二个右栏）。
+  final bool rightPanelInShell;
+
+  /// 当前会话是否已归档。决定三点菜单里那一项是「归档会话」还是「恢复会话」。
+  ///
+  /// 由外壳按 `ArchiveStore.isArchived(sessionId)` 算好传进来（聊天页自己不知道
+  /// 归档集合在哪）；三点菜单做完成功的归档 / 恢复后本地也会翻转，不必等下一次
+  /// 父级重建。
+  final bool isArchived;
+
+  /// 当前会话是否正在运行（`SessionSummary.running`）。
+  ///
+  /// 归档正在运行的会话必须二次确认并带 `stopActivity`（与侧栏行内的归档
+  /// 行为一致，见 `session_list.dart` 的 `_archiveSession`）：不带这个标记
+  /// 后端会用 `workspace/session-active` 拒绝。
+  final bool sessionRunning;
+
+  /// 归档当前会话。参数 `stopActivity` 为 true 表示同时停掉它的任务。
+  ///
+  /// 返回是否成功：失败时外壳已经弹过可读原因，这里只决定要不要把菜单文案翻成
+  /// 「恢复会话」。null = 这个形态没有归档能力（桌面预览 / 旧测试）：菜单项
+  /// 置灰，而不是点了没反应。
+  final Future<bool> Function(bool stopActivity)? onArchive;
+
+  /// 恢复当前已归档的会话。语义同 [onArchive]。null = 菜单项置灰。
+  final Future<bool> Function()? onRestore;
+
+  /// 三点菜单里的「新建会话」。
+  final Future<void> Function()? onNewChat;
+
+  /// 三点菜单里的「设置」。
+  final VoidCallback? onOpenSettings;
+
+  /// 窄屏的侧边栏抽屉。
+  ///
+  /// 非 null 时 AppBar 左上角给一颗菜单按钮（`open-sidebar`，`Icons.menu`）
+  /// 打开它；宽屏（侧栏常驻）不传，于是这里没有多余入口，回到 Flutter 默认的
+  /// leading 行为（压栈时是返回箭头）。内容是外壳那份 `SessionListScreen`
+  /// （embedded 形态），不是第二套列表。
+  final Widget? sidebarDrawer;
+
   const ChatScreen({
     super.key,
     required this.store,
@@ -42,6 +100,17 @@ class ChatScreen extends StatefulWidget {
     this.onDispose,
     this.bridge,
     this.sessionId,
+    this.initialDraft,
+    this.slots,
+    this.onSlotEvent,
+    this.rightPanelInShell = false,
+    this.isArchived = false,
+    this.sessionRunning = false,
+    this.onArchive,
+    this.onRestore,
+    this.onNewChat,
+    this.onOpenSettings,
+    this.sidebarDrawer,
   });
 
   @override
@@ -54,13 +123,35 @@ class _ChatScreenState extends State<ChatScreen> {
   final _focus = FocusNode();
   StreamSubscription<DshEvent>? _sub;
 
+  /// 三点菜单里归档项的当前朝向。初值来自 [ChatScreen.isArchived]；成功归档 /
+  /// 恢复之后当场翻转，用户不用返回列表再进来才看到文案变了。
+  late bool _archived = widget.isArchived;
+
   @override
   void initState() {
     super.initState();
     widget.store.addListener(_afterChange);
+    _archived = widget.isArchived;
+    // 带初始草稿进入时把它放进输入框（光标挪到末尾），并让输入框拿到焦点：
+    // 用户通常只想改几个词就发送，再点一次输入框是把一次跳转的收益打折。
+    final draft = widget.initialDraft;
+    if (draft != null && draft.isNotEmpty) {
+      _input.text = draft;
+      _input.selection = TextSelection.collapsed(offset: draft.length);
+      _focus.requestFocus();
+    }
     // 模型目录是异步的：不主动要，下拉框会一直是空的。
     final c = widget.client;
     if (c is HarnessDshClient) c.requestModels();
+  }
+
+  @override
+  void didUpdateWidget(covariant ChatScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 父级换了（例如侧栏里归档 / 恢复了同一个会话）：以父级传来的真值为准。
+    if (oldWidget.isArchived != widget.isArchived) {
+      _archived = widget.isArchived;
+    }
   }
 
   @override
@@ -77,6 +168,139 @@ class _ChatScreenState extends State<ChatScreen> {
   // Scroll anchoring now lives in MessageListView (B-10): it re-attaches only
   // when the user was already at the bottom, so reading history is not stolen.
   void _afterChange() {}
+
+  /// 三点菜单的「归档会话」。
+  ///
+  /// 与侧栏行内归档同一条口径：正在运行的会话（本页还在流式输出，或者外壳知道
+  /// 它在别处跑）先弹二次确认，确认后才带 `stopActivity: true`；取消一个请求
+  /// 都不发。归档成功后本地把文案翻成「恢复会话」。
+  Future<void> _handleArchive() async {
+    final onArchive = widget.onArchive;
+    if (onArchive == null) return;
+    var stopActivity = false;
+    if (widget.sessionRunning || widget.store.busy) {
+      final confirmed = await _confirmArchiveRunning();
+      if (!mounted || confirmed != true) return;
+      stopActivity = true;
+    }
+    final ok = await onArchive(stopActivity);
+    if (!mounted || !ok) return;
+    setState(() => _archived = true);
+  }
+
+  /// 三点菜单的「恢复会话」。
+  Future<void> _handleRestore() async {
+    final onRestore = widget.onRestore;
+    if (onRestore == null) return;
+    final ok = await onRestore();
+    if (!mounted || !ok) return;
+    setState(() => _archived = false);
+  }
+
+  Future<void> _handleNewChat() async {
+    final onNewChat = widget.onNewChat;
+    if (onNewChat == null) return;
+    await onNewChat();
+  }
+
+  void _handleSettings() {
+    widget.onOpenSettings?.call();
+  }
+
+  /// 归档运行中会话的二次确认。文案与 key 和 `session_list.dart` 里那颗一模
+  /// 一样 —— 用户看到的是同一个问题，测试也按同一套 key 找。
+  Future<bool?> _confirmArchiveRunning() {
+    return showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('归档正在运行的会话'),
+        content: const Text('该会话正在运行，归档会停止它的任务'),
+        actions: [
+          TextButton(
+            key: const Key('archive-cancel'),
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            key: const Key('archive-confirm'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('归档'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// AppBar 右侧的三点菜单（横屏竖屏都显示）。
+  ///
+  /// 条目只放**真的有实现**的动作：归档 / 恢复按当前归档态切换，各自由的回调
+  /// 决定可否点（回调缺失时置灰，而不是留一个按不动的假按钮）。
+  Widget _moreMenu() {
+    return PopupMenuButton<String>(
+      key: const Key('chat-more'),
+      icon: const Icon(Icons.more_vert, size: 18),
+      tooltip: '更多',
+      padding: EdgeInsets.zero,
+      itemBuilder: (context) => <PopupMenuEntry<String>>[
+        if (_archived)
+          PopupMenuItem<String>(
+            key: const Key('chat-restore'),
+            value: 'restore',
+            enabled: widget.onRestore != null,
+            child: const Text('恢复会话', style: TextStyle(fontSize: 13)),
+          )
+        else
+          PopupMenuItem<String>(
+            key: const Key('chat-archive'),
+            value: 'archive',
+            enabled: widget.onArchive != null,
+            child: const Text('归档会话', style: TextStyle(fontSize: 13)),
+          ),
+        PopupMenuItem<String>(
+          key: const Key('chat-new'),
+          value: 'new',
+          enabled: widget.onNewChat != null,
+          child: const Text('新建会话', style: TextStyle(fontSize: 13)),
+        ),
+        PopupMenuItem<String>(
+          key: const Key('chat-settings'),
+          value: 'settings',
+          enabled: widget.onOpenSettings != null,
+          child: const Text('设置', style: TextStyle(fontSize: 13)),
+        ),
+      ],
+      onSelected: (value) {
+        switch (value) {
+          case 'archive':
+            unawaited(_handleArchive());
+            break;
+          case 'restore':
+            unawaited(_handleRestore());
+            break;
+          case 'new':
+            unawaited(_handleNewChat());
+            break;
+          case 'settings':
+            _handleSettings();
+            break;
+        }
+      },
+    );
+  }
+
+  /// 窄屏打开右栏：整页压栈。
+  ///
+  /// 为什么是整页而不是抽屉/半屏：右栏里装的是浏览器、文档预览、任务详情这类
+  /// "要看得清"的内容，半屏高度不够、抽屉宽度不够。整页还顺带满足"打开时
+  /// 隐藏输入框"—— 页面盖住了整个对话页，输入框自然不可见，也不需要额外开关。
+  void _openRightPanel() {
+    Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => RightSidebarScreen(
+        bundle: widget.slots,
+        onEventPayload: widget.onSlotEvent,
+      ),
+    ));
+  }
 
   Future<void> _send() async {
     final text = _input.text.trim();
@@ -213,12 +437,36 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // 右栏的 tab 列表：窄屏按钮的可用性、整页面板的内容都由它决定。
+    // 放在 build 里算而不是缓存，是因为 `slots` 会在运行期导出到达时整份替换
+    // （`main.dart` 的 `_slots` notifier），缓存下来的列表会变成上一份。
+    final rightTabs = RightPanelTabs.of(widget.slots);
+    final hasRightTabs = rightTabs.isNotEmpty;
+    // 窄屏（侧栏不常驻）才有抽屉与左上角的菜单按钮；宽屏由外壳传 null，这里
+    // 保持 Flutter 默认的 leading（只有压栈时才出现返回箭头）。
+    final hasSidebarDrawer = widget.sidebarDrawer != null;
     return AnimatedBuilder(
       animation: widget.store,
       builder: (context, _) {
         final msgs = widget.store.messages;
         return Scaffold(
+          drawer: widget.sidebarDrawer,
           appBar: AppBar(
+            leading: hasSidebarDrawer
+                // Builder 是必须的：`Scaffold.of` 要拿到 AppBar 下面那一层
+                // Scaffold，直接用 build 的 context 会找不到。
+                ? Builder(
+                    builder: (ctx) => IconButton(
+                      key: const Key('open-sidebar'),
+                      // 与侧栏的收起键（`Icons.keyboard_double_arrow_left`，
+                      // `session_list.dart` 的 `onCollapse`）同一族、反方向：
+                      // 这是一颗「展开侧边栏」键，不是「菜单」。
+                      icon: const Icon(Icons.keyboard_double_arrow_right, size: 18),
+                      tooltip: '展开侧边栏',
+                      onPressed: () => Scaffold.of(ctx).openDrawer(),
+                    ),
+                  )
+                : null,
             title: Text(
               widget.title,
               maxLines: 1,
@@ -246,6 +494,19 @@ class _ChatScreenState extends State<ChatScreen> {
                       .toList(),
                   onChanged: (v) => widget.store.model = v,
                 ),
+              // 右栏入口（窄屏形态）。图标取上游"打开右侧边栏"那枚按钮的同族
+              // 图形：`dsw-icon-panel-left-outline-regular` + `scaleX(-1)`
+              // （dsh-client-ui-sidebar-right/lib/client.js:1530），Material 里最近
+              // 的是 view_sidebar（右侧一列的图案）。
+              //
+              // 没有 tab 时**禁用**并说明原因：点了没反应比按不动更让人困惑。
+              if (!widget.rightPanelInShell)
+                IconButton(
+                  key: const Key('open-right-panel'),
+                  icon: const Icon(Icons.view_sidebar_outlined, size: 18),
+                  tooltip: hasRightTabs ? '右侧面板' : RightPanelTabs.emptyHint,
+                  onPressed: hasRightTabs ? () => _openRightPanel() : null,
+                ),
               if (widget.bridge != null)
                 IconButton(
                   key: const Key('open-workspace'),
@@ -253,6 +514,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   tooltip: '工作台',
                   onPressed: () => showWorkspaceSheet(context, widget.bridge, widget.sessionId),
                 ),
+              _moreMenu(),
               const SizedBox(width: 4),
             ],
           ),

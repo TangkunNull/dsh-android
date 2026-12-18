@@ -15,21 +15,29 @@
 /// ```
 ///
 /// 左栏五个分区的 id / 标题 / order 与上游一一对应（见 [kSettingsSections]）；
-/// 「通用设置」下的 11 个条目同理（见 [kGeneralEntries]），顺序就是 order。
+/// 「通用设置」下的 10 个条目同理（见 [kGeneralEntries]），顺序就是 order。
 ///
 /// 每个条目右侧给的是**真实状态**，不是占位：
 ///
 ///   * 外观 / 字号 / 工作步骤展示 / 代码工作视图 / 链接打开方式 / 繁忙时发送
 ///     —— 能改，值写进 [SettingsStore]（`filesDir/settings.json`）；
 ///     外观还会真的切主题（走 `onDarkModeChanged`，与 `main.dart` 的既有逻辑接上）。
-///   * 权限 / 快捷键 / 会话日志上传 —— 桌面客户端才有的能力，显示成禁用行 + 原因，
-///     **不做假开关**。
+///   * 权限 —— **桌面端那个「文件 / 命令范围」三档**，真读真写：读
+///     `permissionPresets/catalog`，写 `settings/mutate`（见 `permission_presets.dart`）。
+///     点这一行本身还进移动端自己的系统授权页（通知 / 无障碍 / 电池优化），
+///     两件事不混在一个控件里。
 ///   * 性能与用量 / 当前版本 —— 只读。
 ///
-/// 账号与余额这一轮只做**未登录态**：DeepSeek 账号的 OAuth 下一轮接，
-/// 现在不假装能登录（不出现一个点了没反应的「登录」按钮）。
+/// 「快捷键」「会话日志上传」两行已删除：那是桌面客户端的能力，手机上没有对应
+/// 入口，留一行永远点不动的「桌面端专属」只是噪声。
+///
+/// 账号与余额走**浏览器授权**：点登录只拿到一个授权 URL，交给系统浏览器
+/// （`ACTION_VIEW`，零 WebView），密码永远不进本进程；授权码由平台经本机
+/// 回环 `127.0.0.1:7020/oauth/callback` 直接回运行时。状态机见
+/// `account_client.dart`，凭证落在运行时的本机存储里。
 library settings_screen;
 
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -37,10 +45,16 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'app_info.dart' as info;
+import 'account_client.dart';
 import 'dsh_tokens.dart';
 import 'harness_client.dart';
 import 'host_boot.dart';
+import 'icu_data_client.dart';
 import 'ir.dart';
+import 'model_providers.dart';
+import 'onboarding_permissions.dart';
+import 'permission_presets.dart';
+import 'phone_control_screen.dart';
 import 'plugin_center.dart';
 import 'plugin_console.dart';
 import 'plugin_manager.dart';
@@ -49,6 +63,14 @@ import 'settings_perf.dart';
 import 'settings_prefs.dart';
 import 'slots.dart';
 import 'theme.dart';
+import 'unix_bridge.dart' show HarnessCommandError;
+
+/// 「让 Agent 帮我创建预设模式」预填到新会话输入框的提示词。
+///
+/// 顺序刻意是「先问、再给草稿、草稿要确认」：预设是要长期生效的行为配置，
+/// 模型自作主张生成一版直接保存，等于用户没参与决策。
+const String kCreatePresetDraft =
+    '帮我创建一个 Agent 预设模式：请先问我用途和限制，再给出草稿让我确认。';
 
 // ── 分区与条目的声明 ────────────────────────────────────────────────────────
 //
@@ -72,11 +94,17 @@ class SettingsSectionSpec {
   const SettingsSectionSpec(this.id, this.label, this.icon, this.order);
 }
 
-/// 五个内置分区，按 order 升序。
+/// 内置分区，按 order 升序。
+///
+/// `phone` 是**我们自己的**分区，不是上游的：`@deepseek-ai/dsh-client-ui-settings`
+/// 里没有「手机助手」这个概念（上游是桌面端，没有无障碍权限这回事）。order 取 12
+/// 是刻意的 —— 紧跟在「模型」（10）之后、「内置插件」（15）之前：它改的是模型的
+/// 能力边界，和「模型」是一组，而「内置插件」讲的是插件本身的安装与开关。
 const List<SettingsSectionSpec> kSettingsSections = <SettingsSectionSpec>[
   SettingsSectionSpec('account', '账号与余额', Icons.account_circle_outlined, -10),
   SettingsSectionSpec('general', '通用设置', Icons.tune, 0),
   SettingsSectionSpec('models', '模型', Icons.memory, 10),
+  SettingsSectionSpec('phone', '手机助手', Icons.phone_android, 12),
   SettingsSectionSpec('plugins', '内置插件', Icons.extension, 15),
   SettingsSectionSpec('agent-presets', 'Agent 预设', Icons.auto_awesome_outlined, 20),
 ];
@@ -90,21 +118,28 @@ class SettingsEntrySpec {
   const SettingsEntrySpec(this.order, this.id, this.title);
 }
 
-/// 「通用设置」的 11 个条目，按 order 升序。
+/// 「通用设置」的 10 个条目，按 order 升序。
+///
+/// 曾经还有 `shortcuts`（order 16）与 `session-log-upload`（order 90）两行：
+/// 都是桌面客户端才有的能力，手机上永远点不动。禁用行留着是为了「让用户知道
+/// 上游有这个能力」，但两行加起来的唯一作用是让人反复点到一个没反应的地方 ——
+/// 现在删掉了，order 的空档（16 / 90）保留原值，新增条目插空即可。
 ///
 /// `session-log-*` 在上游是按上传目标拆成多条（`session-log-local` 等），
-/// 这里合成一条 `session-log-upload` —— 它们在桌面端是同一个开关的三个目标。
+/// 这里本来合成一条 `session-log-upload` —— 它们在桌面端是同一个开关的三个目标。
+///
+/// `icu-data`（order 31）是**我们自己的**条目，紧跟「性能与用量」：它同样是
+/// 「这台机器现在装了多少东西」的一类事实，只是它可以被用户改（下载/删除）。
 const List<SettingsEntrySpec> kGeneralEntries = <SettingsEntrySpec>[
   SettingsEntrySpec(-20, 'permission', '权限'),
   SettingsEntrySpec(10, 'appearance', '外观'),
   SettingsEntrySpec(11, 'font-size', '字号大小'),
   SettingsEntrySpec(12, 'transcript-view', '工作步骤展示'),
   SettingsEntrySpec(15, 'developer-tools', '显示代码工作视图'),
-  SettingsEntrySpec(16, 'shortcuts', '快捷键'),
   SettingsEntrySpec(17, 'link-opening', '网页链接默认打开方式'),
   SettingsEntrySpec(20, 'composer-enter', '繁忙时的发送行为'),
   SettingsEntrySpec(30, 'performance-usage', '性能与用量'),
-  SettingsEntrySpec(90, 'session-log-upload', '会话日志上传'),
+  SettingsEntrySpec(31, 'icu-data', '完整国际化数据'),
   SettingsEntrySpec(100, 'current-version', '当前版本'),
 ];
 
@@ -201,6 +236,30 @@ class SettingsScreen extends StatefulWidget {
   /// 有反应」，而不必去拉起插件桥。
   final void Function(BuildContext context)? onOpenPluginCenter;
 
+  /// 「通用设置 → 权限」的跳转：默认 push [OnboardingPermissionsScreen]。
+  ///
+  /// 这个条目以前是禁用行（「桌面端专属」）。移动端其实有它自己的权限要管 ——
+  /// 通知、无障碍、电池优化，所以它现在是一个真入口：打开就是首启那一页引导，
+  /// 状态现查，不是一段静态说明。
+  final void Function(BuildContext context)? onOpenPermissionGuide;
+
+  /// 「让 Agent 帮我创建预设模式」的落点。
+  ///
+  /// 实现方（HomeShell）负责三件事：关闭设置页、新建会话、把 [kCreatePresetDraft]
+  /// 预填进输入框。设置页自己不碰导航栈 —— 它只知道「点了之后会被带回主界面」，
+  /// 这样桌面/测试注入不了回调时按钮照旧可用（降级成只读说明）。
+  final ValueChanged<String>? onCreateSessionWithDraft;
+
+  /// 权限引导页用的通道客户端（测试注入假实现）。null = 现造一个。
+  final PermissionsClient? permissionsClient;
+
+  /// DeepSeek 账号登录的节奏（轮询间隔 / 总超时）。
+  ///
+  /// 生产值是 1 秒 / 3 分钟（见 [AccountFlowTimings.production]）。测试必须能
+  /// 注入短值 —— 3 分钟的超时不可能靠真的等，而「超时分支」恰恰是最需要被
+  /// 测到的一段。
+  final AccountFlowTimings accountTimings;
+
   /// 宽窄断点：**内容宽度** ≥ 768 时用「左侧选项 / 右侧内容」。
   ///
   /// 用 LayoutBuilder 拿可用宽度而不是 `MediaQuery.size`：这个页面是被 push
@@ -231,6 +290,10 @@ class SettingsScreen extends StatefulWidget {
     this.slotInfo,
     this.store,
     this.onOpenPluginCenter,
+    this.onOpenPermissionGuide,
+    this.permissionsClient,
+    this.accountTimings = AccountFlowTimings.production,
+    this.onCreateSessionWithDraft,
   });
 
   @override
@@ -265,9 +328,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// 「性能与用量」的数据。日志读到之前是 [PerfUsage.unknown]。
   PerfUsage _perf = PerfUsage.unknown;
 
+  /// 「完整国际化数据」的状态。null = 还没读到（首帧之前 / 通道不可用）。
+  ///
+  /// 为什么不像 [PerfUsage] 那样在必要时才读：这一行要显示「已安装 / 未安装」，
+  /// 用户一进设置页就该看到真值，而不是先空着再跳一下。
+  IcuStatus? _icu;
+
+  /// 安装/删除请求已经发出、还没回包（挡住重复点击）。
+  ///
+  /// 与 [IcuStatus.busy] 分开：那个是**原生侧的真实阶段**（下载/解包/校验），
+  /// 这是「本次点击的回包还没到」。两者的窗口不一样，混用会让按钮在
+  /// `install` 还在路上时看起来可点。
+  bool _icuRequesting = false;
+
+  /// 下载中的轮询定时器。原生侧只有 `MethodChannel`（没有事件流），
+  /// 进度靠问；`dispose` 必须停掉，否则测试会报 "Timer is still pending"。
+  Timer? _icuPoll;
+
   /// 当前分区。默认打开「通用设置」—— 上游那里是设置面板的默认落点
-  /// （order 表只给了顺序，没给默认选中项；账号分区在未登录态下没有可操作项，
-  /// 落在通用设置上对用户更直接）。
+  /// （order 表只给了顺序，没给默认选中项；账号分区虽然现在有「登录」这个
+  /// 主动作，但它不是每次进设置都要做的事，落在通用设置上更直接）。
   String _activeId = 'general';
 
   /// The host channel is the only place that knows the app's filesDir, so the
@@ -275,15 +355,71 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// channel: the reply says "has a key", never what it is.
   static const _host = MethodChannel('ai.dsh/host');
 
-  static const _protocols = ['openai-completions', 'openai-responses', 'anthropic-messages'];
+  /// 「完整国际化数据」的通道封装。与 [_host] 同一个通道，只是把四个方法
+  /// 收窄成 [IcuStatus]。
+  static const IcuDataClient _icuClient = IcuDataClient();
 
   final _baseUrl = TextEditingController();
   final _model = TextEditingController();
   final _apiKey = TextEditingController();
-  String _protocol = 'openai-completions';
+
+  /// 表单里那两格要能主动拿焦点：「自定义」从 BASE URL 开始填，第三方提供商
+  /// 只剩 API Key 要填，各给各的。
+  final _baseUrlFocus = FocusNode();
+  final _apiKeyFocus = FocusNode();
+
+  /// 「本机接入点」这一块在内容列表里的锚点 —— 点完两个入口要滚到它。
+  final _endpointForm = GlobalKey();
+
+  /// 内容列表的滚动控制器。锚点还没被懒列表建出来时（滚得很远），先用它兜底
+  /// 滚到末尾再重试 ensureVisible。
+  final _listScroll = ScrollController();
+
+  String _protocol = kDefaultLlmProtocol;
   bool _hasKey = false;
   bool _saving = false;
   String? _hint;
+
+  /// API Key 默认遮挡，右侧「显示 / 隐藏」切换。
+  bool _obscureKey = true;
+
+  /// 三格的行内错误。空对象 = 全部通过。
+  LlmEndpointErrors _errors = LlmEndpointErrors.none;
+
+  // ── DeepSeek 账号 ─────────────────────────────────────────────────────
+  //
+  // 真值在运行时（账号平台把凭证写进自己的 filesDir 存储）。这里只缓存最近
+  // 一次 `account/getState` 的结果，以及 UI 需要的资料 / 余额 —— 三份都能被
+  // 下一次读取整体替换，不做局部合并（合并过的状态没人能说清是哪一版）。
+  AccountView _accountView = AccountView.signedOut;
+  AccountProfile? _profile;
+  AccountBalance? _balance;
+
+  /// 登录状态机的当前帧。`idle` = 没有登录在跑。
+  AccountFlowState _flowPhase = AccountFlowState.idle;
+
+  /// 读状态 / 读余额 / 退出登录失败时的可读原因。
+  String? _accountError;
+
+  /// 正在退出登录（二次确认之后、`signOut` 返回之前）。
+  bool _accountBusy = false;
+
+  /// 进行中的登录。widget 销毁时必须 dispose，否则定时器会漏。
+  AccountSignInFlow? _signIn;
+
+  // ── 权限模式（三档）─────────────────────────────────────────────────
+  //
+  // 真值在 host：`permissionPresets/catalog` 的 `defaultPreset`。这里只是最近一次
+  // 读取的缓存，写入成功后整体替换（不做局部合并 —— 合并过的状态没人说得清
+  // 是哪一版）。null = 还没读到（读失败看 [_permissionError]）。
+  PermissionCatalog? _permissionCatalog;
+  bool _permissionLoading = false;
+
+  /// 读 / 写失败的可读原因。非 null 时那一行显示原因而不是选择框。
+  String? _permissionError;
+
+  /// 正在写（挡住重复点击）。
+  bool _permissionSaving = false;
 
   @override
   void initState() {
@@ -291,7 +427,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _loadLlmConfig();
     _applyStoredPrefs();
     _loadPerf();
+    // 账号状态开机就读：用户从侧栏进来时不该先看到「未登录」再跳成已登录。
+    // 没有桥（桌面 / 测试）时不发 RPC —— `_loadAccount` 自己会判。
+    unawaited(_loadAccount());
+    // 权限模式的默认值也在 host，开机就读一次：进设置页时「权限」那一行要么
+    // 已经是真值，要么是明确的失败原因，不该先显示一个空下拉再跳。
+    unawaited(_loadPermissionCatalog());
+    // 完整国际化数据：读一次状态。桌面/测试没有这条通道，回 unavailable，
+    // 那一行显示「未接入」而不是「未安装」——两者是不同的真相。
+    unawaited(_loadIcu());
   }
+
 
   @override
   void didUpdateWidget(covariant SettingsScreen oldWidget) {
@@ -304,9 +450,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   void dispose() {
+    // 登录状态机的定时器必须在这里停：widget 走了还在轮询，等于一个看不见的
+    // 后台循环，测试里会直接报「Timer is still pending」。
+    _signIn?.dispose();
+    _signIn = null;
+    _icuPoll?.cancel();
+    _icuPoll = null;
     _baseUrl.dispose();
     _model.dispose();
     _apiKey.dispose();
+    _baseUrlFocus.dispose();
+    _apiKeyFocus.dispose();
+    _listScroll.dispose();
     super.dispose();
   }
 
@@ -342,11 +497,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
     try {
       final value = await _host.invokeMapMethod<String, dynamic>('llmConfig');
       if (!mounted || value == null) return;
-      final protocol = value['protocol'] as String? ?? 'openai-completions';
+      final protocol = value['protocol'] as String? ?? kDefaultLlmProtocol;
       setState(() {
         _baseUrl.text = (value['baseURL'] as String?) ?? '';
         _model.text = (value['model'] as String?) ?? '';
-        _protocol = _protocols.contains(protocol) ? protocol : 'openai-completions';
+        _protocol = kLlmProtocols.contains(protocol) ? protocol : kDefaultLlmProtocol;
         _hasKey = value['hasKey'] == true;
       });
     } catch (_) {
@@ -357,14 +512,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   /// Saves the endpoint.
   ///
+  /// Validation runs first and blocks the write: a half-valid config would be
+  /// rejected by `LlmConfig.save()` on the platform side anyway, and letting the
+  /// user find that out from a generic error is worse than marking the field.
+  ///
   /// Restarting the runtime from here would publish a new socket/token that the
   /// app's single bridge has no way to adopt (the notifier lives above this
   /// screen), and a half-reconnected shell is a worse bug than a manual
-  /// restart. So the honest contract is: persist now, take effect on next
-  /// launch — which is exactly what the platform side guarantees.
+  /// restart. So the honest contract is: persist now, take effect when the
+  /// runtime next starts — which is exactly what the platform side guarantees.
   Future<void> _saveLlmConfig() async {
+    final errors = validateLlmEndpoint(
+      baseURL: _baseUrl.text,
+      model: _model.text,
+      apiKey: _apiKey.text,
+    );
+    if (errors.hasError) {
+      setState(() {
+        _errors = errors;
+        _hint = null;
+        _saving = false;
+      });
+      return;
+    }
     setState(() {
       _saving = true;
+      _errors = LlmEndpointErrors.none;
       _hint = null;
     });
     try {
@@ -377,7 +550,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (!mounted) return;
       setState(() {
         _hasKey = _apiKey.text.trim().isNotEmpty;
-        _hint = '已保存，重启 App 后生效';
+        _hint = '已保存，重启运行时后生效';
       });
     } on PlatformException catch (e) {
       if (!mounted) return;
@@ -471,6 +644,176 @@ class _SettingsScreenState extends State<SettingsScreen> {
     ));
   }
 
+  /// 读一次权限目录。没有桥（桌面 / 测试）就不发 RPC —— 那一行会显示
+  /// 「运行时未连接」而不是一个空下拉。
+  Future<void> _loadPermissionCatalog() async {
+    final bridge = widget.bridge;
+    if (bridge == null) return;
+    setState(() {
+      _permissionLoading = true;
+      _permissionError = null;
+    });
+    try {
+      final catalog = await PermissionPresetsClient(bridge).catalog();
+      if (!mounted) return;
+      setState(() {
+        _permissionCatalog = catalog;
+        _permissionLoading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _permissionLoading = false;
+        _permissionError = _permissionReadable(e);
+      });
+    }
+  }
+
+  /// 把选中的档设为**新会话**的默认权限。
+  ///
+  /// 这里只改默认值，不动当前会话：`settings/mutate` 写的是
+  /// `permission.defaultPreset`（Config 里那一项），而当前会话的权限是会话内
+  /// 事件（`permission/preset`）。`permissionPresets/catalog` 也没有 `sessionId`
+  /// 形参（`dsh-permission-presets/lib/typert.host.js:28` 的 `parameters: []`），
+  /// 所以「切换当前会话」在手机端没有通道 —— 提示语因此写「新会话生效」。
+  Future<void> _setPermissionPreset(String id) async {
+    final bridge = widget.bridge;
+    if (bridge == null) return;
+    if (_permissionSaving || id == _permissionCatalog?.defaultPreset) return;
+    setState(() {
+      _permissionSaving = true;
+      _permissionError = null;
+    });
+    try {
+      final written = await PermissionPresetsClient(bridge).setDefaultPreset(id);
+      if (!mounted) return;
+      final previous = _permissionCatalog;
+      setState(() {
+        _permissionSaving = false;
+        // 写成功后那次重读可能失败（`setDefaultPreset` 会退化成只带 id 的目录）。
+        // 那时候保留上一次读到的可选项，只换当前值 —— 否则下拉会空掉。
+        _permissionCatalog = written.options.isEmpty && previous != null
+            ? PermissionCatalog(
+                options: previous.options,
+                defaultOptions: previous.defaultOptions,
+                defaultPreset: written.defaultPreset,
+              )
+            : written;
+      });
+      // 文案写「新会话」不是保守，是事实：见方法头注释。
+      _toast('已设为新会话默认权限：${_permissionLabel(id)}（新会话生效）');
+    } catch (e) {
+      if (!mounted) return;
+      // 写失败**不**记进 [_permissionError]：那个字段的语义是「读不到目录」，
+      // 它同时决定这一行能不能选、点一下是重试还是进系统授权页。一次写失败
+      // 只该是一条提示，选择框保持原值（后端也没改，本地不该假装改了）。
+      setState(() => _permissionSaving = false);
+      _toast('权限模式没改成：${_permissionReadable(e)}');
+    }
+  }
+
+  String _permissionLabel(String id) {
+    for (final p in _permissionCatalog?.options ?? const <PermissionPreset>[]) {
+      if (p.id == id) return p.label;
+    }
+    return id;
+  }
+
+  /// 权限读写的可读原因。`HarnessCommandError` 的 `code` 是给搜索用的稳定标识，
+  /// `message` 是后端原话，两个都要露出来 —— 只说「失败了」用户没法查。
+  String _permissionReadable(Object error) {
+    if (error is PermissionCatalogError) return error.message;
+    if (error is PermissionRevisionConflict) return '设置被另一个编辑改过，重读后仍冲突';
+    if (error is HarnessCommandError) {
+      if (error.code == 'gateway/service-unavailable') return '这个部署没有启用权限预设';
+      return '${error.code}：${error.message}';
+    }
+    if (error is TimeoutException) return '运行时没有响应';
+    return '$error';
+  }
+
+  /// 「通用设置 → 权限」那一行。
+  ///
+  /// 一行放两件事，各自有各自的控件，不混：
+  ///
+  ///   * 右侧下拉 = **桌面端那个三档权限范围**（文件/命令能不能写），真读真写；
+  ///   * 点这一行的其余部分 = 移动端自己的系统授权页（通知 / 无障碍 / 电池优化）。
+  ///
+  /// 之所以还要保留第二件事：这两件事在手机上确实是两件事，而系统授权页是
+  /// 首启引导的同一页（「重新查看」靠它），删掉入口等于让用户找不到回来。
+  Widget _permissionRow(SettingsEntrySpec spec, DshTokens t) {
+    final catalog = _permissionCatalog;
+    final presetOptions = <SettingsOption>[
+      for (final p in catalog?.defaultOptions ?? const <PermissionPreset>[])
+        SettingsOption(p.id, p.label),
+    ];
+    // 读不到时的禁用原因，按「为什么」分四种，不合并成一句「不可用」。
+    //
+    // 标签必须**短**：它在行的右侧只占 2/5 宽，长文案会横向溢出（发布版里就是
+    // 一条黄黑故障条纹）。详细原因因此放 subtitle，标签只给分类。
+    String? disabledReason;
+    if (widget.bridge == null) {
+      disabledReason = '运行时未连接';
+    } else if (_permissionError != null) {
+      disabledReason = '读取失败';
+    } else if (_permissionLoading || catalog == null) {
+      disabledReason = '读取中';
+    } else if (presetOptions.isEmpty) {
+      disabledReason = '没有可用预设';
+    }
+
+    Widget control;
+    if (disabledReason != null) {
+      // 原因已经画成右侧标签，控件位留空 —— 不给一个点了没反应的下拉。
+      control = const SizedBox.shrink();
+    } else if (_permissionSaving) {
+      control = const SizedBox(
+        width: 14,
+        height: 14,
+        child: CircularProgressIndicator(strokeWidth: 1.8),
+      );
+    } else {
+      control = _select(
+        key: const Key('settings-select-permission'),
+        value: catalog!.defaultPreset,
+        options: presetOptions,
+        onChanged: (value) => unawaited(_setPermissionPreset(value)),
+      );
+    }
+
+    return _settingRow(
+      id: spec.id,
+      label: spec.title,
+      subtitle: _permissionError != null
+          // 读失败时把「点一下能救」写在同一行里，否则这一行就只剩一句抱怨。
+          ? '读不到权限模式：$_permissionError（点这一行重试）'
+          : (widget.bridge == null
+              ? '需要连上运行时才能读写权限模式；点这一行只管系统授权'
+              : '新会话的默认权限模式；点这一行管理通知 / 无障碍等系统授权'),
+      control: control,
+      disabledReason: disabledReason,
+      // 读失败 → 点击重读；其余情况 → 进移动端的系统授权页。
+      onTap: _permissionError != null && widget.bridge != null
+          ? () => unawaited(_loadPermissionCatalog())
+          : _openPermissionGuide,
+    );
+  }
+
+  /// 打开权限引导。「重新查看」与首启是**同一页**：两套会让一处改了另一处忘。
+  void _openPermissionGuide() {
+    final override = widget.onOpenPermissionGuide;
+    if (override != null) {
+      override(context);
+      return;
+    }
+    Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => OnboardingPermissionsScreen(
+        client: widget.permissionsClient,
+        store: _store,
+      ),
+    ));
+  }
+
   void _openPluginCenter() {
     final override = widget.onOpenPluginCenter;
     if (override != null) {
@@ -482,6 +825,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         bridge: widget.bridge,
         registry: widget.registry,
         slotInfo: widget.slotInfo,
+        // 共用同一个 store：插件页里的「网页视图」要写 settings.json，
+        // 自造实例会用旧快照盖掉设置页刚写的键。
+        settingsStore: _store,
       ),
     ));
   }
@@ -585,6 +931,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         Expanded(
                           child: ListView(
                             key: const Key('settings-list'),
+                            controller: _listScroll,
                             // `.options{padding:0 24px 24px}` + overflow-y:auto
                             padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
                             children: children,
@@ -622,6 +969,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         Expanded(
           child: ListView(
             key: const Key('settings-list'),
+            controller: _listScroll,
             padding: const EdgeInsets.fromLTRB(16, 2, 16, 28),
             children: children,
           ),
@@ -816,6 +1164,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (id == 'account') return _accountBody(t);
     if (id == 'general') return _generalBody(t);
     if (id == 'models') return _modelsBody(t);
+    if (id == 'phone') return _phoneBody(t);
     if (id == 'plugins') return _pluginsBody(t);
     if (id == 'agent-presets') return _presetsBody(t);
     final node = _pluginNode(id);
@@ -829,70 +1178,76 @@ class _SettingsScreenState extends State<SettingsScreen> {
     ];
   }
 
-  // ── 账号与余额（未登录态） ────────────────────────────────────────────
+  // ── 手机助手 ──────────────────────────────────────────────────────────
 
-  /// 这一轮只做未登录态：头像占位 + 「未登录」+ 添加入口。
-  ///
-  /// 赠金余额 / 充值余额 / 充值 / 更多账号信息在未登录时**没有值可显示**，
-  /// 所以它们是禁用行 + 「登录后可见」，而不是四个 `¥0.00`（那是假数据，
-  /// 用户会以为账号里没钱而不是没登录）。
-  List<Widget> _accountBody(DshTokens t) {
+  /// 这一分区的内容就是 [PhoneControlPanel] —— 与插件页点进来的整页共用同一个
+  /// widget。不复制一份界面的理由写在 phone_control_screen.dart 里：两套 UI 必然
+  /// 漂移，而这个页面上的开关决定模型能不能动屏幕。
+  List<Widget> _phoneBody(DshTokens _) {
     return [
-      Padding(
-        padding: const EdgeInsets.only(top: 18, bottom: 6),
-        child: Row(
-          children: [
-            Container(
-              key: const Key('account-avatar'),
-              width: 44,
-              height: 44,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: t.bgLayer3,
-                border: Border.all(color: t.borderL3, width: DshTokens.hairline),
-              ),
-              child: Icon(Icons.person_outline, size: 22, color: t.labelTertiary),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '未登录',
-                    key: const Key('account-name'),
-                    style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w500,
-                      color: t.labelPrimary,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    'DeepSeek 账号登录下一轮接入；现在可以用 API Key 直接调用模型',
-                    style: TextStyle(fontSize: 12, height: 1.5, color: t.labelTertiary),
-                  ),
-                ],
-              ),
-            ),
-          ],
+      const Padding(
+        padding: EdgeInsets.only(top: 4),
+        child: PhoneControlPanel(),
+      ),
+    ];
+  }
+
+  // ── 账号与余额 ────────────────────────────────────────────────────────
+
+  /// 账号分区。三种形态：
+  ///
+  ///   * 未登录：头像占位 + 「未登录」+ 「登录 DeepSeek 账号」（主操作）+
+  ///     「使用 API Key」（原有弹窗，保留）；
+  ///   * 登录中：主操作位换成转圈 + 状态行 + 「取消」—— 每一步等待都有文字，
+  ///     不允许「点了没反应」；
+  ///   * 已登录：用户名 / 头像 / 赠金余额 / 充值余额 / 充值 / 更多账号信息 /
+  ///     退出登录（二次确认）。
+  ///
+  /// 密码不经过本 App：点登录只换回一个授权 URL 交给**系统浏览器**，用户在
+  /// 浏览器里输密码，授权码由平台经 `127.0.0.1:7020/oauth/callback` 直接回
+  /// 运行时；本 App 拿到的只有账号状态，没有任何 token（见 `account_client.dart`）。
+  ///
+  /// 赠金余额 / 充值余额在未登录时**没有值可显示**，所以是禁用行 + 「登录后可见」，
+  /// 而不是 `¥0.00`（那是假数据，用户会以为账号里没钱而不是没登录）。
+  List<Widget> _accountBody(DshTokens t) {
+    final flow = _flowPhase;
+    final signedIn = _accountView.signedIn && !flow.active;
+    return [
+      _accountHeader(t, signedIn: signedIn),
+      if (!signedIn) ..._signedOutControls(t, flow),
+      if (signedIn && _accountError != null) _accountErrorLine(t, _accountError!),
+      if (signedIn) ..._signedInRows(t, _accountView),
+      // 未登录时这四个入口没有值可显示，所以是禁用行 + 原因（不是 ¥0.00）。
+      if (!signedIn) ...[
+        _settingRow(
+          id: 'balance-grant',
+          label: '赠金余额',
+          subtitle: '—',
+          disabledReason: '登录后可见',
         ),
-      ),
-      _settingRow(
-        id: 'balance-grant',
-        label: '赠金余额',
-        subtitle: '—',
-        disabledReason: '登录后可见',
-      ),
-      _settingRow(
-        id: 'balance-topup',
-        label: '充值余额',
-        subtitle: '—',
-        disabledReason: '登录后可见',
-      ),
-      _settingRow(id: 'topup', label: '充值', disabledReason: '登录后可见'),
-      _settingRow(id: 'more-account', label: '更多账号信息', disabledReason: '登录后可见'),
-      _settingRow(id: 'logout', label: '退出登录', disabledReason: '未登录'),
+        _settingRow(
+          id: 'balance-topup',
+          label: '充值余额',
+          subtitle: '—',
+          disabledReason: '登录后可见',
+        ),
+        _settingRow(id: 'topup', label: '充值', disabledReason: '登录后可见'),
+        _settingRow(id: 'more-account', label: '更多账号信息', disabledReason: '登录后可见'),
+      ],
+      if (signedIn)
+        _settingRow(
+          id: 'logout',
+          label: '退出登录',
+          subtitle: '只删本机凭证，不影响 API Key',
+          control: _Link(
+            '退出',
+            key: const Key('account-signout'),
+            onTap: _accountBusy ? null : _confirmSignOut,
+          ),
+          onTap: _accountBusy ? null : _confirmSignOut,
+        )
+      else
+        _settingRow(id: 'logout', label: '退出登录', disabledReason: '未登录'),
       _settingRow(
         id: 'add-api-key',
         label: '添加 API Key',
@@ -906,6 +1261,440 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
     ];
   }
+
+  /// 头像 + 名字 + 副标题。已登录时副标题显示平台回的脱敏联系方式。
+  Widget _accountHeader(DshTokens t, {required bool signedIn}) {
+    final profile = signedIn ? _profile : null;
+    final name = signedIn ? (profile?.name ?? 'DeepSeek 账号') : '未登录';
+    final subtitle = signedIn
+        ? (profile?.contact ?? '凭证只存在本机，退出后即删除')
+        : '登录后可查看赠金与充值余额；密码在浏览器里输入，不经过本应用';
+    return Padding(
+      padding: const EdgeInsets.only(top: 18, bottom: 6),
+      child: Row(
+        children: [
+          _accountAvatar(t, profile),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  name,
+                  key: const Key('account-name'),
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w500,
+                    color: t.labelPrimary,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  key: const Key('account-subtitle'),
+                  style: TextStyle(fontSize: 12, height: 1.5, color: t.labelTertiary),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 头像。有 `avatarUrl` 就加载（加载失败/没有 URL 用首字母占位），
+  /// 未登录时是灰色人形占位。
+  Widget _accountAvatar(DshTokens t, AccountProfile? profile) {
+    final url = profile?.avatarUrl;
+    Widget fallback;
+    if (profile == null) {
+      fallback = Icon(Icons.person_outline, size: 22, color: t.labelTertiary);
+    } else {
+      fallback = Center(
+        child: Text(
+          profile.initial,
+          key: const Key('account-avatar-initial'),
+          style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: t.labelSecondary),
+        ),
+      );
+    }
+    return Container(
+      key: const Key('account-avatar'),
+      width: 44,
+      height: 44,
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: t.bgLayer3,
+        border: Border.all(color: t.borderL3, width: DshTokens.hairline),
+      ),
+      child: url == null || url.isEmpty
+          ? fallback
+          : Image.network(
+              url,
+              key: const Key('account-avatar-image'),
+              fit: BoxFit.cover,
+              // 平台换 CDN / 图片 404 时不能让整块变成红色报错框。
+              errorBuilder: (_, __, ___) => fallback,
+            ),
+    );
+  }
+
+  /// 未登录时的两个入口 + 登录过程中的状态行。
+  List<Widget> _signedOutControls(DshTokens t, AccountFlowState flow) {
+    final busy = flow.active;
+    return [
+      Padding(
+        padding: const EdgeInsets.only(top: 12, bottom: 2),
+        child: Row(
+          children: [
+            Expanded(
+              child: SizedBox(
+                height: 40,
+                child: ElevatedButton(
+                  key: const Key('account-sign-in'),
+                  // 登录中禁用：再点一次只会换来平台侧「已有一个 attempt」。
+                  onPressed: busy ? null : _startSignIn,
+                  style: ElevatedButton.styleFrom(
+                    elevation: 0,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+                  ),
+                  child: busy
+                      ? Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: t.labelSecondary,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            const Text('登录中…', style: TextStyle(fontSize: 13.5)),
+                          ],
+                        )
+                      : const Text('登录 DeepSeek 账号', style: TextStyle(fontSize: 13.5)),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            if (busy)
+              TextButton(
+                key: const Key('account-cancel'),
+                onPressed: _cancelSignIn,
+                child: const Text('取消', style: TextStyle(fontSize: 13)),
+              )
+            else
+              TextButton(
+                key: const Key('account-api-key'),
+                onPressed: _showApiKeyDialog,
+                child: const Text('使用 API Key', style: TextStyle(fontSize: 13)),
+              ),
+          ],
+        ),
+      ),
+      if (flow.message != null) _accountStatusLine(t, flow),
+      if (!busy && _accountError != null) _accountErrorLine(t, _accountError!),
+    ];
+  }
+
+  /// 登录过程中的一行状态。图标按阶段换：等地址是转圈，等浏览器是人已经出去了。
+  Widget _accountStatusLine(DshTokens t, AccountFlowState flow) {
+    final waitingBrowser = flow.phase == AccountFlowPhase.waitingBrowser;
+    return Padding(
+      key: const Key('account-status-line'),
+      padding: const EdgeInsets.only(top: 6, bottom: 2),
+      child: Row(
+        children: [
+          if (flow.active && !waitingBrowser)
+            SizedBox(
+              width: 12,
+              height: 12,
+              child: CircularProgressIndicator(strokeWidth: 1.6, color: t.labelTertiary),
+            )
+          else
+            Icon(
+              flow.settledBad ? Icons.error_outline : Icons.open_in_browser,
+              size: 13,
+              color: flow.settledBad ? t.stateError : t.labelTertiary,
+            ),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              flow.message ?? '',
+              key: const Key('account-status'),
+              style: TextStyle(
+                fontSize: 12,
+                height: 1.5,
+                color: flow.settledBad ? t.stateError : t.labelSecondary,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _accountErrorLine(DshTokens t, String text) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 6, bottom: 2),
+      child: Row(
+        children: [
+          Icon(Icons.error_outline, size: 13, color: t.stateError),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              text,
+              key: const Key('account-error'),
+              style: TextStyle(fontSize: 12, height: 1.5, color: t.stateError),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 已登录的四个入口：两个余额（只读）、充值、更多账号信息。
+  ///
+  /// 外链一律 `links.*`（平台拼好的），不自己拼 `/top_up` —— 平台换路由时
+  /// 自己拼的那份会静默 404，而用户只会认为「点了没反应」。
+  List<Widget> _signedInRows(DshTokens t, AccountView view) {
+    final balance = _balance;
+    final grantText = balance == null ? '暂时读不到' : balance.bonusText;
+    final topUpText = balance == null ? '暂时读不到' : balance.topUpText;
+    void open(String url, String what) {
+      if (url.isEmpty) {
+        _toast('平台没有给出$what地址');
+        return;
+      }
+      unawaited(_openUrlInBrowser(url).catchError((Object e) {
+        _toast(e is AccountOpenUrlException ? e.message : '$e');
+      }));
+    }
+
+    return [
+      _settingRow(
+        id: 'balance-grant',
+        label: '赠金余额',
+        subtitle: '平台赠送的额度，不可提现',
+        control: _Value(grantText, key: const Key('account-balance-grant')),
+      ),
+      _settingRow(
+        id: 'balance-topup',
+        label: '充值余额',
+        subtitle: '自行充值到账的部分',
+        control: _Value(topUpText, key: const Key('account-balance-topup')),
+      ),
+      _settingRow(
+        id: 'topup',
+        label: '充值',
+        control: _Link(
+          '去充值',
+          key: const Key('account-topup'),
+          onTap: () => open(view.links.topUpUrl, '充值'),
+        ),
+        onTap: () => open(view.links.topUpUrl, '充值'),
+      ),
+      _settingRow(
+        id: 'more-account',
+        label: '更多账号信息',
+        control: _Link(
+          '查看',
+          key: const Key('account-usage'),
+          onTap: () => open(view.links.usageUrl, '用量'),
+        ),
+        onTap: () => open(view.links.usageUrl, '用量'),
+      ),
+    ];
+  }
+
+  /// 拉一次账号状态。首帧与登录成功后都走这里，不另写第二套解析。
+  Future<void> _loadAccount() async {
+    final bridge = widget.bridge;
+    if (bridge == null) return;
+    final client = AccountClient(bridge);
+    AccountView view;
+    try {
+      view = await client.getState();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _accountError = '读不到登录状态：${_readable(e)}');
+      return;
+    }
+    if (!mounted) return;
+    // 正在跑登录时不重置 `_flowPhase`：初始化那次 getState 可能比用户点登录
+    // 还慢，晚到的「未登录」会把正在转圈的状态行抹掉。
+    final flowRunning = _signIn?.running ?? false;
+    setState(() {
+      _accountView = view;
+      _accountError = null;
+      if (!view.signedIn) {
+        _profile = null;
+        _balance = null;
+        if (!flowRunning) _flowPhase = AccountFlowState.idle;
+      }
+    });
+    if (view.signedIn) await _loadAccountDetails(client);
+  }
+
+  /// 资料与余额。**分开 try**：余额接口挂了不该让用户名也变成「账号」。
+  Future<void> _loadAccountDetails(AccountClient client) async {
+    AccountProfile? profile;
+    AccountBalance? balance;
+    String? hint;
+    try {
+      profile = await client.getProfile();
+    } catch (e) {
+      hint = '账号资料读不到：${_readable(e)}';
+    }
+    try {
+      balance = await client.getBalance();
+    } catch (e) {
+      hint ??= '余额读不到：${_readable(e)}';
+    }
+    if (!mounted) return;
+    setState(() {
+      _profile = profile;
+      _balance = balance;
+      if (hint != null) _accountError = hint;
+    });
+  }
+
+  /// 点「登录 DeepSeek 账号」。
+  ///
+  /// `startSignIn` 之后的轮询、开浏览器、超时收尾全在 [AccountSignInFlow] 里，
+  /// 这里只负责建状态机并把每帧状态画出来。
+  Future<void> _startSignIn() async {
+    final bridge = widget.bridge;
+    if (bridge == null) {
+      setState(() => _accountError = '运行时还没连上，暂时无法登录 DeepSeek 账号');
+      return;
+    }
+    _signIn?.dispose();
+    final flow = AccountSignInFlow(
+      client: AccountClient(bridge),
+      openUrl: _openUrlInBrowser,
+      onChanged: _onAccountFlowChanged,
+      timings: widget.accountTimings,
+    );
+    _signIn = flow;
+    setState(() {
+      _accountError = null;
+      _flowPhase = AccountFlowState(
+        phase: AccountFlowPhase.starting,
+        message: '正在申请授权地址…',
+      );
+    });
+    unawaited(flow.start());
+  }
+
+  void _onAccountFlowChanged(AccountFlowState state) {
+    if (!mounted) return;
+    setState(() {
+      _flowPhase = state;
+      if (state.phase == AccountFlowPhase.signedIn) _accountError = null;
+    });
+    // 登录成功：立刻拉真实状态与余额（平台此刻才刚把凭证落盘）。
+    if (state.phase == AccountFlowPhase.signedIn) unawaited(_loadAccount());
+  }
+
+  void _cancelSignIn() {
+    final flow = _signIn;
+    if (flow == null) return;
+    unawaited(flow.cancel());
+  }
+
+  /// 系统浏览器里打开外链。**只走 `ACTION_VIEW`**：任何 WebView 方案都意味着
+  /// 本进程看得见用户输入的密码。
+  Future<void> _openUrlInBrowser(String url) async {
+    try {
+      final ok = await _host.invokeMethod<bool>('openUrl', <String, dynamic>{'url': url});
+      if (ok != true) throw const AccountOpenUrlException('这台设备没能打开浏览器');
+    } on MissingPluginException {
+      throw const AccountOpenUrlException('当前平台没有原生浏览器入口');
+    } on PlatformException catch (e) {
+      throw AccountOpenUrlException(e.message ?? '打不开浏览器');
+    }
+  }
+
+  /// 退出登录：二次确认后调 `account/signOut`。
+  Future<void> _confirmSignOut() async {
+    final t = DshTokens.of(context);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        key: const Key('signout-dialog'),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        titlePadding: const EdgeInsets.fromLTRB(20, 18, 20, 0),
+        title: const Text('退出登录', style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w600)),
+        contentPadding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
+        content: SizedBox(
+          width: 380,
+          child: Text(
+            '退出后本机保存的登录凭证会被删除，下次登录需要重新在浏览器里授权。'
+            '已有的 API Key 不受影响。',
+            style: TextStyle(fontSize: 12.5, height: 1.6, color: t.labelSecondary),
+          ),
+        ),
+        actions: [
+          TextButton(
+            key: const Key('signout-cancel'),
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            key: const Key('signout-confirm'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('退出登录'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await _signOut();
+  }
+
+  Future<void> _signOut() async {
+    final bridge = widget.bridge;
+    if (bridge == null) {
+      setState(() => _accountError = '运行时还没连上，暂时无法退出登录');
+      return;
+    }
+    setState(() {
+      _accountBusy = true;
+      _accountError = null;
+    });
+    try {
+      final view = await AccountClient(bridge).signOut();
+      if (!mounted) return;
+      setState(() {
+        _accountView = view.signedIn ? view : AccountView.signedOut;
+        _profile = null;
+        _balance = null;
+        _flowPhase = AccountFlowState.idle;
+        _accountBusy = false;
+      });
+      _toast('已退出登录');
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _accountBusy = false;
+        _accountError = '退出登录失败：${_readable(e)}';
+      });
+    }
+  }
+
+  /// 错误对象 → 一句人话。桥的错误带 code，原样留着方便用户拿去搜。
+  String _readable(Object error) {
+    if (error is HarnessCommandError) {
+      return kAccountErrorReasons[error.code] ?? error.code;
+    }
+    if (error is TimeoutException) return '运行时没有响应';
+    return '$error';
+  }
+
 
   /// 「添加 API Key」弹窗。文案里必须写清楚 key 落在哪：这个 App 没有账号体系，
   /// 用户唯一能判断「安不安全」的信息就是「它存在本机」。
@@ -983,12 +1772,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
       await _host.invokeMethod<bool>('setLlmConfig', <String, dynamic>{
         'baseURL': (current?['baseURL'] as String?) ?? '',
         'model': (current?['model'] as String?) ?? '',
-        'protocol': (current?['protocol'] as String?) ?? 'openai-completions',
+        'protocol': (current?['protocol'] as String?) ?? kDefaultLlmProtocol,
         'apiKey': apiKey,
       });
       if (!mounted) return;
       setState(() => _hasKey = true);
-      _toast('API Key 已保存到本机，重启 App 后生效');
+      _toast('已保存到本机，重启运行时后生效');
     } on MissingPluginException {
       _toast('当前平台没有本地配置文件，API Key 未保存');
     } on PlatformException catch (e) {
@@ -1014,12 +1803,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Widget _generalRow(SettingsEntrySpec spec, DshTokens t) {
     switch (spec.id) {
       case 'permission':
-        return _settingRow(
-          id: spec.id,
-          label: spec.title,
-          subtitle: '授权 Agent 读写文件、执行命令的范围',
-          disabledReason: '桌面端专属',
-        );
+        return _permissionRow(spec, t);
       case 'appearance':
         return _settingRow(
           id: spec.id,
@@ -1067,13 +1851,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
             onChanged: _setCodeWorkView,
           ),
         );
-      case 'shortcuts':
-        return _settingRow(
-          id: spec.id,
-          label: spec.title,
-          subtitle: '查看与修改键盘快捷键',
-          disabledReason: '桌面端专属',
-        );
       case 'link-opening':
         return _settingRow(
           id: spec.id,
@@ -1106,13 +1883,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           control: _runtimeStatusValue(t),
           onTap: _showPerfDetails,
         );
-      case 'session-log-upload':
-        return _settingRow(
-          id: spec.id,
-          label: spec.title,
-          subtitle: '把会话日志上传给官方排障',
-          disabledReason: '桌面端专属',
-        );
+      case 'icu-data':
+        return _icuRow(spec);
       case 'current-version':
         return _settingRow(
           id: spec.id,
@@ -1194,143 +1966,418 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  // ── 完整国际化数据（可选下载，不进 APK）────────────────────────────────
+  //
+  // 为什么不随包发：libnode 是 small-icu（en+root 内嵌 3.7 MB），补全要多一张
+  // 31.6 MiB 的 `icudt78l.dat`，APK 会从 80 MB 涨到 111 MB —— 对绝大多数用户
+  // 是白付的下载。所以做成「点一下装」：显式同意、显式等流量，退出运行时后生效。
+  //
+  // 这一行要说清三件事，缺一件用户就会觉得「点了没用」：
+  //   1. 现在是什么状态（未安装 / 已安装 xx MB / 正在下载 42%）；
+  //   2. 装了能得到什么（更准的日期/数字/排序），代价多大（约 31 MB）；
+  //   3. 什么时候生效（**重启运行时**）。
+
+  /// 「完整国际化数据」那一行。
+  ///
+  /// 三种「没有数据」的状态必须分开说，否则用户看到的都是「未安装」：
+  /// * `_icu == null` / `!available` —— 这个平台没有这条通道（桌面、测试）；
+  /// * `!installed` —— 有通道，用户还没装；
+  /// * `installed && !valid` —— 装了但校验不过（清理软件截断、手改过文件名），
+  ///   运行时**不会**用它，所以显示「数据无效」+ 原因 + 「重新下载」。
+  Widget _icuRow(SettingsEntrySpec spec) {
+    const hint = '安装后日期、数字、排序在更多语言下更准确；需要重启运行时生效';
+    final status = _icu;
+    if (status == null || !status.available) {
+      return _settingRow(
+        id: spec.id,
+        label: spec.title,
+        subtitle: hint,
+        // 句子刻意不用「未接入」：桌面 / 测试里的 node 自带全量 ICU，这条通道
+        // 只存在于 Android 应用内，说「不适用」比说「没接」准确。
+        disabledReason: '当前平台不适用',
+      );
+    }
+    if (status.busy) {
+      return _settingRow(
+        id: spec.id,
+        label: spec.title,
+        subtitle: '正在下载并安装；期间可以取消，取消后不留半截文件',
+        control: _icuControl(status),
+      );
+    }
+    if (status.installed && status.valid) {
+      return _settingRow(
+        id: spec.id,
+        label: spec.title,
+        subtitle: hint,
+        control: _icuControl(status),
+      );
+    }
+    if (status.installed) {
+      // 文件在但校验不过：原因来自原生侧（版本不符 / 半截 / 大端），
+      // 原样显示 —— 这是用户唯一能自查的线索。
+      return _settingRow(
+        id: spec.id,
+        label: spec.title,
+        subtitle: '已下载的数据无法使用：${status.reason.isEmpty ? '校验未通过' : status.reason}',
+        control: _icuControl(status),
+      );
+    }
+    if (status.failed && status.error.isNotEmpty) {
+      return _settingRow(
+        id: spec.id,
+        label: spec.title,
+        subtitle: '安装失败：${status.error}',
+        control: _icuControl(status),
+      );
+    }
+    return _settingRow(
+      id: spec.id,
+      label: spec.title,
+      subtitle: hint,
+      control: _icuControl(status),
+    );
+  }
+
+  /// 行右侧的「状态 + 按钮」。竖排而不是横排：360dp 的机器上控件区只有约
+  /// 130dp，「已安装（31.6 MB）」加一个按钮横着放必然溢出。
+  Widget _icuControl(IcuStatus status) {
+    final t = DshTokens.of(context);
+    final style = TextStyle(fontSize: 12, height: 1.4, color: t.labelSecondary);
+    final String label;
+    final Widget? action;
+    if (status.busy) {
+      label = status.phaseLabel ?? '正在安装';
+      action = _icuButton('settings-icu-cancel', '取消', _icuCancel);
+    } else if (status.installed && status.valid) {
+      label = '已安装 · ${status.sizeLabel}';
+      action = _icuButton('settings-icu-remove', '删除', _icuRemove);
+    } else if (status.installed) {
+      label = '数据无效 · ${status.sizeLabel}';
+      action = _icuButton('settings-icu-install', '重新下载', _icuInstall);
+    } else {
+      label = '未安装 · ${status.sizeLabel}';
+      action = _icuButton('settings-icu-install', '下载安装', _icuInstall);
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.end,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          label,
+          key: const Key('settings-icu-status'),
+          textAlign: TextAlign.right,
+          style: style,
+        ),
+        if (action != null) action,
+      ],
+    );
+  }
+
+  Widget _icuButton(String key, String label, VoidCallback onTap) {
+    return TextButton(
+      key: Key(key),
+      // 请求在路上时禁用：连点两次会让原生侧回 false（已经在跑），
+      // 用户看到的是「点了没反应」，不如直接不给点。
+      onPressed: _icuRequesting ? null : onTap,
+      style: TextButton.styleFrom(
+        minimumSize: const Size(0, 32),
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+      child: Text(label, style: const TextStyle(fontSize: 12)),
+    );
+  }
+
+  Future<void> _loadIcu() async {
+    final status = await _icuClient.read();
+    if (!mounted) return;
+    setState(() => _icu = status);
+    // 进设置页时安装已经在别处跑过一轮（比如用户在会话页点了安装）：
+    // 接着轮询，不要停在一个过期的百分比上。
+    if (status.busy) _startIcuPolling();
+  }
+
+  /// 每 600 ms 问一次进度，直到原生侧不再处于下载/解包/校验阶段。
+  ///
+  /// 600 ms 是折中：一次通道往返是几十微秒，比 500 ms 更频繁只会烧 CPU；
+  /// 1 s 以上则进度条看起来一顿一顿的。
+  void _startIcuPolling() {
+    if (_icuPoll != null) return;
+    _icuPoll = Timer.periodic(const Duration(milliseconds: 600), (timer) async {
+      final status = await _icuClient.read();
+      if (!mounted) {
+        timer.cancel();
+        _icuPoll = null;
+        return;
+      }
+      setState(() => _icu = status);
+      if (!status.busy) {
+        timer.cancel();
+        _icuPoll = null;
+        if (status.valid) _toast('已安装完整国际化数据，重启运行时后生效');
+      }
+    });
+  }
+
+  Future<void> _icuInstall() async {
+    if (_icuRequesting) return;
+    setState(() => _icuRequesting = true);
+    IcuStatus? status;
+    try {
+      status = await _icuClient.install();
+    } catch (e) {
+      // 通道本身炸了（不是原生侧回的失败）：说出来，并且**恢复按钮**。
+      // 让这一行卡在「请求已发出」等于把用户锁在点了没反应的状态里。
+      if (mounted) _toast('安装请求失败：$e');
+    } finally {
+      if (mounted) setState(() => _icuRequesting = false);
+    }
+    if (!mounted || status == null) return;
+    setState(() => _icu = status);
+    if (!status.available) {
+      _toast('当前平台不支持下载完整国际化数据');
+      return;
+    }
+    // 已经装好且校验通过（连点两次的第二次）：install 什么都没做，直接说结论。
+    if (status.valid && !status.busy) {
+      _toast('已经安装好了，重启运行时后生效');
+      return;
+    }
+    if (status.failed) {
+      _toast(status.error.isEmpty ? '安装失败' : '安装失败：${status.error}');
+      return;
+    }
+    if (status.busy) _startIcuPolling();
+  }
+
+  Future<void> _icuRemove() async {
+    if (_icuRequesting) return;
+    setState(() => _icuRequesting = true);
+    try {
+      final status = await _icuClient.remove();
+      if (!mounted) return;
+      setState(() => _icu = status);
+      _toast('已删除，重启运行时后回到内置数据');
+    } on PlatformException catch (e) {
+      // 原生侧删不掉（文件被运行时占用 / ROM 不给删）必须说出来，并且把状态
+      // 重读一次 —— 用户的直觉是「点了就删了」，界面不能跟着一起骗他。
+      if (!mounted) return;
+      _toast(e.message ?? '删除失败');
+      final status = await _icuClient.read();
+      if (mounted) setState(() => _icu = status);
+    } finally {
+      if (mounted) setState(() => _icuRequesting = false);
+    }
+  }
+
+  Future<void> _icuCancel() async {
+    final status = await _icuClient.cancel();
+    if (!mounted) return;
+    setState(() => _icu = status);
+    _toast('已取消下载');
+    // 原生侧只是置了取消标志：工作线程读到下一块才真的停下，那之间 phase 还是
+    // `downloading`。这时**继续轮询**，等它落回 idle/failed —— 否则这一行会永远
+    // 停在「正在下载」，用户以为取消没生效。
+    if (status.busy) {
+      _startIcuPolling();
+    } else {
+      _icuPoll?.cancel();
+      _icuPoll = null;
+    }
+  }
+
   // ── 模型 ──────────────────────────────────────────────────────────────
 
   List<Widget> _modelsBody(DshTokens t) {
+    // 登录状态是账号分区的真值：在「模型」里说「未登录」而账号分区显示着
+    // 用户名与余额，用户会以为其中一处坏了。这里只镜像结论，不做第二套判断。
+    final signedIn = _accountView.signedIn;
     return [
       _settingRow(
         id: 'deepseek-account',
         label: 'DeepSeek 账号',
-        subtitle: '未登录 · OAuth 登录下一轮接入',
-        disabledReason: '未登录',
+        subtitle: signedIn ? '已登录 · 计费走账号，余额见「账号与余额」' : '未登录 · 可使用下方 API Key',
+        disabledReason: signedIn ? null : '未登录',
+        control: signedIn ? const _Value('已登录') : null,
       ),
       _providerGroup(t),
-      const SizedBox(height: 18),
-      _Section(
-        icon: Icons.memory,
-        title: '本机接入点',
-        children: [
-          _Row(
-            label: '默认模型',
-            subtitle: '留空则用内置路由 deepseek-official / deepseek-flash',
-            control: _Value(_model.text.trim().isEmpty ? '未配置' : _model.text.trim()),
-          ),
-          _Divider(),
-          _Field(
-            label: 'BASE URL',
-            child: TextField(
-              key: const Key('llm-base-url'),
-              controller: _baseUrl,
-              keyboardType: TextInputType.url,
-              autocorrect: false,
-              style: const TextStyle(fontSize: 13, fontFamily: 'monospace'),
-              decoration: const InputDecoration(
-                isDense: true,
-                hintText: 'http://192.168.1.10:11434/v1',
-                hintStyle: TextStyle(fontSize: 12, fontFamily: 'monospace'),
-              ),
-              onChanged: (_) => setState(() {}),
+      KeyedSubtree(
+        key: _endpointForm,
+        child: _Section(
+          icon: Icons.memory,
+          title: '本机接入点',
+          children: [
+            _Row(
+              label: '默认模型',
+              subtitle: '留空则用内置路由 deepseek-official / deepseek-flash',
+              control: _Value(_model.text.trim().isEmpty ? '未配置' : _model.text.trim()),
             ),
-          ),
-          _Field(
-            label: '模型名',
-            child: TextField(
-              key: const Key('llm-model'),
-              controller: _model,
-              autocorrect: false,
-              style: const TextStyle(fontSize: 13, fontFamily: 'monospace'),
-              decoration: const InputDecoration(
-                isDense: true,
-                hintText: 'qwen2.5:7b',
-                hintStyle: TextStyle(fontSize: 12, fontFamily: 'monospace'),
-              ),
-              onChanged: (_) => setState(() {}),
-            ),
-          ),
-          _Field(
-            label: 'API KEY',
-            subtitle: _hasKey ? '已保存，留空即清除' : '可留空',
-            child: TextField(
-              key: const Key('llm-api-key'),
-              controller: _apiKey,
-              obscureText: true,
-              autocorrect: false,
-              enableSuggestions: false,
-              style: const TextStyle(fontSize: 13, fontFamily: 'monospace'),
-              decoration: const InputDecoration(
-                isDense: true,
-                hintText: 'sk-…',
-                hintStyle: TextStyle(fontSize: 12, fontFamily: 'monospace'),
+            _Divider(),
+            _Field(
+              label: 'BASE URL',
+              child: TextField(
+                key: const Key('llm-base-url'),
+                controller: _baseUrl,
+                focusNode: _baseUrlFocus,
+                keyboardType: TextInputType.url,
+                autocorrect: false,
+                style: const TextStyle(fontSize: 13, fontFamily: 'monospace'),
+                decoration: InputDecoration(
+                  isDense: true,
+                  hintText: 'http://192.168.1.10:11434/v1',
+                  hintStyle: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+                  errorText: _errors.baseURL,
+                  errorStyle: const TextStyle(fontSize: 11, height: 1.4),
+                ),
+                onChanged: (_) {
+                  setState(() {
+                    _errors = _errors.without(baseURL: true);
+                  });
+                },
               ),
             ),
-          ),
-          _Field(
-            label: '协议',
-            child: DropdownButton<String>(
-              key: const Key('llm-protocol'),
-              value: _protocol,
-              isExpanded: true,
-              underline: const SizedBox.shrink(),
-              style: TextStyle(fontSize: 13, fontFamily: 'monospace', color: t.labelPrimary),
-              items: const [
-                DropdownMenuItem(value: 'openai-completions', child: Text('openai-completions')),
-                DropdownMenuItem(value: 'openai-responses', child: Text('openai-responses')),
-                DropdownMenuItem(value: 'anthropic-messages', child: Text('anthropic-messages')),
-              ],
-              onChanged: (v) => setState(() => _protocol = v ?? _protocol),
+            _Field(
+              label: '模型名',
+              child: TextField(
+                key: const Key('llm-model'),
+                controller: _model,
+                autocorrect: false,
+                style: const TextStyle(fontSize: 13, fontFamily: 'monospace'),
+                decoration: InputDecoration(
+                  isDense: true,
+                  hintText: 'qwen2.5:7b',
+                  hintStyle: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+                  errorText: _errors.model,
+                  errorStyle: const TextStyle(fontSize: 11, height: 1.4),
+                ),
+                onChanged: (_) {
+                  setState(() {
+                    _errors = _errors.without(model: true);
+                  });
+                },
+              ),
             ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(14, 6, 14, 14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SizedBox(
-                  width: double.infinity,
-                  height: 40,
-                  child: ElevatedButton(
-                    key: const Key('llm-save'),
-                    onPressed: _saving ? null : _saveLlmConfig,
-                    style: ElevatedButton.styleFrom(
-                      elevation: 0,
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+            _Field(
+              label: 'API KEY',
+              // key 是整体覆盖写的：留空保存会把已有的 key 抹掉，所以它是必填项，
+              // 副标题也就不能写「留空即清除」。
+              subtitle: _hasKey ? '已保存过一个 key（不回显）；重填才会替换' : '必填 · 只保存在本机',
+              child: TextField(
+                key: const Key('llm-api-key'),
+                controller: _apiKey,
+                focusNode: _apiKeyFocus,
+                obscureText: _obscureKey,
+                autocorrect: false,
+                enableSuggestions: false,
+                style: const TextStyle(fontSize: 13, fontFamily: 'monospace'),
+                decoration: InputDecoration(
+                  isDense: true,
+                  hintText: 'sk-…',
+                  hintStyle: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+                  errorText: _errors.apiKey,
+                  errorStyle: const TextStyle(fontSize: 11, height: 1.4),
+                  suffixIconConstraints:
+                      const BoxConstraints(minWidth: 46, minHeight: 30),
+                  suffixIcon: Align(
+                    widthFactor: 1,
+                    heightFactor: 1,
+                    child: TextButton(
+                      key: const Key('llm-api-key-toggle'),
+                      onPressed: () => setState(() => _obscureKey = !_obscureKey),
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        minimumSize: const Size(0, 28),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      child: Text(
+                        _obscureKey ? '显示' : '隐藏',
+                        style: TextStyle(fontSize: 11.5, color: t.link),
+                      ),
                     ),
-                    child: Text(_saving ? '保存中…' : '保存', style: const TextStyle(fontSize: 13.5)),
                   ),
                 ),
-                if (_hint != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 8),
-                    child: Row(
-                      children: [
-                        Icon(
-                          _hint!.startsWith('已保存') ? Icons.check_circle_outline : Icons.error_outline,
-                          size: 13,
-                          color: _hint!.startsWith('已保存') ? t.stateSuccess : t.stateError,
-                        ),
-                        const SizedBox(width: 6),
-                        Flexible(
-                          child: Text(
-                            _hint!,
-                            key: const Key('llm-hint'),
-                            style: TextStyle(fontSize: 11.5, color: t.labelSecondary),
-                          ),
-                        ),
-                      ],
+                onChanged: (_) {
+                  setState(() {
+                    _errors = _errors.without(apiKey: true);
+                  });
+                },
+              ),
+            ),
+            _Field(
+              label: '协议',
+              subtitle: '只有这三个值（与运行时一致）',
+              child: DropdownButton<String>(
+                key: const Key('llm-protocol'),
+                value: _protocol,
+                isExpanded: true,
+                underline: const SizedBox.shrink(),
+                style: TextStyle(fontSize: 13, fontFamily: 'monospace', color: t.labelPrimary),
+                items: [
+                  for (final p in kLlmProtocols)
+                    DropdownMenuItem<String>(value: p, child: Text(p)),
+                ],
+                onChanged: (v) => setState(() => _protocol = v ?? _protocol),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 6, 14, 14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                    width: double.infinity,
+                    height: 40,
+                    child: ElevatedButton(
+                      key: const Key('llm-save'),
+                      onPressed: _saving ? null : _saveLlmConfig,
+                      style: ElevatedButton.styleFrom(
+                        elevation: 0,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+                      ),
+                      child: Text(_saving ? '保存中…' : '保存', style: const TextStyle(fontSize: 13.5)),
                     ),
                   ),
-              ],
+                  if (_hint != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Row(
+                        children: [
+                          Icon(
+                            _hint!.startsWith('已保存') ? Icons.check_circle_outline : Icons.error_outline,
+                            size: 13,
+                            color: _hint!.startsWith('已保存') ? t.stateSuccess : t.stateError,
+                          ),
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: Text(
+                              _hint!,
+                              key: const Key('llm-hint'),
+                              style: TextStyle(fontSize: 11.5, color: t.labelSecondary),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     ];
   }
 
   /// 「添加模型提供商」：一个展开项，下面分「第三方模型提供商」「自定义模型 API」。
   ///
-  /// 两个子项都**可点**，点了给一段说明说清楚下一轮会做什么 —— 吞掉点击、
-  /// 或者只做一个灰行，用户会以为功能坏了。
+  /// 两个子项都**真的做事**，落到同一个 `llm.json`（「本机接入点」那份）：
+  ///
+  ///   * 第三方 → 弹一张真实的提供商列表（[ModelProviderPicker]），选中即预填
+  ///     BASE URL / 模型 / 协议，用户只剩 API Key 要填；
+  ///   * 自定义 → 清空三格、协议回到默认，把人送到表单并聚焦 BASE URL。
+  ///
+  /// 两个路径都**不写入任何东西**：预填只是改草稿，落盘仍然要用户按保存，
+  /// 走的是同一条 `setLlmConfig`。多一条写入路径就会多一份「到底存了哪个」的歧义。
   Widget _providerGroup(DshTokens t) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1352,9 +2399,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
             child: _settingRow(
               id: 'provider-third-party',
               label: '第三方模型提供商',
-              subtitle: 'OpenAI / Anthropic 兼容的托管服务',
+              subtitle: 'DeepSeek / OpenAI / Anthropic，选中即预填',
               control: Icon(Icons.chevron_right, size: 18, color: t.labelSecondary),
-              onTap: () => _showNextRound('第三方模型提供商'),
+              onTap: _pickThirdPartyProvider,
             ),
           ),
           Padding(
@@ -1364,7 +2411,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               label: '自定义模型 API',
               subtitle: '自建网关，手填 BASE URL 与模型名',
               control: Icon(Icons.chevron_right, size: 18, color: t.labelSecondary),
-              onTap: () => _showNextRound('自定义模型 API'),
+              onTap: _startCustomEndpoint,
             ),
           ),
         ],
@@ -1372,44 +2419,77 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  /// 「下一轮接入」说明。不假装已实现，也不静默。
-  Future<void> _showNextRound(String what) async {
-    final t = DshTokens.of(context);
-    await showDialog<void>(
+  /// 「第三方模型提供商」：列表 → 选中 → 预填 → 滚到表单、聚焦 API Key。
+  Future<void> _pickThirdPartyProvider() async {
+    final picked = await showModalBottomSheet<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        key: const Key('next-round-dialog'),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-        title: Text(what, style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w600)),
-        content: SizedBox(
-          width: 420,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '这个入口下一轮接入，现在点了不会写坏任何配置。',
-                style: TextStyle(fontSize: 12, height: 1.6, color: t.labelSecondary),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                '下一轮会做：读提供商的模型列表 → 选一个 → 写进本机配置（与下面'
-                '「本机接入点」同一个文件）。\n'
-                '现在能真实保存的只有「本机接入点」：BASE URL / 模型名 / API Key / 协议。',
-                style: TextStyle(fontSize: 11.5, height: 1.65, color: t.labelTertiary),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            key: const Key('next-round-close'),
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('知道了'),
-          ),
-        ],
+      backgroundColor: DshTokens.of(context).bgLayer2,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(DshTokens.radiusXl)),
       ),
+      builder: (_) => const ModelProviderPicker(),
     );
+    if (!mounted || picked == null) return;
+    if (picked == kCustomProviderId) {
+      _startCustomEndpoint();
+      return;
+    }
+    final spec = providerById(picked);
+    if (spec == null) return;
+    setState(() {
+      _baseUrl.text = spec.baseURL;
+      _model.text = spec.model;
+      _protocol = spec.protocol;
+      _apiKey.clear();
+      _errors = LlmEndpointErrors.none;
+      _hint = null;
+      _providersExpanded = false;
+      _obscureKey = true;
+    });
+    _toast('已预填 ${spec.name}，填好 API Key 再点保存');
+    await _revealEndpointForm(focus: _apiKeyFocus);
+  }
+
+  /// 「自定义模型 API」：清空草稿、协议回默认，然后把人送到表单并聚焦 BASE URL。
+  ///
+  /// 清空是**草稿**，不动磁盘上的 `llm.json`：用户不点保存什么都还在原处。
+  void _startCustomEndpoint() {
+    setState(() {
+      _baseUrl.clear();
+      _model.clear();
+      _apiKey.clear();
+      _protocol = kDefaultLlmProtocol;
+      _errors = LlmEndpointErrors.none;
+      _hint = null;
+      _providersExpanded = false;
+      _obscureKey = true;
+    });
+    unawaited(_revealEndpointForm(focus: _baseUrlFocus));
+  }
+
+  /// 把「本机接入点」滚进视口，再决定要不要给某个输入框焦点。
+  ///
+  /// 内容区是懒构建的 ListView：滚动位置很靠下时锚点还没被建出来
+  /// （`currentContext == null`），先用控制器滚到末尾兜一次，再 ensureVisible。
+  Future<void> _revealEndpointForm({FocusNode? focus}) async {
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return;
+    if (_endpointForm.currentContext == null && _listScroll.hasClients) {
+      _listScroll.jumpTo(_listScroll.position.maxScrollExtent);
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted) return;
+    }
+    final target = _endpointForm.currentContext;
+    if (target != null) {
+      await Scrollable.ensureVisible(
+        target,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOut,
+        alignment: 0.02,
+      );
+    }
+    if (!mounted) return;
+    focus?.requestFocus();
   }
 
   // ── 内置插件 ──────────────────────────────────────────────────────────
@@ -1513,9 +2593,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _settingRow(
         id: 'preset-create-by-agent',
         label: '让 Agent 帮我创建预设模式',
-        subtitle: '描述你想要的行为，由 Agent 生成一版草稿',
+        subtitle: '关闭设置页并新建会话，把起草提示词预填到输入框（发送前你可以改）',
         control: Icon(Icons.chevron_right, size: 18, color: t.labelSecondary),
-        onTap: () => _toast('下一轮接入：会根据你的描述生成预设草稿，先给你确认再保存'),
+        onTap: () => widget.onCreateSessionWithDraft?.call(kCreatePresetDraft),
       ),
     ];
   }
@@ -1946,7 +3026,7 @@ class _Value extends StatelessWidget {
   final String text;
   final Color? tone;
 
-  const _Value(this.text, {this.tone});
+  const _Value(this.text, {this.tone, super.key});
 
   @override
   Widget build(BuildContext context) {
@@ -1960,9 +3040,12 @@ class _Value extends StatelessWidget {
 /// 可点开的值。字形与 [_Value] 一致，加下划线暗示能点。
 class _Link extends StatelessWidget {
   final String text;
-  final VoidCallback onTap;
 
-  const _Link(this.text, {required this.onTap, Key? key}) : super(key: key);
+  /// null = 暂时不可点（例如正在退出登录）。渲染成灰色文字，而不是一个
+  /// 点了没反应的链接。
+  final VoidCallback? onTap;
+
+  const _Link(this.text, {required this.onTap, super.key});
 
   @override
   Widget build(BuildContext context) {
@@ -1977,7 +3060,7 @@ class _Link extends StatelessWidget {
           style: TextStyle(
             fontSize: 12,
             fontFamily: 'monospace',
-            color: t.link,
+            color: onTap == null ? t.labelTertiary : t.link,
             decoration: TextDecoration.underline,
           ),
         ),

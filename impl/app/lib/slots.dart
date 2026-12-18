@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 import 'ir.dart';
 import 'renderer.dart';
 import 'theme.dart';
+import 'webview_gate.dart';
 
 /// 运行期导出的一条错误（`slots` 回包 `v.errors[i]`）。
 class SlotExportError {
@@ -177,6 +178,33 @@ class SlotBundle {
 
   IrNode? operator [](String name) => slots[name];
   bool has(String name) => slots.containsKey(name);
+
+  /// 事件回传后替换**一个**条目的 IR。
+  ///
+  /// 为什么不是整包替换：整包来自一次新的运行期导出，它会重建插件组件实例，
+  /// 用户刚输入的字符、输入焦点、滚动位置全部归零。补丁只换那一条，
+  /// `SlotHost` 的其它条目保持原来的 widget 态。
+  ///
+  /// 多条目 slot 在 [fromJson] 里被包成一个 `id: 'merged:<slot>'` 的 box，
+  /// 所以这里要按 `index` 换里面的子节点而不是整槽覆盖。
+  SlotBundle withEntry(String slot, int index, IrNode node) {
+    final next = Map<String, IrNode>.from(slots);
+    final cur = next[slot];
+    if (cur == null) {
+      next[slot] = node;
+    } else if (cur.id == 'merged:$slot' && cur.children.isNotEmpty) {
+      final kids = List<IrNode>.from(cur.children);
+      if (index >= 0 && index < kids.length) {
+        kids[index] = node;
+      } else {
+        kids.add(node);
+      }
+      next[slot] = IrNode(id: cur.id, type: 'box', children: kids);
+    } else {
+      next[slot] = node;
+    }
+    return SlotBundle(plugin: plugin, slots: next, errors: errors, stats: stats);
+  }
 }
 
 /// Renders every entry registered for one slot name, in registration order.
@@ -186,29 +214,56 @@ class SlotHost extends StatelessWidget {
   final SlotBundle bundle;
   final String name;
   final void Function(String eventId)? onEvent;
+
+  /// 带载荷的事件出口（`input` 的 `{value}`、`drop` 的 `{fromIndex,toIndex}`、
+  /// 网页视图的 `{url,canGoBack,...}`）。
+  ///
+  /// 与 [onEvent] 并存：无载荷的 `press` 走前者，需要把数据送回插件的走这里。
+  /// 两条都通向同一个桥命令（`slots-event`），只是载荷有无。
+  final void Function(String eventId, Map<String, dynamic>? data)? onEventPayload;
   final IrTheme theme;
   final MainAxisSize mainAxisSize;
+
+  /// 允许创建 WebView 吗。null = 读全局闸门（[kWebviewEnabled]）的当前值。
+  ///
+  /// 为什么这里还要一道：IR 里出现 `t:'webview'` 已经代表导出那一刻插件是开的，
+  /// 但用户可能在这之后关掉了 —— 而手上这张 IR 不会自己变。传 false 时渲染器画
+  /// 一句"已关闭"，**不创建**实例（隐藏一个真 WebView 是另一回事：它还在跑）。
+  final bool? webviewAllowed;
 
   const SlotHost({
     super.key,
     required this.bundle,
     required this.name,
     this.onEvent,
+    this.onEventPayload,
     this.theme = IrTheme.light,
     this.mainAxisSize = MainAxisSize.min,
+    this.webviewAllowed,
   });
 
   @override
   Widget build(BuildContext context) {
     final node = bundle[name];
+    final allowed = webviewAllowed ?? kWebviewEnabled.value;
     final children = <Widget>[];
     if (node != null) {
-      children.add(IrRenderer(theme: theme, onEvent: onEvent).build(node));
+      children.add(IrRenderer(
+        theme: theme,
+        onEvent: onEvent,
+        onEventPayload: onEventPayload,
+        webviewAllowed: allowed,
+      ).build(node));
     }
     // Also pick up keyed sub-slots (settings.section#<plugin-id>).
     bundle.slots.forEach((k, v) {
       if (k != name && k.startsWith('$name#')) {
-        children.add(IrRenderer(theme: theme, onEvent: onEvent).build(v));
+        children.add(IrRenderer(
+          theme: theme,
+          onEvent: onEvent,
+          onEventPayload: onEventPayload,
+          webviewAllowed: allowed,
+        ).build(v));
       }
     });
     if (children.isEmpty) return const SizedBox.shrink();

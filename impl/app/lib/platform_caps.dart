@@ -122,7 +122,10 @@ class CapabilityReport {
     final reasons = <String>[];
     if (caps.contains('canvas')) reasons.add('canvas 需要 P3.5 绘制桥');
     if (caps.contains('video')) reasons.add('video 需要 P3.5 播放器映射');
-    if (caps.contains('iframe')) reasons.add('iframe 仅支持同源 srcdoc');
+    // 默认零 WebView：srcdoc 会被解析成普通 IR 渲染（不是 WebView），外链网页
+    // 默认不加载。打开内置插件「网页视图」（设置 → 插件 → 内置插件配置）之后，
+    // http(s) 外链才会由原生 WebView 承载 —— 文案写的是**策略**，不是"暂时不行"。
+    if (caps.contains('iframe')) reasons.add('iframe 只渲染 srcdoc（零 WebView 策略：外链网页需要打开「网页视图」内置插件）');
     if (caps.contains('webgl')) reasons.add('WebGL 暂缓（D9）');
     return CapabilityReport(
       canvas: caps.contains('canvas'),

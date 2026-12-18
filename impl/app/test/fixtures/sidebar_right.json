@@ -1,0 +1,1561 @@
+{
+ "plugin": "runtime",
+ "slots": {
+  "sidebar.right.tab.guide.actions": {
+   "id": "root",
+   "t": "box",
+   "children": [
+    {
+     "id": "n50",
+     "t": "box",
+     "tag": "div",
+     "children": [
+      {
+       "id": "n49",
+       "t": "box",
+       "tag": "button",
+       "attrs": {},
+       "on": {
+        "press": "n49:onClick",
+        "focus": "n49:onFocus",
+        "blur": "n49:onBlur"
+       },
+       "disabled": false,
+       "children": [
+        {
+         "id": "n46",
+         "t": "text",
+         "tag": "span",
+         "attrs": {},
+         "children": [
+          {
+           "id": "n45",
+           "t": "icon",
+           "tag": "svg",
+           "attrs": {
+            "data-icon": "dsw-icon-plugin-pinwheel-outline-regular",
+            "aria-hidden": "true"
+           },
+           "paths": []
+          }
+         ]
+        },
+        {
+         "id": "n48",
+         "t": "text",
+         "tag": "span",
+         "text": "浏览更多插件"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "id": "n57",
+     "t": "box",
+     "tag": "div",
+     "children": [
+      {
+       "id": "n56",
+       "t": "box",
+       "tag": "button",
+       "attrs": {},
+       "on": {
+        "press": "n56:onClick",
+        "focus": "n56:onFocus",
+        "blur": "n56:onBlur"
+       },
+       "disabled": false,
+       "children": [
+        {
+         "id": "n53",
+         "t": "text",
+         "tag": "span",
+         "attrs": {},
+         "children": [
+          {
+           "id": "n52",
+           "t": "icon",
+           "tag": "svg",
+           "attrs": {
+            "data-icon": "dsw-icon-plus-outline-regular",
+            "aria-hidden": "true"
+           },
+           "paths": []
+          }
+         ]
+        },
+        {
+         "id": "n55",
+         "t": "text",
+         "tag": "span",
+         "text": "创建你的插件"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "sidebar.right.tab.files.actions": {
+   "id": "root",
+   "t": "box"
+  },
+  "sidebar.right.tab.document.actions": {
+   "id": "root",
+   "t": "box"
+  },
+  "sidebar.right.tab.document.unpreviewable": {
+   "id": "root",
+   "t": "box"
+  },
+  "sidebar.right.pane.tab": [
+   {
+    "id": "n73",
+    "t": "box",
+    "cls": "k74WwW_message",
+    "tag": "div",
+    "layout": {
+     "padding": [
+      24,
+      24,
+      24,
+      24
+     ]
+    },
+    "paint": {
+     "fg": {
+      "token": "--dsw-alias-label-secondary"
+     }
+    },
+    "textStyle": {
+     "size": 14
+    },
+    "text": "正在读取计划…"
+   },
+   {
+    "id": "n82",
+    "t": "box",
+    "cls": "t-XoWW_tabBody",
+    "tag": "div",
+    "layout": {
+     "flexDirection": "column",
+     "flexGrow": 1,
+     "flexShrink": 1,
+     "flexBasis": "auto",
+     "minWidth": 0,
+     "height": {
+      "pct": 100
+     },
+     "minHeight": 0,
+     "display": "flex"
+    },
+    "children": [
+     {
+      "id": "n81",
+      "t": "box",
+      "cls": "t-XoWW_empty",
+      "tag": "div",
+      "attrs": {
+       "aria-label": "正在加载任务…"
+      },
+      "layout": {
+       "flexDirection": "column",
+       "alignItems": "center",
+       "padding": [
+        48,
+        20,
+        48,
+        20
+       ],
+       "display": "flex",
+       "flexGrow": 1,
+       "flexShrink": 1,
+       "flexBasis": "auto",
+       "justifyContent": "center"
+      },
+      "paint": {
+       "fg": {
+        "token": "--dsw-alias-label-tertiary"
+       }
+      },
+      "textStyle": {
+       "align": "center",
+       "size": 14
+      },
+      "children": [
+       {
+        "id": "n80",
+        "t": "icon",
+        "tag": "svg",
+        "attrs": {
+         "data-state": "ongoing",
+         "aria-hidden": "true"
+        },
+        "paint": {
+         "fg": {
+          "token": "--dsw-alias-label-tertiary"
+         }
+        },
+        "paths": [
+         {
+          "circle": [
+           "12",
+           "12",
+           "9.5"
+          ]
+         },
+         {
+          "circle": [
+           "12",
+           "12",
+           "9.5"
+          ]
+         }
+        ],
+        "viewBox": "0 0 24 24"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "id": "n161",
+    "t": "box",
+    "cls": "SB_kFW_root",
+    "tag": "div",
+    "layout": {
+     "height": {
+      "pct": 100
+     },
+     "minHeight": 0,
+     "flexDirection": "column",
+     "flexGrow": 1,
+     "flexShrink": 1,
+     "flexBasis": "auto",
+     "display": "flex"
+    },
+    "paint": {
+     "fg": {
+      "token": "--dsw-alias-label-primary"
+     },
+     "bg": {
+      "token": "--dsw-alias-bg-base"
+     }
+    },
+    "children": [
+     {
+      "id": "n155",
+      "t": "box",
+      "cls": "SB_kFW_toolbar",
+      "tag": "form",
+      "layout": {
+       "flexGrow": 0,
+       "flexShrink": 0,
+       "flexBasis": "auto",
+       "alignItems": "center",
+       "gap": 4,
+       "height": 38,
+       "padding": [
+        5,
+        6,
+        5,
+        6
+       ],
+       "display": "flex"
+      },
+      "paint": {
+       "sideBorders": {
+        "bottom": {
+         "width": 0.5
+        }
+       },
+       "fg": {
+        "token": "--dsw-alias-label-primary"
+       }
+      },
+      "on": {
+       "submit": "n155:onSubmit"
+      },
+      "children": [
+       {
+        "id": "n140",
+        "t": "box",
+        "cls": "SB_kFW_tool",
+        "tag": "button",
+        "attrs": {
+         "aria-label": "后退"
+        },
+        "layout": {
+         "width": 28,
+         "height": 28,
+         "flexGrow": 0,
+         "flexShrink": 0,
+         "flexBasis": "auto",
+         "justifyContent": "center",
+         "alignItems": "center",
+         "padding": [
+          0,
+          0,
+          0,
+          0
+         ],
+         "display": "flex"
+        },
+        "paint": {
+         "fg": {
+          "token": "--dsw-alias-label-secondary"
+         },
+         "radius": 8,
+         "cursor": "pointer",
+         "bg": {
+          "raw": "0 0"
+         }
+        },
+        "on": {
+         "press": "n140:onClick"
+        },
+        "disabled": true,
+        "children": [
+         {
+          "id": "n139",
+          "t": "icon",
+          "tag": "svg",
+          "attrs": {
+           "data-icon": "dsw-icon-chevron-left-outline-regular",
+           "aria-hidden": "true"
+          },
+          "paint": {
+           "fg": {
+            "token": "--dsw-alias-label-secondary"
+           }
+          },
+          "paths": []
+         }
+        ]
+       },
+       {
+        "id": "n143",
+        "t": "box",
+        "cls": "SB_kFW_tool",
+        "tag": "button",
+        "attrs": {
+         "aria-label": "前进"
+        },
+        "layout": {
+         "width": 28,
+         "height": 28,
+         "flexGrow": 0,
+         "flexShrink": 0,
+         "flexBasis": "auto",
+         "justifyContent": "center",
+         "alignItems": "center",
+         "padding": [
+          0,
+          0,
+          0,
+          0
+         ],
+         "display": "flex"
+        },
+        "paint": {
+         "fg": {
+          "token": "--dsw-alias-label-secondary"
+         },
+         "radius": 8,
+         "cursor": "pointer",
+         "bg": {
+          "raw": "0 0"
+         }
+        },
+        "on": {
+         "press": "n143:onClick"
+        },
+        "disabled": true,
+        "children": [
+         {
+          "id": "n142",
+          "t": "icon",
+          "tag": "svg",
+          "attrs": {
+           "data-icon": "dsw-icon-chevron-right-outline-regular",
+           "aria-hidden": "true"
+          },
+          "paint": {
+           "fg": {
+            "token": "--dsw-alias-label-secondary"
+           }
+          },
+          "paths": []
+         }
+        ]
+       },
+       {
+        "id": "n146",
+        "t": "box",
+        "cls": "SB_kFW_tool",
+        "tag": "button",
+        "attrs": {
+         "aria-label": "刷新"
+        },
+        "layout": {
+         "width": 28,
+         "height": 28,
+         "flexGrow": 0,
+         "flexShrink": 0,
+         "flexBasis": "auto",
+         "justifyContent": "center",
+         "alignItems": "center",
+         "padding": [
+          0,
+          0,
+          0,
+          0
+         ],
+         "display": "flex"
+        },
+        "paint": {
+         "fg": {
+          "token": "--dsw-alias-label-secondary"
+         },
+         "radius": 8,
+         "cursor": "pointer",
+         "bg": {
+          "raw": "0 0"
+         }
+        },
+        "on": {
+         "press": "n146:onClick",
+         "focus": "n146:onFocus",
+         "blur": "n146:onBlur"
+        },
+        "disabled": false,
+        "children": [
+         {
+          "id": "n145",
+          "t": "icon",
+          "tag": "svg",
+          "attrs": {
+           "data-icon": "dsw-icon-refresh-outline-regular",
+           "aria-hidden": "true"
+          },
+          "paint": {
+           "fg": {
+            "token": "--dsw-alias-label-secondary"
+           }
+          },
+          "paths": []
+         }
+        ]
+       },
+       {
+        "id": "n151",
+        "t": "box",
+        "cls": "SB_kFW_addressBox",
+        "tag": "div",
+        "layout": {
+         "flexGrow": 1,
+         "flexShrink": 1,
+         "flexBasis": "auto",
+         "minWidth": 0,
+         "position": "relative"
+        },
+        "paint": {
+         "fg": {
+          "token": "--dsw-alias-label-primary"
+         }
+        },
+        "children": [
+         {
+          "id": "n147",
+          "t": "input",
+          "cls": "SB_kFW_address ",
+          "tag": "input",
+          "attrs": {
+           "aria-label": "输入 HTTP(S) 地址"
+          },
+          "layout": {
+           "width": {
+            "pct": 100
+           },
+           "height": 28,
+           "padding": [
+            0,
+            34,
+            0,
+            9
+           ]
+          },
+          "paint": {
+           "fg": {
+            "token": "--dsw-alias-label-primary"
+           },
+           "bg": {
+            "token": "--dsw-alias-bg-layer-1"
+           },
+           "borderWidth": 0.5,
+           "radius": 8
+          },
+          "on": {
+           "change": "n147:onChange"
+          },
+          "value": "https://example.com/",
+          "placeholder": "输入 HTTP(S) 地址",
+          "kind": "text",
+          "multiline": false
+         },
+         {
+          "id": "n150",
+          "t": "box",
+          "cls": "SB_kFW_tool SB_kFW_addressGo",
+          "tag": "button",
+          "attrs": {
+           "aria-label": "前往"
+          },
+          "layout": {
+           "width": 28,
+           "height": 28,
+           "flexGrow": 0,
+           "flexShrink": 0,
+           "flexBasis": "auto",
+           "justifyContent": "center",
+           "alignItems": "center",
+           "padding": [
+            0,
+            0,
+            0,
+            0
+           ],
+           "display": "flex",
+           "position": "absolute",
+           "top": 0,
+           "right": 0
+          },
+          "paint": {
+           "fg": {
+            "token": "--dsw-alias-label-secondary"
+           },
+           "radius": 8,
+           "cursor": "pointer",
+           "bg": {
+            "raw": "0 0"
+           },
+           "visibility": "hidden",
+           "opacity": 0
+          },
+          "children": [
+           {
+            "id": "n149",
+            "t": "icon",
+            "tag": "svg",
+            "attrs": {
+             "data-icon": "dsw-icon-link-outline-regular",
+             "aria-hidden": "true"
+            },
+            "paint": {
+             "fg": {
+              "token": "--dsw-alias-label-secondary"
+             }
+            },
+            "paths": []
+           }
+          ]
+         }
+        ]
+       },
+       {
+        "id": "n154",
+        "t": "box",
+        "cls": "SB_kFW_tool",
+        "tag": "button",
+        "attrs": {
+         "aria-label": "在系统浏览器中打开"
+        },
+        "layout": {
+         "width": 28,
+         "height": 28,
+         "flexGrow": 0,
+         "flexShrink": 0,
+         "flexBasis": "auto",
+         "justifyContent": "center",
+         "alignItems": "center",
+         "padding": [
+          0,
+          0,
+          0,
+          0
+         ],
+         "display": "flex"
+        },
+        "paint": {
+         "fg": {
+          "token": "--dsw-alias-label-secondary"
+         },
+         "radius": 8,
+         "cursor": "pointer",
+         "bg": {
+          "raw": "0 0"
+         }
+        },
+        "on": {
+         "press": "n154:onClick"
+        },
+        "disabled": false,
+        "children": [
+         {
+          "id": "n153",
+          "t": "icon",
+          "tag": "svg",
+          "attrs": {
+           "data-icon": "dsw-icon-right-up-outline-regular",
+           "aria-hidden": "true"
+          },
+          "paint": {
+           "fg": {
+            "token": "--dsw-alias-label-secondary"
+           }
+          },
+          "paths": []
+         }
+        ]
+       },
+       {
+        "id": "n166",
+        "t": "box",
+        "cls": "SB_kFW_tool ",
+        "tag": "button",
+        "attrs": {
+         "aria-label": "关闭沙箱限制",
+         "aria-pressed": false
+        },
+        "layout": {
+         "width": 28,
+         "height": 28,
+         "flexGrow": 0,
+         "flexShrink": 0,
+         "flexBasis": "auto",
+         "justifyContent": "center",
+         "alignItems": "center",
+         "padding": [
+          0,
+          0,
+          0,
+          0
+         ],
+         "display": "flex"
+        },
+        "paint": {
+         "fg": {
+          "token": "--dsw-alias-label-secondary"
+         },
+         "radius": 8,
+         "cursor": "pointer",
+         "bg": {
+          "raw": "0 0"
+         }
+        },
+        "on": {
+         "press": "n166:onClick"
+        },
+        "children": [
+         {
+          "id": "n165",
+          "t": "icon",
+          "tag": "svg",
+          "attrs": {
+           "aria-hidden": true
+          },
+          "paint": {
+           "fg": {
+            "token": "--dsw-alias-label-secondary"
+           }
+          },
+          "paths": [
+           {
+            "d": "M6.80132 2.14853C7.70663 1.80917 8.70422 1.80919 9.60952 2.14859L14.1296 3.84317V7.11961C14.1296 11.6089 10.7615 13.5975 8.20543 14.5779C5.64931 13.5975 2.28052 11.6089 2.28052 7.11961V3.84317L6.80132 2.14853Z",
+            "stroke": "currentColor"
+           },
+           {
+            "d": "M12.1654 5.7552L8.9447 9.41475C8.73044 9.65816 8.53628 9.8804 8.35774 10.0423C8.1713 10.2114 7.94235 10.3717 7.64016 10.4254C7.48207 10.4535 7.32 10.4552 7.16151 10.4294C6.85843 10.3801 6.62728 10.2223 6.43836 10.0559C6.25752 9.89653 6.06037 9.67732 5.84264 9.43705L4.72925 8.20897L5.63557 7.38707L6.74897 8.61594C6.98603 8.87755 7.12974 9.03533 7.24673 9.13839C7.31033 9.19443 7.34485 9.21476 7.35823 9.22122C7.38068 9.22484 7.40352 9.22515 7.42593 9.22122C7.40522 9.22502 7.42893 9.23294 7.53583 9.136C7.65132 9.03126 7.79316 8.87139 8.02643 8.60638L11.2479 4.94763L12.1654 5.7552Z",
+            "fill": "currentColor"
+           }
+          ],
+          "viewBox": "0 0 16 16"
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "id": "n160",
+      "t": "box",
+      "cls": "SB_kFW_content",
+      "tag": "div",
+      "attrs": {
+       "aria-busy": false
+      },
+      "layout": {
+       "flexGrow": 1,
+       "flexShrink": 1,
+       "flexBasis": "auto",
+       "minWidth": 0,
+       "minHeight": 0,
+       "display": "flex",
+       "position": "relative"
+      },
+      "paint": {
+       "fg": {
+        "token": "--dsw-alias-label-primary"
+       }
+      },
+      "children": [
+       {
+        "id": "n156",
+        "t": "box",
+        "cls": "SB_kFW_viewport",
+        "tag": "div",
+        "domId": "_r_h_",
+        "attrs": {
+         "aria-label": "浏览器"
+        },
+        "layout": {
+         "flexGrow": 1,
+         "flexShrink": 1,
+         "flexBasis": "auto",
+         "minWidth": 0,
+         "minHeight": 0,
+         "display": "flex"
+        },
+        "paint": {
+         "fg": {
+          "token": "--dsw-alias-label-primary"
+         }
+        },
+        "children": [
+         {
+          "id": "n162",
+          "t": "iframe",
+          "cls": "SB_kFW_frame",
+          "tag": "iframe",
+          "attrs": {
+           "data-sidebar-browser-frame": "iframe"
+          },
+          "layout": {
+           "flexGrow": 1,
+           "flexShrink": 1,
+           "flexBasis": "auto",
+           "width": {
+            "pct": 100
+           },
+           "minHeight": 0,
+           "display": "flex"
+          },
+          "paint": {
+           "bg": {
+            "token": "--dsw-alias-bg-base"
+           },
+           "fg": {
+            "token": "--dsw-alias-label-primary"
+           }
+          },
+          "src": "https://example.com/",
+          "frameError": "zero_webview",
+          "frameMode": "src",
+          "frameHost": "example.com",
+          "frameNote": "零 WebView 策略：本版本不支持内嵌网页"
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "id": "n195",
+    "t": "box",
+    "cls": "k-1LKG_status",
+    "tag": "div",
+    "attrs": {
+     "data-files-state": "no-workspace"
+    },
+    "layout": {
+     "flexDirection": "column",
+     "padding": [
+      12,
+      10,
+      12,
+      10
+     ],
+     "display": "flex"
+    },
+    "children": [
+     {
+      "id": "n194",
+      "t": "text",
+      "cls": "k-1LKG_statusLine",
+      "tag": "p",
+      "layout": {
+       "margin": [
+        0,
+        0,
+        0,
+        0
+       ]
+      },
+      "paint": {
+       "fg": {
+        "token": "--dsw-alias-label-secondary"
+       }
+      },
+      "textStyle": {
+       "size": 13,
+       "lineHeight": {
+        "factor": 1.6
+       }
+      },
+      "text": "这个会话没有工作区目录。"
+     }
+    ]
+   },
+   {
+    "id": "root",
+    "t": "box"
+   },
+   {
+    "id": "root",
+    "t": "box"
+   },
+   {
+    "id": "n225",
+    "t": "box",
+    "cls": "olTFqa_root",
+    "tag": "div",
+    "attrs": {
+     "data-sidebar-chat": ""
+    },
+    "layout": {
+     "width": {
+      "pct": 100
+     },
+     "minWidth": 0,
+     "height": {
+      "pct": 100
+     },
+     "minHeight": 0,
+     "display": "flex"
+    }
+   }
+  ],
+  "sidebar.right.pane.tab.title": [
+   {
+    "id": "n76",
+    "t": "icon",
+    "cls": "k74WwW_titleIcon",
+    "tag": "svg",
+    "attrs": {
+     "aria-hidden": true
+    },
+    "layout": {
+     "flexGrow": 0,
+     "flexShrink": 0,
+     "flexBasis": "auto"
+    },
+    "paths": [
+     {
+      "d": "M8.48924 28H19.5108C21.6479 28 22.7165 28 23.5594 27.6509C24.6833 27.1853 25.5762 26.2924 26.0417 25.1685C26.3909 24.3256 26.3909 23.257 26.3909 21.1199V8.79443C26.3909 8.32877 26.3909 8.09593 26.3471 7.87507C26.2887 7.58058 26.173 7.30042 26.0067 7.05048C25.882 6.86303 25.7177 6.69799 25.3893 6.36792L20.0611 1.01354C19.7304 0.681235 19.5651 0.515081 19.3769 0.38885C19.126 0.220541 18.8443 0.103463 18.5481 0.0443412C18.3259 0 18.0915 0 17.6226 0H8.48924C6.35209 0 5.28351 0 4.4406 0.349145C3.31672 0.814671 2.4238 1.70759 1.95828 2.83147C1.60913 3.67438 1.60913 4.74296 1.60913 6.88011V21.1199C1.60913 23.257 1.60913 24.3256 1.95828 25.1685C2.4238 26.2924 3.31672 27.1853 4.4406 27.6509C5.28351 28 6.35209 28 8.48924 28Z",
+      "fill": "currentColor"
+     },
+     {
+      "d": "M26.3909 7.37445L19.0525 0V3.77445C19.0525 4.89271 19.0525 5.45184 19.2352 5.89289C19.4788 6.48096 19.946 6.94818 20.5341 7.19176C20.9751 7.37445 21.5342 7.37445 22.6525 7.37445H26.3909Z",
+      "fill": "var(--dsw-static-neutral-400)"
+     }
+    ],
+    "viewBox": "0 0 28 28"
+   },
+   {
+    "id": "root",
+    "t": "box",
+    "children": [
+     {
+      "id": "n84",
+      "t": "icon",
+      "cls": "t-XoWW_tabTitleIcon",
+      "tag": "svg",
+      "attrs": {
+       "data-icon": "dsw-icon-clock-outline-regular",
+       "aria-hidden": "true"
+      },
+      "layout": {
+       "flexGrow": 0,
+       "flexShrink": 0,
+       "flexBasis": "auto"
+      },
+      "paint": {
+       "fg": {
+        "token": "--dsw-alias-label-secondary"
+       }
+      },
+      "paths": []
+     },
+     {
+      "id": "n85",
+      "t": "text",
+      "text": "任务详情"
+     }
+    ]
+   },
+   {
+    "id": "root",
+    "t": "box",
+    "children": [
+     {
+      "id": "n168",
+      "t": "icon",
+      "cls": "SB_kFW_titleIcon",
+      "tag": "svg",
+      "attrs": {
+       "data-icon": "dsw-icon-globe-outline-regular",
+       "aria-hidden": "true"
+      },
+      "layout": {
+       "flexGrow": 0,
+       "flexShrink": 0,
+       "flexBasis": "auto",
+       "marginRight": 4
+      },
+      "paths": []
+     },
+     {
+      "id": "n169",
+      "t": "text",
+      "text": "example.com"
+     }
+    ]
+   },
+   {
+    "id": "n172",
+    "t": "icon",
+    "cls": "dhJKeW_titleIcon",
+    "tag": "svg",
+    "attrs": {
+     "aria-hidden": true
+    },
+    "layout": {
+     "flexGrow": 0,
+     "flexShrink": 0,
+     "flexBasis": "auto"
+    },
+    "paths": [
+     {
+      "d": "M8.48924 28H19.5108C21.6479 28 22.7165 28 23.5594 27.6509C24.6833 27.1853 25.5762 26.2924 26.0417 25.1685C26.3909 24.3256 26.3909 23.257 26.3909 21.1199V8.79443C26.3909 8.32877 26.3909 8.09593 26.3471 7.87507C26.2887 7.58058 26.173 7.30042 26.0067 7.05048C25.882 6.86303 25.7177 6.69799 25.3893 6.36792L20.0611 1.01354C19.7304 0.681235 19.5651 0.515081 19.3769 0.38885C19.126 0.220541 18.8443 0.103463 18.5481 0.0443412C18.3259 0 18.0915 0 17.6226 0H8.48924C6.35209 0 5.28351 0 4.4406 0.349145C3.31672 0.814671 2.4238 1.70759 1.95828 2.83147C1.60913 3.67438 1.60913 4.74296 1.60913 6.88011V21.1199C1.60913 23.257 1.60913 24.3256 1.95828 25.1685C2.4238 26.2924 3.31672 27.1853 4.4406 27.6509C5.28351 28 6.35209 28 8.48924 28Z",
+      "fill": "currentColor"
+     },
+     {
+      "d": "M26.3909 7.37445L19.0525 0V3.77445C19.0525 4.89271 19.0525 5.45184 19.2352 5.89289C19.4788 6.48096 19.946 6.94818 20.5341 7.19176C20.9751 7.37445 21.5342 7.37445 22.6525 7.37445H26.3909Z",
+      "fill": "var(--dsw-static-neutral-400)"
+     }
+    ],
+    "viewBox": "0 0 28 28"
+   },
+   {
+    "id": "n199",
+    "t": "icon",
+    "cls": "k-1LKG_titleIcon",
+    "tag": "svg",
+    "attrs": {
+     "aria-hidden": true
+    },
+    "layout": {
+     "flexGrow": 0,
+     "flexShrink": 0,
+     "flexBasis": "auto"
+    },
+    "paths": [
+     {
+      "d": "M2.80078 10.2112C2.80078 9.52802 2.80078 9.18642 2.85314 8.866C2.98648 8.05 3.36942 7.29538 3.94925 6.70595C4.17694 6.4745 4.45264 6.2728 5.00404 5.86939C5.29197 5.65874 5.43594 5.55342 5.58711 5.46632C5.97089 5.24521 6.39638 5.10618 6.83667 5.05803C7.01011 5.03906 7.18849 5.03906 7.54524 5.03906H11.6543C12.4669 5.03906 12.8732 5.03906 13.2599 5.13697C13.3882 5.16945 13.5143 5.20986 13.6375 5.25795C14.0091 5.40294 14.3398 5.63902 15.0012 6.1112L16.2632 7.01224C16.5526 7.21881 16.6972 7.3221 16.8598 7.38553C16.9137 7.40657 16.9689 7.42425 17.025 7.43846C17.1942 7.4813 17.372 7.4813 17.7275 7.4813H19.8008C22.0506 7.4813 23.1755 7.4813 23.9641 8.05425C24.2188 8.23928 24.4428 8.46326 24.6278 8.71794C25.2008 9.50654 25.2008 10.6315 25.2008 12.8813V18.7283C25.2008 20.9781 25.2008 22.1031 24.6278 22.8917C24.4428 23.1463 24.2188 23.3703 23.9641 23.5554C23.1755 24.1283 22.0506 24.1283 19.8008 24.1283H8.20077C5.95094 24.1283 4.82602 24.1283 4.03743 23.5554C3.78274 23.3703 3.55877 23.1463 3.37373 22.8917C2.80078 22.1031 2.80078 20.9781 2.80078 18.7283V10.2112Z",
+      "fill": "currentColor"
+     },
+     {
+      "d": "M6.31445 13.0693H21.6893",
+      "stroke": "currentColor"
+     }
+    ],
+    "viewBox": "0 0 28 28"
+   },
+   {
+    "id": "n207",
+    "t": "icon",
+    "cls": "geFEbW_titleIcon",
+    "tag": "svg",
+    "attrs": {
+     "aria-hidden": "true"
+    },
+    "layout": {
+     "flexGrow": 0,
+     "flexShrink": 0,
+     "flexBasis": "auto"
+    },
+    "paint": {
+     "fg": {
+      "token": "--dsw-alias-label-tertiary"
+     }
+    },
+    "paths": [
+     {
+      "d": "M8 14C11.3137 14 14 11.3137 14 8C14 4.68629 11.3137 2 8 2C4.68629 2 2 4.68629 2 8C2 11.3137 4.68629 14 8 14Z",
+      "stroke": "currentColor"
+     },
+     {
+      "d": "M10.6101 5.39014L8.99014 8.99014L5.39014 10.6101L7.01014 7.01014L10.6101 5.39014Z",
+      "fill": "currentColor"
+     }
+    ],
+    "viewBox": "0 0 16 16"
+   },
+   {
+    "id": "root",
+    "t": "box",
+    "children": [
+     {
+      "id": "n223",
+      "t": "icon",
+      "tag": "svg",
+      "attrs": {
+       "aria-hidden": "true"
+      },
+      "paths": [
+       {
+        "d": "M3 4L7 8L3 12",
+        "stroke": "currentColor"
+       },
+       {
+        "d": "M9 12H13",
+        "stroke": "currentColor"
+       }
+      ],
+      "viewBox": "0 0 16 16"
+     },
+     {
+      "id": "n224",
+      "t": "text",
+      "cls": "ymsBma_title",
+      "tag": "span",
+      "layout": {
+       "minWidth": 0
+      },
+      "paint": {
+       "overflow": "hidden"
+      },
+      "textStyle": {
+       "overflow": "ellipsis",
+       "whiteSpace": "nowrap"
+      }
+     }
+    ]
+   }
+  ],
+  "sidebar.right.tab.document": [
+   {
+    "id": "n173",
+    "t": "box",
+    "cls": "dhJKeW_textDocument",
+    "tag": "div",
+    "attrs": {
+     "data-textpreview-plain": true
+    },
+    "layout": {
+     "minWidth": {
+      "pct": 100
+     },
+     "minHeight": {
+      "pct": 100
+     },
+     "padding": [
+      8,
+      8,
+      8,
+      8
+     ]
+    }
+   },
+   {
+    "id": "n175",
+    "t": "box",
+    "cls": "_0RKuNG_document",
+    "tag": "div",
+    "attrs": {
+     "data-document-markdown": true
+    },
+    "layout": {
+     "minWidth": 0,
+     "padding": [
+      10,
+      12,
+      10,
+      12
+     ]
+    },
+    "textStyle": {
+     "family": "var(--dsw-font,inherit)",
+     "whiteSpace": "normal"
+    },
+    "children": [
+     {
+      "id": "n174",
+      "t": "box",
+      "tag": "div",
+      "attrs": {}
+     }
+    ]
+   },
+   {
+    "id": "root",
+    "t": "box"
+   },
+   {
+    "id": "n182",
+    "t": "text",
+    "cls": "tKrPPq_loading",
+    "tag": "span",
+    "attrs": {
+     "aria-label": "文档渲染中...",
+     "data-document-loading": true
+    },
+    "layout": {
+     "width": {
+      "pct": 100
+     },
+     "height": {
+      "pct": 100
+     },
+     "minHeight": 0,
+     "flexDirection": "column",
+     "justifyContent": "center",
+     "alignItems": "center",
+     "gap": 12,
+     "padding": [
+      24,
+      24,
+      24,
+      24
+     ],
+     "display": "flex"
+    },
+    "paint": {
+     "fg": {
+      "token": "--dsw-alias-label-secondary"
+     }
+    },
+    "textStyle": {
+     "family": "var(--dsw-font,sans-serif)",
+     "size": 14,
+     "align": "center",
+     "whiteSpace": "normal",
+     "lineHeight": {
+      "factor": 1.5
+     }
+    },
+    "children": [
+     {
+      "id": "n179",
+      "t": "icon",
+      "tag": "svg",
+      "attrs": {
+       "data-state": "ongoing",
+       "aria-hidden": "true"
+      },
+      "paint": {
+       "fg": {
+        "token": "--dsw-alias-label-secondary"
+       }
+      },
+      "paths": [
+       {
+        "circle": [
+         "12",
+         "12",
+         "9.5"
+        ]
+       },
+       {
+        "circle": [
+         "12",
+         "12",
+         "9.5"
+        ]
+       }
+      ],
+      "viewBox": "0 0 24 24"
+     },
+     {
+      "id": "n181",
+      "t": "text",
+      "tag": "span",
+      "paint": {
+       "fg": {
+        "token": "--dsw-alias-label-secondary"
+       }
+      },
+      "text": "文档渲染中..."
+     }
+    ]
+   },
+   {
+    "id": "root",
+    "t": "box"
+   }
+  ],
+  "sidebar.right.tab.document.action": {
+   "id": "root",
+   "t": "box"
+  },
+  "sidebar.right.tab.document.office.pdf": {
+   "id": "n189",
+   "t": "text",
+   "cls": "tKrPPq_loading",
+   "tag": "span",
+   "attrs": {
+    "aria-label": "文档渲染中...",
+    "data-document-loading": true
+   },
+   "layout": {
+    "width": {
+     "pct": 100
+    },
+    "height": {
+     "pct": 100
+    },
+    "minHeight": 0,
+    "flexDirection": "column",
+    "justifyContent": "center",
+    "alignItems": "center",
+    "gap": 12,
+    "padding": [
+     24,
+     24,
+     24,
+     24
+    ],
+    "display": "flex"
+   },
+   "paint": {
+    "fg": {
+     "token": "--dsw-alias-label-secondary"
+    }
+   },
+   "textStyle": {
+    "family": "var(--dsw-font,sans-serif)",
+    "size": 14,
+    "align": "center",
+    "whiteSpace": "normal",
+    "lineHeight": {
+     "factor": 1.5
+    }
+   },
+   "children": [
+    {
+     "id": "n186",
+     "t": "icon",
+     "tag": "svg",
+     "attrs": {
+      "data-state": "ongoing",
+      "aria-hidden": "true"
+     },
+     "paint": {
+      "fg": {
+       "token": "--dsw-alias-label-secondary"
+      }
+     },
+     "paths": [
+      {
+       "circle": [
+        "12",
+        "12",
+        "9.5"
+       ]
+      },
+      {
+       "circle": [
+        "12",
+        "12",
+        "9.5"
+       ]
+      }
+     ],
+     "viewBox": "0 0 24 24"
+    },
+    {
+     "id": "n188",
+     "t": "text",
+     "tag": "span",
+     "paint": {
+      "fg": {
+       "token": "--dsw-alias-label-secondary"
+      }
+     },
+     "text": "文档渲染中..."
+    }
+   ]
+  },
+  "rightbar": {
+   "id": "root",
+   "t": "box"
+  },
+  "rightbar.session": {
+   "id": "root",
+   "t": "box"
+  },
+  "sidebar.right.tab.guide.entry": {
+   "id": "n220",
+   "t": "box",
+   "cls": "zjup-W_entry",
+   "tag": "div",
+   "attrs": {},
+   "layout": {
+    "alignItems": "center",
+    "gap": 14,
+    "width": {
+     "pct": 100
+    },
+    "minHeight": 56,
+    "padding": [
+     14,
+     20,
+     14,
+     20
+    ],
+    "display": "flex",
+    "position": "relative"
+   },
+   "paint": {
+    "borderWidth": 0.5,
+    "radius": "var(--dsl-guide-entry-radius)",
+    "bg": {
+     "token": "--dsw-alias-bg-layer-1"
+    },
+    "overflow": "hidden"
+   },
+   "children": [
+    {
+     "id": "n208",
+     "t": "box",
+     "cls": "zjup-W_main",
+     "tag": "button",
+     "attrs": {},
+     "layout": {
+      "width": {
+       "pct": 100
+      },
+      "height": {
+       "pct": 100
+      },
+      "position": "absolute",
+      "inset": [
+       0,
+       0,
+       0,
+       0
+      ]
+     },
+     "paint": {
+      "radius": 0
+     },
+     "on": {
+      "press": "n208:onClick"
+     }
+    },
+    {
+     "id": "n212",
+     "t": "text",
+     "cls": "zjup-W_icon",
+     "tag": "span",
+     "attrs": {
+      "aria-hidden": "true"
+     },
+     "layout": {
+      "width": 26,
+      "height": 26,
+      "flexGrow": 0,
+      "flexShrink": 0,
+      "flexBasis": "auto",
+      "justifyContent": "center",
+      "alignItems": "center",
+      "display": "flex",
+      "position": "relative"
+     },
+     "paint": {
+      "fg": {
+       "token": "--dsw-alias-label-secondary"
+      }
+     },
+     "children": [
+      {
+       "id": "n211",
+       "t": "icon",
+       "tag": "svg",
+       "paint": {
+        "fg": {
+         "token": "--dsw-alias-label-secondary"
+        }
+       },
+       "paths": [
+        {
+         "d": "M10 11L16.606 17.606C16.6841 17.6841 16.6841 17.8107 16.606 17.8888L10 24.4948",
+         "stroke": "#679EFE"
+        },
+        {
+         "d": "M20.1211 24.4946H26.8685",
+         "stroke": "#679EFE"
+        }
+       ],
+       "viewBox": "0 0 36 36"
+      }
+     ]
+    },
+    {
+     "id": "n219",
+     "t": "text",
+     "cls": "zjup-W_text",
+     "tag": "span",
+     "layout": {
+      "flexDirection": "column",
+      "flexGrow": 1,
+      "flexShrink": 1,
+      "flexBasis": 0,
+      "gap": 3,
+      "minWidth": 0,
+      "display": "flex",
+      "position": "relative"
+     },
+     "children": [
+      {
+       "id": "n218",
+       "t": "text",
+       "cls": "zjup-W_titleRow",
+       "tag": "span",
+       "layout": {
+        "alignItems": "center",
+        "gap": 4,
+        "minWidth": 0,
+        "display": "flex"
+       },
+       "children": [
+        {
+         "id": "n213",
+         "t": "text",
+         "cls": "zjup-W_title",
+         "tag": "span",
+         "attrs": {
+          "aria-hidden": "true"
+         },
+         "paint": {
+          "fg": {
+           "token": "--dsw-alias-label-primary"
+          },
+          "overflow": "hidden"
+         },
+         "textStyle": {
+          "whiteSpace": "nowrap",
+          "overflow": "ellipsis",
+          "size": 14,
+          "lineHeight": {
+           "factor": 1.4
+          }
+         }
+        },
+        {
+         "id": "n217",
+         "t": "text",
+         "cls": "zjup-W_menu",
+         "tag": "span",
+         "style": {
+          "anchorName": "--dsh-menu-trigger-_r_k_"
+         },
+         "layout": {
+          "flexGrow": 0,
+          "flexShrink": 0,
+          "flexBasis": "auto",
+          "display": "flex"
+         },
+         "paint": {
+          "unsupported": [
+           "anchor-name"
+          ]
+         },
+         "children": [
+          {
+           "id": "n216",
+           "t": "box",
+           "cls": "zjup-W_trigger",
+           "tag": "button",
+           "attrs": {
+            "aria-label": "选择 Shell",
+            "aria-haspopup": "menu",
+            "aria-expanded": false
+           },
+           "layout": {
+            "flexGrow": 0,
+            "flexShrink": 0,
+            "flexBasis": "auto",
+            "width": 20,
+            "height": 20,
+            "padding": [
+             0,
+             0,
+             0,
+             0
+            ]
+           },
+           "paint": {
+            "radius": 4
+           },
+           "on": {
+            "press": "n216:onClick"
+           },
+           "children": [
+            {
+             "id": "n215",
+             "t": "icon",
+             "tag": "svg",
+             "attrs": {
+              "data-icon": "dsw-icon-chevron-down-outline-regular",
+              "aria-hidden": "true"
+             },
+             "layout": {
+              "width": 14,
+              "height": 14
+             },
+             "paint": {
+              "fg": {
+               "token": "--dsw-alias-label-tertiary"
+              }
+             },
+             "paths": []
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "source": {
+  "packages": [
+   "dsh-client-ui-entry-customization",
+   "dsh-client-ui-open-in-app",
+   "dsh-client-ui-plan",
+   "dsh-client-ui-schedule",
+   "dsh-client-ui-sidebar-browser",
+   "dsh-client-ui-sidebar-documentpreview",
+   "dsh-client-ui-sidebar-files",
+   "dsh-client-ui-sidebar-right",
+   "dsh-client-ui-sidebar-terminal",
+   "dsh-client-ui-subagent"
+  ],
+  "webview": "off"
+ }
+}

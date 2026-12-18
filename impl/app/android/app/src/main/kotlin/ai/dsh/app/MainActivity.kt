@@ -4,16 +4,37 @@ import ai.dsh.harness.HarnessService
 import ai.dsh.harness.HarnessStatus
 import ai.dsh.harness.LlmConfig
 import ai.dsh.harness.RuntimeUnpacker
+import ai.dsh.harness.icu.IcuData
+import ai.dsh.harness.phone.PhoneAppLauncher
+import ai.dsh.harness.phone.PhoneSettings
+import ai.dsh.harness.phone.ScreenCaptureException
+import ai.dsh.harness.phone.ScreenCaptureManager
+import ai.dsh.harness.shell.ShellChannelRegistry
+import ai.dsh.harness.shell.ShellUnavailableException
+import ai.dsh.harness.virtual.VirtualScreen
+import ai.dsh.harness.virtual.VirtualScreenException
+import ai.dsh.harness.virtual.VirtualScreenManager
+import ai.dsh.harness.workspace.TreePaths
 import android.Manifest
+import android.app.Activity
+import android.app.NotificationManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.os.storage.StorageManager
+import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.provider.Settings
 import android.util.Log
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -21,11 +42,17 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 /**
@@ -37,6 +64,18 @@ import org.json.JSONObject
  */
 class MainActivity : FlutterActivity() {
 
+    /**
+     * 宿主通道的实例。
+     *
+     * 只有一件事需要「通道 ↔ Activity」双向引用：目录选择器的回包走
+     * `onActivityResult`（Activity 方法），而发起方是通道里的一个方法。其余通道
+     * 方法都是「调用 → 立刻/异步回包」，不需要这条回路。
+     *
+     * 不存 `WeakReference`：它由本 Activity 持有、生命周期同 Activity，且
+     * [onDestroy] 里会置空 —— 强度等同于普通字段，没有泄漏路径。
+     */
+    private var hostChannel: HostChannel? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // 最近任务卡片的标题（FlutterActivity 自己不会设）。`super.onCreate` 会加载
@@ -44,12 +83,100 @@ class MainActivity : FlutterActivity() {
         // 再设一次，见 TaskLabel.kt 的注释。
         applyTaskLabel()
         requestNotificationPermission()
+        instance = WeakReference(this)
+    }
+
+    override fun onDestroy() {
+        // 不持有 Activity：通道只在用户点按钮的那一瞬间需要它，其余时间必须是可回收的。
+        if (instance?.get() === this) instance = null
+        hostChannel = null
+        super.onDestroy()
+    }
+
+    /**
+     * 目录选择器的回包。
+     *
+     * **只认自己那个请求码**，其余原样交给 `super`：`FlutterActivity` 的同名方法
+     * 负责把结果转发给各个插件（`ActivityPluginBinding`），吞掉别的码会让插件
+     * 侧（Shizuku、录屏…）拿不到自己的回调。
+     *
+     * 用 `onActivityResult` 而不是 `ActivityResultRegistry`：这个模块没有
+     * androidx.activity 依赖（与 [requestNotificationPermission] 同一个理由），
+     * 为一个目录选择引一个库不划算。
+     */
+    @Deprecated("FlutterActivity 仍然用 onActivityResult 与插件通信，见上面的说明")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == DIRECTORY_PICK_REQUEST) {
+            hostChannel?.onDirectoryPicked(resultCode, data)
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    /**
+     * 返回键的第一站。
+     *
+     * 网页里的"上一页"和应用里的"上一个页面"是两件事：用户在网页里点了几层链接
+     * 再按返回，想要的是回到网页的上一页，而不是把整个插件面板关掉。所以先问
+     * [DshWebViewRegistry]：**有活着的 WebView 且它能后退**就把这次返回交给它。
+     *
+     * 交给它的**不是**一次 `webView.goBack()`（0.1.42 改）。导航历史的真相在插件
+     * 那一侧（`BrowserNavigation.entries/index`），原生替它退一步会让插件把回退
+     * 记成一次新导航 —— `[A,B]` 按一次返回变成 `[A,B,A]`。现在的顺序是插件先退
+     * （它改 index、重建 iframe），再由新 IR 驱动 WebView 真的退一步；只有**没有
+     * 插件控制器**时才退回原生 goBack。整条链路的说明见 `DshWebViewRegistry`。
+     *
+     * 结论可能是异步的（要等插件回包），此时这次返回已经被吞掉；只有"这块视图
+     * 退不动"（[DshWebViewRegistry.BackRoute.PASS_THROUGH]）才补一次
+     * [dispatchDefaultBack] —— 那才是把按键交回 Flutter 的时机。
+     *
+     * 插件关着时登记表是空的（`t:'webview'` 节点根本不存在 → 一个 PlatformView
+     * 都没创建过），这里恒等于 `super.onBackPressed()` —— 返回行为与从前一致。
+     *
+     * 覆盖 `onBackPressed` 而不是用 `OnBackPressedDispatcher`：这个模块没有
+     * androidx.activity 依赖（与 requestNotificationPermission 同一个理由），
+     * FlutterActivity 继承自 Activity，`dispatchKeyEvent` 最终会走到这里。
+     */
+    override fun onBackPressed() {
+        val handled = DshWebViewRegistry.handleBack { route ->
+            if (route == DshWebViewRegistry.BackRoute.PASS_THROUGH) dispatchDefaultBack()
+        }
+        if (!handled) dispatchDefaultBack()
+    }
+
+    /**
+     * 把返回交回 Flutter 的路由栈。
+     *
+     * 单独一个方法而不是把 `super.onBackPressed()` 写在 lambda 里：lambda 里的
+     * `super` 调用在 Kotlin 里是编译错误（"Super calls are not allowed"），而
+     * `onBackPressed` 是 Activity 唯一能表达"再往上没有拦截"的入口。
+     *
+     * `isFinishing` / `isDestroyed` 两道闸：异步回包可能在用户已经离开这个 Activity
+     * 之后才到（按返回、面板关了、Activity 正在销毁），那时再 pop 一次会炸在
+     * 一个已经不存在的 FragmentManager 上。
+     */
+    private fun dispatchDefaultBack() {
+        if (isFinishing || isDestroyed) return
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        val channel = HostChannel(this)
+        hostChannel = channel
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
-            .setMethodCallHandler(HostChannel(this))
+            .setMethodCallHandler(channel)
+        // 虚拟屏预览：原生 View 自己按帧重绘，画面数据不过 MethodChannel。
+        // 注册必须发生在 Dart 侧第一次构建 AndroidView 之前，所以放在这里
+        // （configureFlutterEngine 在首帧之前执行）。
+        flutterEngine.platformViewsController.registry
+            .registerViewFactory(VIRTUAL_VIEW_TYPE, VirtualScreenViewFactory())
+        // 网页视图（内置插件，默认关闭）。注册这个工厂**不**创建任何 WebView：
+        // 只有 IR 里出现 `t:'webview'` 节点、Dart 侧真的构建 AndroidView 时，
+        // DshWebViewFactory.create 才会被调用。插件关着 → 没有节点 → 一次都不建。
+        flutterEngine.platformViewsController.registry
+            .registerViewFactory(WEBVIEW_VIEW_TYPE, DshWebViewFactory(flutterEngine.dartExecutor.binaryMessenger))
     }
 
     /**
@@ -70,12 +197,77 @@ class MainActivity : FlutterActivity() {
         ) {
             return
         }
+        // 首启权限引导还没走过时**不**在这里弹：引导页有专门一行「通知」，带一句
+        // 「为什么需要」，用户点「去授权」才弹。两处都弹的话，用户在还没看到任何
+        // 解释的时候先被问一次，答完又在引导页里面对同一件事。
+        if (pendingPermissionOnboarding()) return
         requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_REQUEST)
+    }
+
+    /**
+     * `filesDir/settings.json` 里没有 `onboarding.permissionsDone=true` = 引导还没走。
+     *
+     * 读不出来（文件缺失 / 半截 JSON / 字段是别的类型）一律按**走过**处理：
+     * 老用户升级上来不该因为一个读不出来的文件，失去这次（0.1.24 之前就有的）
+     * 启动请求。文件根本不存在才算首装。
+     */
+    private fun pendingPermissionOnboarding(): Boolean {
+        val file = File(filesDir, "settings.json")
+        if (!file.exists()) return true
+        return try {
+            !JSONObject(file.readText()).optBoolean("onboarding.permissionsDone", false)
+        } catch (e: Exception) {
+            false
+        }
     }
 
     companion object {
         const val CHANNEL = "ai.dsh/host"
-        private const val NOTIFICATION_REQUEST = 1001
+
+        /** `requestPermissions` 的请求码。公开给 HostChannel 用（首启引导也会请求一次）。 */
+        const val NOTIFICATION_REQUEST = 1001
+
+        /**
+         * Shizuku 授权请求码。
+         *
+         * 这个码**不会**回到 `onRequestPermissionsResult` —— Shizuku 13 起授权结果只
+         * 从 `Shizuku.addRequestPermissionResultListener` 来（见 ShellChannelRegistry）。
+         * 留着码只是为了在两处日志里能对上号。
+         */
+        const val SHIZUKU_REQUEST = 1002
+
+        /**
+         * 目录选择器（`pickDirectory`）的请求码。
+         *
+         * 与上面两个不冲突即可，但**不要**和插件自己用的码撞车：`onActivityResult`
+         * 只拦这一个码，其余原样转发给插件。
+         */
+        const val DIRECTORY_PICK_REQUEST = 1003
+
+        /** PlatformView 的 viewType，与 Dart 侧 `AndroidView(viewType: ...)` 必须一致。 */
+        const val VIRTUAL_VIEW_TYPE = "ai.dsh/virtual_screen"
+
+        /**
+         * 网页视图的 viewType（`@dsh-android/webview` 插件打开时才会被构建）。
+         *
+         * 名字与 Dart 侧 `RendererKeys.webviewViewType` 逐字一致。注册恒在
+         * （`configureFlutterEngine` 里一次），但**实例化**只在 IR 出现
+         * `t:'webview'` 节点时发生 —— 注册一个工厂不等于创建 WebView。
+         */
+        const val WEBVIEW_VIEW_TYPE = "ai.dsh/webview"
+
+        /**
+         * 当前 Activity 的弱引用。
+         *
+         * 首启引导页要在用户点「去授权」时发 `requestPermissions` —— 那是 Activity
+         * 的方法，而 `HostChannel` 只拿到 Context（可能是 Application）。用弱引用而
+         * 不是强引用/静态字段：持有强引用会让 Activity 在旋转屏幕后泄漏。
+         * 取不到（进程里没有前台 Activity）时通道回可读错误，不静默。
+         */
+        @Volatile
+        private var instance: WeakReference<MainActivity>? = null
+
+        fun current(): MainActivity? = instance?.get()
     }
 }
 
@@ -89,6 +281,16 @@ class HostChannel(private val context: Context) : MethodChannel.MethodCallHandle
     private val io = Executors.newSingleThreadExecutor { r ->
         Thread(r, "host-channel").apply { isDaemon = true }
     }
+
+    /**
+     * 虚拟屏相关方法的协程作用域。
+     *
+     * 这些方法里有 shell 命令、SPAKE2 配对、display 创建 —— 都是几百毫秒到几秒的
+     * 阻塞操作，放主线程会 ANR。用 `Dispatchers.Main.immediate` 作为默认上下文是为了
+     * 让 `result.success()` 天然在主线程（MethodChannel 要求），阻塞部分由各个
+     * suspend 函数自己切到 IO（见 ShellChannel.exec / VirtualScreenManager.open）。
+     */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val filesDir: File get() = context.filesDir
     private val socket get() = File(filesDir, "harness.sock")
@@ -125,6 +327,19 @@ class HostChannel(private val context: Context) : MethodChannel.MethodCallHandle
 
         /** 给用户看的目录名。中文系统里 Download 显示成「下载」。 */
         private const val DOWNLOAD_DISPLAY = "下载/DSH Android"
+
+        /** 虚拟屏截图的落点：相册里的「图片/DSH Android」。 */
+        private val PICTURES_SUBDIR = "${Environment.DIRECTORY_PICTURES}/DSH Android"
+
+        private const val PICTURES_DISPLAY = "图片/DSH Android"
+
+        /**
+         * 等用户点 Shizuku 授权框的上限。
+         *
+         * 60 秒：用户可能要去别的应用里点（Shizuku 的确认是系统弹窗，一般几秒），
+         * 给足时间但不无限等 —— 无限等的结果是页面永远转圈，用户只能杀进程。
+         */
+        private const val SHIZUKU_WAIT_MS = 60_000L
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -199,6 +414,64 @@ class HostChannel(private val context: Context) : MethodChannel.MethodCallHandle
             // 阻塞等待 —— 这里读的是几十字节，代价可忽略。
             "status" -> result.success(readStatus())
 
+            // 设备时区。`java.util.TimeZone.getDefault().id` 在 Android 上就是
+            // `Asia/Shanghai` 这种 IANA Area/Location —— Dart 侧的
+            // `DateTime.timeZoneName` 只给缩写（`CST`），而 `schedule/create` 的
+            // `time_zone` 只认 IANA 名或 `UTC`，拿缩写去猜会静默错投。
+            //
+            // `offsetSeconds` 是**此刻**的偏移（含夏令时），只用于展示；参数侧
+            // 只认 `id`。两个值都从同一个 TimeZone 实例取，不各查一次 ——
+            // 跨零点前后各查一次会拿到不同时刻的偏移。
+            "timezone" -> {
+                val zone = TimeZone.getDefault()
+                result.success(
+                    mapOf(
+                        "id" to zone.id,
+                        "offsetSeconds" to zone.getOffset(System.currentTimeMillis()) / 1000,
+                    )
+                )
+            }
+
+            // ── 剪贴板（插件 `ctx.clipboard` 的落点）─────────────────────────
+            // 只做纯文本。图片/HTML 的 ClipData 需要额外的权限与用户手势，而
+            // 插件侧 99% 的复制是"复制这一段文本"。上限（64 KB）在 Node 侧，
+            // Dart 侧为了一帧不超 4 MB 还会再截到 512 KB —— 这里不再重复截，
+            // 免得三处阈值互相打架。
+            //
+            // 为什么必须在主线程：ClipboardManager 是系统服务，跨线程调用不会抛，
+            // 但可能读到上一份 ClipData（真机上出现过，表现为"粘贴到的是老内容"）。
+            "clipboardGet" -> {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                if (cm == null) {
+                    result.error("no-clipboard", "ClipboardManager unavailable", null)
+                    return
+                }
+                // Android 10+ 只在应用有焦点时可读；读不到就是空串（真·空剪贴板
+                // 也是这个值），而不是错误 —— 插件把空串当"没有内容"是正确语义。
+                val clip = try { cm.primaryClip } catch (e: Exception) { null }
+                val text = if (clip == null || clip.itemCount == 0) {
+                    ""
+                } else {
+                    clip.getItemAt(0)?.coerceToText(context)?.toString() ?: ""
+                }
+                result.success(text)
+            }
+
+            "clipboardSet" -> {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                if (cm == null) {
+                    result.error("no-clipboard", "ClipboardManager unavailable", null)
+                    return
+                }
+                val text = call.argument<String>("text") ?: ""
+                try {
+                    cm.setPrimaryClip(ClipData.newPlainText("DSH", text))
+                    result.success(true)
+                } catch (e: Exception) {
+                    result.error("clipboard-set", e.message ?: "setPrimaryClip failed", null)
+                }
+            }
+
             // 轻量、**不阻塞**的一次性读取：握手被拒之后 Dart 会再问一次，看
             // 运行时有没有重新发布 token（每个 node 进程的 token 都是新生成的）。
             // 刻意不复用 "awaitReady"：那个会一直等到就绪或超时，用在这里等于
@@ -272,8 +545,889 @@ class HostChannel(private val context: Context) : MethodChannel.MethodCallHandle
                 }
             }
 
+            // ── 手机操控 ───────────────────────────────────────────────────
+            //
+            // 三个方法都只是「转发 + 类型收窄」：真值在 filesDir/phone-settings.json，
+            // 由原生侧的 PhoneSettings 读；Dart 侧只负责显示与写回。跨进程读系统
+            // 状态（无障碍是否开启）也只能在原生侧做 —— Dart 没有 AccessibilityManager。
+            "phoneStatus" -> result.success(PhoneSettings.status(context))
+
+            // 局部更新：只改传进来的字段（Dart 侧不传 = 不变）。
+            //
+            // 校验放在 PhoneSettings.update 里，非法枚举值抛 IllegalArgumentException
+            // —— 设置页据此显示「保存失败」，而不是默默落回默认值让用户以为生效了。
+            "phoneSettings" -> {
+                try {
+                    val enabled = call.argument<Boolean>("enabled")
+                    val confirm = call.argument<String>("confirm")
+                    val screenshotMode = call.argument<String>("screenshotMode")
+                    val overlay = call.argument<Boolean>("overlay")
+                    val protectedApps = call.argument<List<*>>("protectedApps")
+                        ?.filterIsInstance<String>()
+                    PhoneSettings.update(
+                        context,
+                        enabled = enabled,
+                        confirm = confirm,
+                        screenshotMode = screenshotMode,
+                        overlay = overlay,
+                        protectedApps = protectedApps,
+                    )
+                    result.success(PhoneSettings.status(context))
+                } catch (e: IllegalArgumentException) {
+                    result.error("phone-settings", e.message ?: "设置值无效", null)
+                } catch (e: Exception) {
+                    result.error("phone-settings", "写入手机操控设置失败：${e.message}", null)
+                }
+            }
+
+            // 「去开启」：系统无障碍设置页。必须由原生跳转 —— Flutter 侧没有 Intent。
+            //
+            // 回退顺序是 **无障碍页 → 应用详情页 → 报错**。少数 ROM（定制过的
+            // HarmonyOS / 部分国产 ROM）没有 `ACTION_ACCESSIBILITY_SETTINGS` 的
+            // Activity，直接抛 ActivityNotFoundException；应用详情页几乎都存在，
+            // 用户在那一页还能自己找到「无障碍」。两条都没有才回可读错误 ——
+            // 「点了没反应」是这一页最不能接受的结果。
+            "openAccessibilitySettings" -> {
+                val sent = startFirstAvailable(
+                    Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
+                    appDetailsIntent(),
+                )
+                if (sent) {
+                    result.success(true)
+                } else {
+                    result.error(
+                        "phone-settings",
+                        "这台设备既没有系统无障碍设置页，也打不开应用详情页；请到「系统设置 → 无障碍」里手动为 DSH 打开「手机助手」",
+                        null,
+                    )
+                }
+            }
+
+            // 「中文输入」那一行的跳转：系统输入法设置页。
+            //
+            // 用户要做的动作是「启用 DSH 输入法」—— 那一页是唯一能勾选它的地方。
+            // 回退顺序与无障碍那一条一致：目标页 → 应用详情页 → 可读错误。少数 ROM
+            // （定制 HarmonyOS）没有这个 Activity，那时至少给出应用详情页。
+            "openImeSettings" -> {
+                val sent = startFirstAvailable(
+                    Intent(Settings.ACTION_INPUT_METHOD_SETTINGS),
+                    appDetailsIntent(),
+                )
+                if (sent) {
+                    result.success(true)
+                } else {
+                    result.error(
+                        "phone-ime",
+                        "打不开系统输入法设置页，也打不开应用详情页；请到「系统设置 → 系统 → 语言和输入法」里手动启用「DSH 输入法」",
+                        null,
+                    )
+                }
+            }
+
+            // 「授予悬浮窗权限」：系统设置里的「显示在其他应用上层」。
+            //
+            // 必须带 package: URI —— 不带的话用户会被丢到一长串应用列表里自己找。
+            // 注意这个 Intent 只是**跳转**：真正的结果是用户操作后 `canDrawOverlays`
+            // 变了，页面在 `resumed` 时重新读一次状态（不是在这里假装成功）。
+            "openOverlaySettings" -> {
+                val sent = startFirstAvailable(
+                    Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:${context.packageName}"),
+                    ),
+                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION),
+                    appDetailsIntent(),
+                )
+                if (sent) {
+                    result.success(true)
+                } else {
+                    result.error(
+                        "phone-overlay",
+                        "打不开悬浮窗权限设置页；请到「系统设置 → 应用 → DSH Android → 显示在其他应用上层」手动打开",
+                        null,
+                    )
+                }
+            }
+
+            // 通知被拒绝过一次之后系统不再弹窗，只能跳到本应用的通知设置。
+            "openNotificationSettings" -> {
+                val sent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startFirstAvailable(
+                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName),
+                        appDetailsIntent(),
+                    )
+                } else {
+                    startFirstAvailable(appDetailsIntent())
+                }
+                if (sent) {
+                    result.success(true)
+                } else {
+                    result.error("phone-settings", "打不开通知设置，也打不开应用详情页", null)
+                }
+            }
+
+            // 用**系统浏览器**打开一条外链。DeepSeek 账号登录唯一的网页出口。
+            //
+            // 为什么不是 WebView：账号密码必须由用户的浏览器自己收，本进程一旦
+            // 能把页面渲染出来，也就等于能读到用户输入 —— 「密码不经过 App」这句
+            // 话就不成立了。`ACTION_VIEW` 把这件事交给浏览器，App 只拿到回调。
+            //
+            // 白名单只有 http/https：`file:` / `javascript:` / `intent:` 这类
+            // scheme 会让一个远端可控的字符串变成任意本地动作（读文件、拉起别的
+            // Activity），而这里的 URL 全部来自账号平台。
+            "openUrl" -> {
+                val raw = call.argument<String>("url")?.trim().orEmpty()
+                val uri = try {
+                    if (raw.isEmpty()) null else Uri.parse(raw)
+                } catch (e: Exception) {
+                    Log.w("HostChannel", "openUrl: cannot parse url", e)
+                    null
+                }
+                val scheme = uri?.scheme?.lowercase(Locale.ROOT)
+                if (uri == null || (scheme != "http" && scheme != "https") || uri.host.isNullOrBlank()) {
+                    result.error("open-url", "只能打开 http/https 链接", null)
+                    return
+                }
+                try {
+                    // 与 startFirstAvailable 一样带 NEW_TASK：context 现在是
+                    // Activity，但通道被复用到非 Activity 场景时这条 flag 是必需的。
+                    context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    result.success(true)
+                } catch (e: android.content.ActivityNotFoundException) {
+                    // 极少数精简 ROM 没有浏览器。回可读原因，UI 会显示出来。
+                    result.error("open-url", "这台设备没有能打开网页的浏览器", null)
+                } catch (e: Exception) {
+                    result.error("open-url", "打开链接失败：${e.message ?: e.javaClass.simpleName}", null)
+                }
+            }
+
+            // 受保护名单整体写入。语义是**覆盖**而不是追加：页面拿到的是一份
+            // 可增删的列表，每次保存都把完整名单发回来 —— 追加式接口会让「移除」
+            // 变成一次协议变更，而这只是一个设置项。
+            //
+            // 空名单直接拒绝：名单是安全边界，清空它的唯一效果是让所有应用都可被
+            // 操作，而用户点「移除」时想删的是某一个包，不是「一个都不保护」。
+            "phoneProtectedSet" -> {
+                val packages = call.argument<List<*>>("packages")?.filterIsInstance<String>() ?: emptyList()
+                if (packages.none { it.contains('.') }) {
+                    result.error(
+                        "phone-protected-empty",
+                        "受保护名单不能为空：至少保留一个应用（系统设置、安装器与支付类默认在内）",
+                        null,
+                    )
+                } else {
+                    try {
+                        PhoneSettings.update(context, protectedApps = packages)
+                        result.success(PhoneSettings.status(context))
+                    } catch (e: IllegalArgumentException) {
+                        result.error("phone-protected", e.message ?: "名单无效", null)
+                    } catch (e: Exception) {
+                        result.error("phone-protected", "写入受保护名单失败：${e.message}", null)
+                    }
+                }
+            }
+
+            // ── 录屏授权（截图方式 projection-*）──────────────────────────
+            //
+            // 三个方法都只碰「保持授权」这条会话链路；`projection-each` 不需要
+            // 页面上有按钮 —— 它每次截图自己弹框。状态里 `active` 是进程内真值，
+            // 页面据此显示「已授权 / 未授权」并切换按钮，而不是自己记一个猜的值。
+            "screenCaptureStatus" -> result.success(screenCaptureStatus())
+
+            // 点「立即授权」：起透明 Activity 弹系统框 → 前台服务 → projection，
+            // 全程可能几十秒（用户在别的应用里点同意），所以放在 io 线程，
+            // 结果回主线程。主线程等会 ANR。
+            "screenCaptureStart" -> io.execute {
+                try {
+                    ScreenCaptureManager.startSession(context)
+                    main.post { result.success(screenCaptureStatus()) }
+                } catch (e: ScreenCaptureException) {
+                    main.post { result.error(e.code, e.message, null) }
+                } catch (e: Exception) {
+                    main.post {
+                        result.error(
+                            "projection-failed",
+                            "开启录屏授权失败：${e.javaClass.simpleName}: ${e.message}",
+                            null,
+                        )
+                    }
+                }
+            }
+
+            "screenCaptureStop" -> {
+                ScreenCaptureManager.stopSession()
+                result.success(screenCaptureStatus())
+            }
+
+            // ── 虚拟屏（需要 shell 通道） ────────────────────────────────────
+            //
+            // 这一组方法的存在前提是「纯无障碍做不到」—— 那是平台限制，不是本轮偷懒：
+            // 把第三方应用启动到副屏、向副屏注入输入都只能走 shell（见 ShellChannel）。
+            // 所以第一个方法是 shellStatus：没有通道时页面显示两条配置引导，而不是
+            // 一排点了没反应的按钮。
+
+            "shellStatus" -> result.success(ShellChannelRegistry.status(context))
+
+            // 授权：先发请求，再等结果（最多 60s）。返回的是**等待之后**的状态，
+            // UI 不需要自己轮询，也不会出现「点了同意但仍显示未授权」。
+            "shizukuRequest" -> scope.launch {
+                val channel = ShellChannelRegistry.shizuku(context)
+                if (!channel.requestPermission(MainActivity.SHIZUKU_REQUEST)) {
+                    val snapshot = ShellChannelRegistry.status(context).toMutableMap()
+                    snapshot["error"] = "没有检测到 Shizuku 服务：先安装并启动 Shizuku（可用无线调试启动它）"
+                    result.success(snapshot)
+                    return@launch
+                }
+                ShellChannelRegistry.awaitShizukuPermission(context, SHIZUKU_WAIT_MS)
+                ShellChannelRegistry.notifyChanged(context)
+                result.success(ShellChannelRegistry.status(context))
+            }
+
+            // 无线调试配对。两步（配对 → 连接）都在原生侧做完才回，中间失败会带
+            // 上「是哪一步失败」—— 配对端口与连接端口不同，用户最容易填错的就是它。
+            "adbPair" -> {
+                val code = call.argument<String>("code") ?: ""
+                val pairPort = call.argument<Int>("pairPort") ?: 0
+                val connectPort = call.argument<Int>("connectPort") ?: 0
+                scope.launch {
+                    try {
+                        ShellChannelRegistry.adb(context).pair(pairPort, connectPort, code)
+                        ShellChannelRegistry.notifyChanged(context)
+                        result.success(ShellChannelRegistry.status(context))
+                    } catch (e: VirtualScreenException) {
+                        result.error(e.code, e.message, null)
+                    } catch (e: ShellUnavailableException) {
+                        result.error(e.code, e.message, null)
+                    } catch (e: IllegalArgumentException) {
+                        result.error("adb-pair", e.message ?: "配对参数不合法", null)
+                    } catch (e: Exception) {
+                        result.error("adb-pair", e.message ?: e.javaClass.simpleName, null)
+                    }
+                }
+            }
+
+            // 断开并清空配对状态。换端口 / 关掉无线调试后重来用的。
+            "adbReset" -> scope.launch {
+                ShellChannelRegistry.adb(context).reset()
+                ShellChannelRegistry.notifyChanged(context)
+                result.success(ShellChannelRegistry.status(context))
+            }
+
+            // 应用选择器的数据源。与 phone_apps 工具同一个来源，受保护应用不会出现。
+            "phoneApps" -> result.success(appsForPicker())
+
+            // 打开小窗。返回真实的 display 信息（含走通的路径），页面据此显示
+            // 「public / private」—— 私有屏可能只有黑帧，用户得知道这一点。
+            "virtualOpen" -> {
+                val identifier = call.argument<String>("app") ?: ""
+                val width = call.argument<Int>("width") ?: VirtualScreenManager.DEFAULT_WIDTH
+                val height = call.argument<Int>("height") ?: VirtualScreenManager.DEFAULT_HEIGHT
+                val dpi = call.argument<Int>("dpi") ?: VirtualScreenManager.DEFAULT_DPI
+                scope.launch {
+                    try {
+                        val pkg = PhoneAppLauncher.resolve(context, identifier)
+                            ?: throw VirtualScreenException(
+                                "phone-app-not-found",
+                                "找不到可启动的应用「$identifier」：先在列表里选一个（受保护应用不会出现在列表里）",
+                            )
+                        VirtualScreenManager.open(context, pkg, width, height, dpi)
+                        result.success(screenInfo())
+                    } catch (e: VirtualScreenException) {
+                        result.error(e.code, e.message, null)
+                    } catch (e: Exception) {
+                        result.error("virtual-open", e.message ?: e.javaClass.simpleName, null)
+                    }
+                }
+            }
+
+            "virtualClose" -> {
+                VirtualScreenManager.close()
+                result.success(true)
+            }
+
+            // 当前小窗状态。`hasFrame=false` 是重要信息：应用起来了但还没画第一帧，
+            // 或者私有屏根本没有内容 —— 用户据此判断「等一等」还是「换 Shizuku」。
+            "virtualStatus" -> result.success(
+                VirtualScreenManager.current()?.let { screenInfo() }
+                    ?: mapOf("open" to false),
+            )
+
+            "virtualTap" -> scope.launch {
+                try {
+                    val x = requireFloat(call, "x")
+                    val y = requireFloat(call, "y")
+                    requireScreen().tap(x, y)
+                    result.success(mapOf("x" to x.toInt(), "y" to y.toInt()))
+                } catch (e: VirtualScreenException) {
+                    result.error(e.code, e.message, null)
+                }
+            }
+
+            "virtualSwipe" -> scope.launch {
+                try {
+                    val screen = requireScreen()
+                    val x1 = requireFloat(call, "x1")
+                    val y1 = requireFloat(call, "y1")
+                    val x2 = requireFloat(call, "x2")
+                    val y2 = requireFloat(call, "y2")
+                    val duration = call.argument<Int>("durationMs") ?: 300
+                    screen.swipe(x1, y1, x2, y2, duration)
+                    result.success(mapOf("durationMs" to duration))
+                } catch (e: VirtualScreenException) {
+                    result.error(e.code, e.message, null)
+                }
+            }
+
+            // 小窗里由**用户自己**输入文本。与工具侧走同一套判断：
+            // ASCII 走 `input --display`；中文/引号类交给内置的 DSH 输入法提交
+            // （`input text` 的 KeyCharacterMap 送不进中文）。
+            // 这一条以前是「中文一律拒绝」，现在与 phone_text / virtual_text 对齐。
+            "virtualText" -> scope.launch {
+                val text = call.argument<String>("text") ?: ""
+                try {
+                    if (text.isEmpty()) {
+                        result.error("virtual-bad-args", "text 不能为空", null)
+                        return@launch
+                    }
+                    if (VirtualScreen.isShellSafe(text)) {
+                        requireScreen().text(text)
+                    } else {
+                        ai.dsh.harness.phone.PhoneIme.commit(context, text)
+                    }
+                    result.success(true)
+                } catch (e: VirtualScreenException) {
+                    result.error(e.code, e.message, null)
+                } catch (e: ai.dsh.harness.phone.PhoneImeException) {
+                    // ime-unavailable / ime-commit-timeout 原样回给 UI：小窗页面要把
+                    // 「去启用 DSH 输入法」或「先点一下输入框」显示出来。
+                    result.error(e.code, e.message, null)
+                } catch (e: ai.dsh.harness.shell.ShellUnavailableException) {
+                    result.error(e.code, e.message, null)
+                }
+            }
+
+            "virtualKey" -> scope.launch {
+                try {
+                    requireScreen().key(call.argument<String>("key") ?: "")
+                    result.success(true)
+                } catch (e: VirtualScreenException) {
+                    result.error(e.code, e.message, null)
+                }
+            }
+
+            // 截图：把最近一帧（颜色已校正）写进「图片」。这是**小窗自己的**画面，
+            // 不是整块屏幕 —— 与 phone_screenshot 的区别要在这里说清楚。
+            "virtualScreenshot" -> scope.launch {
+                val screen = VirtualScreenManager.current()
+                if (screen == null) {
+                    result.error("virtual-not-open", "还没有打开小窗，没有可截取的画面", null)
+                    return@launch
+                }
+                val png = screen.capturePng()
+                if (png == null) {
+                    result.error("virtual-no-frame", "小窗还没有画出第一帧，等一会儿再截", null)
+                    return@launch
+                }
+                try {
+                    val name = "dsh-virtual-${SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())}.png"
+                    val saved = savePngFile(png, name)
+                    result.success(
+                        mapOf(
+                            "path" to saved,
+                            "bytes" to png.size,
+                            "width" to screen.width,
+                            "height" to screen.height,
+                        ),
+                    )
+                } catch (e: Exception) {
+                    result.error("virtual-screenshot", e.message ?: e.javaClass.simpleName, null)
+                }
+            }
+
+            // ── 首启权限引导 ───────────────────────────────────────────────
+            //
+            // 一次读完三项。三项都必须**现查**：无障碍是系统服务的状态、通知是用户
+            // 可能刚在别的页面改过的开关、电池优化是每个应用一条的白名单。缓存任何
+            // 一项，用户从系统页回来看到的都是旧值。
+            "permissionStatus" -> result.success(
+                mapOf(
+                    "supported" to true,
+                    // 只用于分支（33+ 请求运行时权限 / 28-32 跳设置页），不显示。
+                    "sdkInt" to Build.VERSION.SDK_INT,
+                    "notification" to notificationsEnabled(),
+                    "a11y" to PhoneSettings.isAccessibilityEnabled(context),
+                    "batteryUnrestricted" to batteryUnrestricted(),
+                )
+            )
+
+            // API 33+ 的运行时权限请求。只能由 Activity 发（`requestPermissions`
+            // 是 Activity 的方法），所以这里要拿 [MainActivity.current]。
+            //
+            // 结果是**不等**的：系统授权框是异步的，用户在框里点完，Activity 会
+            // resume，Dart 侧靠 `didChangeAppLifecycleState` 重查状态。这里回
+            // 「请求已经发出去了」，不回「用户授没授权」—— 后者这个时刻还不存在。
+            "requestNotificationPermission" -> {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                    // 28-32 没有这个运行时权限，调用方应该走 openNotificationSettings。
+                    result.success(false)
+                } else {
+                    val activity = MainActivity.current()
+                    if (activity == null) {
+                        result.error("permission", "应用不在前台，无法弹系统授权框；请回到应用后重试", null)
+                    } else if (activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+                        PackageManager.PERMISSION_GRANTED
+                    ) {
+                        result.success(true)
+                    } else {
+                        activity.requestPermissions(
+                            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                            MainActivity.NOTIFICATION_REQUEST,
+                        )
+                        result.success(true)
+                    }
+                }
+            }
+
+            // 电池优化白名单。`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` 会直接
+            // 弹一个系统确认框（需要清单里的 REQUEST_IGNORE_BATTERY_OPTIMIZATIONS）；
+            // 少数 ROM 只提供列表页，再退就退到应用详情页。
+            "openBatteryOptimizationSettings" -> {
+                val sent = startFirstAvailable(
+                    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                        .setData(Uri.parse("package:${context.packageName}")),
+                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                    appDetailsIntent(),
+                )
+                if (sent) {
+                    result.success(true)
+                } else {
+                    result.error(
+                        "permission",
+                        "这台设备没有电池优化设置页，也打不开应用详情页；请到「系统设置 → 电池 → 应用耗电管理」里手动允许后台活动",
+                        null,
+                    )
+                }
+            }
+
+            // ── 完整 ICU 数据（可选下载，不进 APK）────────────────────────
+            //
+            // 四个方法：读状态 / 开始 / 删除 / 取消。安装是后台任务（12.8 MB 下载 +
+            // 33 MB 解包，几十秒到几分钟），所以这里**立刻回**当前状态，进度由 Dart
+            // 侧轮询 icuStatus —— 与 screenCaptureStart 那种「阻塞到有结论」不同：
+            // 这条链路要能在下载中显示百分比并允许取消，阻塞式回包做不到。
+            //
+            // 真实落地在 `:harness` 模块的 `ai.dsh.harness.icu.IcuData`：它自己管
+            // 线程、临时文件与校验，这里只做转发（与 LlmConfig / PhoneSettings 同一分工）。
+            "icuStatus" -> result.success(IcuData.status(context))
+
+            "icuInstall" -> {
+                // false = 已经在跑，或已装好且校验通过。两种都不是错误：用户连点两次
+                // 不该看到红字，UI 按 status 里的 phase 显示现状即可。
+                IcuData.install(context)
+                result.success(IcuData.status(context))
+            }
+
+            // 删除要落盘（删 33 MB），放 io 线程；删不掉必须回可读原因 —— 静默失败
+            // 会让用户以为删了，转头发现运行时还在用全量数据。
+            "icuRemove" -> io.execute {
+                val removed = IcuData.remove(context)
+                val snapshot = IcuData.status(context)
+                main.post {
+                    if (removed) {
+                        result.success(snapshot)
+                    } else {
+                        result.error(
+                            "icu-remove",
+                            "删除失败：文件可能正被运行时占用，先停止运行时再试",
+                            null,
+                        )
+                    }
+                }
+            }
+
+            "icuCancel" -> result.success(
+                linkedMapOf(
+                    "cancelled" to IcuData.cancel(),
+                    "status" to IcuData.status(context),
+                ),
+            )
+
+            // ── 工作区目录选择（SAF → 真实路径）─────────────────────────────
+            //
+            // 回包是一张 map 而不是 error：**取消不是错误**，失败也要把 treeId 带
+            // 回去（界面要说清「哪个位置解析不了」）。形状见 [pickDirectory]。
+            "pickDirectory" -> pickDirectory(result)
+
             else -> result.notImplemented()
         }
+    }
+
+    // ── 目录选择器 ───────────────────────────────────────────────────────
+
+    /** 进行中的选择（同一时刻只允许一个：系统选择器本身也是单实例）。 */
+    private var pendingPick: MethodChannel.Result? = null
+
+    /**
+     * 打开系统的目录选择器（`ACTION_OPEN_DOCUMENT_TREE`）。
+     *
+     * 为什么不直接用 SAF 的 `content://`：DSH 侧要的是**真实路径**（会话 `cwd`、
+     * 终端 `cd`、fs 工具、ripgrep 全按路径工作），Android 的 SAF 只给 URI。
+     * 所以选完还得把 treeId 换算成挂载点下的路径 —— 那一步在
+     * [TreePaths]（纯函数，有单测），这里只负责拿到 treeId 并验一遍可读写。
+     *
+     * 三条 flag 都要：
+     * * `GRANT_READ/WRITE_URI_PERMISSION`：让本次会话能读能写（选择器默认只给读）；
+     * * `GRANT_PERSISTABLE`：重启后仍有效（我们其实用路径，但保留它能避免
+     *   「选完过了几秒系统收回授权」这类时序问题）；
+     * * `GRANT_PREFIX`：整个子树，不只是根那一个 URI。
+     *
+     * 回包形状：
+     * ```
+     * {ok:true,  path:"/storage/emulated/0/Documents/foo", treeId:"primary:Documents/foo",
+     *            volume:"primary", relative:"Documents/foo", persisted:true}
+     * {ok:false, cancelled:true}                                   // 用户按了返回
+     * {ok:false, cancelled:false, treeId:"…", reason:"path-unresolvable", message:"…"}
+     * ```
+     */
+    private fun pickDirectory(result: MethodChannel.Result) {
+        val activity = MainActivity.current()
+        if (activity == null) {
+            result.error("no-activity", "应用不在前台，无法弹出目录选择器；请回到应用后重试", null)
+            return
+        }
+        if (pendingPick != null) {
+            result.error("pick-busy", "上一次目录选择还没结束", null)
+            return
+        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                Intent.FLAG_GRANT_PREFIX_URI_PERMISSION,
+        )
+        pendingPick = result
+        try {
+            @Suppress("DEPRECATION")
+            activity.startActivityForResult(intent, MainActivity.DIRECTORY_PICK_REQUEST)
+        } catch (e: android.content.ActivityNotFoundException) {
+            pendingPick = null
+            result.error(
+                "no-documents-app",
+                "这台设备没有文件管理器（缺少系统的「文件」应用），无法选择目录",
+                null,
+            )
+        }
+    }
+
+    /**
+     * 选择器的回包（由 [MainActivity.onActivityResult] 转进来）。
+     *
+     * 只有一条硬规则：**必须恰好回一次**。所以先把 `pendingPick` 取走再干活，
+     * 任何中途失败都走 `result.success(failureMap)`，绝不留一个永远不完成的
+     * Future（那会让 Dart 侧停在转圈上，又没有可显示的原因）。
+     */
+    fun onDirectoryPicked(resultCode: Int, data: Intent?) {
+        val result = pendingPick ?: return
+        pendingPick = null
+        if (resultCode != Activity.RESULT_OK) {
+            result.success(linkedMapOf<String, Any>("ok" to false, "cancelled" to true))
+            return
+        }
+        val uri = data?.data
+        if (uri == null) {
+            result.success(failure("", TreePaths.REASON_INVALID_PATH, "系统没有返回目录", null))
+            return
+        }
+        // 持久化授权是 best-effort：有的 ROM 的 DocumentsProvider 不支持，抛
+        // SecurityException。不持久化不影响「用真实路径访问」，所以不因此失败。
+        val persisted = try {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+            true
+        } catch (e: Exception) {
+            Log.i("HostChannel", "takePersistableUriPermission failed: ${e.javaClass.simpleName}")
+            false
+        }
+
+        val treeId = try {
+            DocumentsContract.getTreeDocumentId(uri)
+        } catch (e: Exception) {
+            Log.w("HostChannel", "getTreeDocumentId failed", e)
+            ""
+        }
+        @Suppress("DEPRECATION")
+        val primaryRoot = Environment.getExternalStorageDirectory()?.absolutePath ?: ""
+        val mapped = TreePaths.map(treeId, primaryRoot, storageVolumes())
+        val path = mapped.path
+        if (path == null) {
+            result.success(failure(treeId, mapped.reason, mapped.detail, persisted))
+            return
+        }
+
+        // 映射只是字符串推导；能不能真的读写是文件系统的事实，必须当场问它。
+        val dir = File(path)
+        val readable = dir.canRead()
+        val writable = dir.canWrite()
+        val isDir = dir.isDirectory
+        if (!readable || !writable || !isDir) {
+            val why = when {
+                !isDir -> "这个位置不是一个目录"
+                !readable -> "应用读不了这个目录"
+                else -> "应用没有这个目录的写权限"
+            }
+            result.success(
+                failure(
+                    treeId,
+                    TreePaths.REASON_UNRESOLVABLE,
+                    // 用户看到的那句话：说清「为什么」+「怎么做」。Android 10 起应用
+                    // 沙箱（scoped storage）不允许用真实路径访问共享存储，选哪儿都
+                    // 一样 —— 所以这里直接指向可用的落点，而不是让用户再试一次。
+                    "该位置无法被应用直接访问（$why），请选择内部存储下的目录",
+                    persisted,
+                    extra = mapOf("path" to path, "readable" to readable, "writable" to writable),
+                ),
+            )
+            return
+        }
+
+        result.success(
+            linkedMapOf<String, Any>(
+                "ok" to true,
+                "cancelled" to false,
+                "path" to path,
+                "treeId" to mapped.treeId,
+                "volume" to mapped.volume,
+                "relative" to mapped.relative,
+                "persisted" to persisted,
+                "message" to mapped.detail,
+            ),
+        )
+    }
+
+    /** 失败回包。字段与成功回包同构，`ok=false` + `reason` 区分。 */
+    private fun failure(
+        treeId: String,
+        reason: String,
+        message: String,
+        persisted: Boolean?,
+        extra: Map<String, Any> = emptyMap(),
+    ): Map<String, Any> {
+        val map = linkedMapOf<String, Any>(
+            "ok" to false,
+            "cancelled" to false,
+            "treeId" to treeId,
+            "reason" to reason,
+            "message" to message,
+        )
+        if (persisted != null) map["persisted"] = persisted
+        map.putAll(extra)
+        return map
+    }
+
+    /**
+     * 已挂载的卷：`StorageVolume.getUuid()` → 挂载点。
+     *
+     * `getDirectory()` 在 API 30 才有，30 以下只能按 `/storage/<uuid>` 的约定试
+     * 一下（存在才收）。取 UUID 需要存储权限的时代已经过去，但仍可能抛
+     * SecurityException（个别 ROM），所以整段包在 runCatching 里 —— 少一个卷的
+     * 后果是「那个位置报 unknown-volume」，比崩在这里好。
+     */
+    private fun storageVolumes(): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        val manager = context.getSystemService(Context.STORAGE_SERVICE) as? StorageManager
+            ?: return out
+        val volumes = try {
+            manager.storageVolumes
+        } catch (e: Exception) {
+            Log.w("HostChannel", "cannot list storage volumes", e)
+            return out
+        }
+        for (volume in volumes) {
+            val uuid = try {
+                volume.uuid
+            } catch (e: Exception) {
+                null
+            }
+            if (uuid.isNullOrEmpty()) continue
+            val fromApi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    volume.directory?.absolutePath
+                } catch (e: Exception) {
+                    null
+                }
+            } else {
+                null
+            }
+            val conventional = File("/storage/$uuid").takeIf { it.isDirectory }?.absolutePath
+            val path = fromApi ?: conventional ?: continue
+            out[uuid] = path
+        }
+        return out
+    }
+
+    // ── 虚拟屏辅助 ───────────────────────────────────────────────────────
+
+    /**
+     * 应用选择器的数据。
+     *
+     * 走 [PhoneAppLauncher.apps]（同一个来源、同一份受保护名过滤），只把 JSON 转成
+     * Dart 能直接用的 `List<Map>`。空列表**不是**「没装应用」而是「系统不让我看」，
+     * 所以把原生的 note 也带回去，页面能显示真实原因。
+     */
+    private fun appsForPicker(): Map<String, Any> {
+        val json = PhoneAppLauncher.apps(context)
+        val array = json.optJSONArray("apps")
+        val out = ArrayList<Map<String, String>>(array?.length() ?: 0)
+        if (array != null) {
+            for (i in 0 until array.length()) {
+                val entry = array.optJSONObject(i) ?: continue
+                val pkg = entry.optString("package", "")
+                if (pkg.isEmpty()) continue
+                out.add(linkedMapOf("name" to entry.optString("name", pkg), "package" to pkg))
+            }
+        }
+        return linkedMapOf(
+            "apps" to out,
+            "count" to out.size,
+            "truncated" to json.optBoolean("truncated", false),
+            "note" to json.optString("note", ""),
+        )
+    }
+
+    /**
+     * 「保持录屏授权」的状态。
+     *
+     * `active` 只有进程内真值一个来源（`ScreenCaptureManager`）：MediaProjection
+     * 是进程内对象，无法从别处查询，也不该在 Dart 侧另存一份 —— 那会出现
+     * 「页面显示已授权、截图报 projection-session-inactive」的矛盾。
+     */
+    private fun screenCaptureStatus(): Map<String, Any> = linkedMapOf(
+        "supported" to (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP),
+        "active" to ScreenCaptureManager.isSessionActive(),
+        "sdkInt" to Build.VERSION.SDK_INT,
+    )
+
+    /** 当前小窗的公开信息。没有小窗时只有 `open=false`。 */
+    private fun screenInfo(): Map<String, Any> {
+        val screen = VirtualScreenManager.current() ?: return linkedMapOf("open" to false)
+        return linkedMapOf(
+            "open" to true,
+            "package" to screen.packageName,
+            "displayId" to screen.displayId,
+            "width" to screen.width,
+            "height" to screen.height,
+            "dpi" to screen.dpi,
+            "displayPath" to if (screen.publicDisplay) "public" else "private",
+            "hasFrame" to screen.hasFrame(),
+            "diagnostics" to VirtualScreenManager.diagnostics(),
+        )
+    }
+
+    private fun requireScreen(): VirtualScreen =
+        VirtualScreenManager.current()
+            ?: throw VirtualScreenException("virtual-not-open", "还没有打开小窗：先选一个应用点「打开小窗」")
+
+    private fun requireFloat(call: MethodCall, key: String): Float {
+        val value = call.argument<Double>(key)
+            ?: throw VirtualScreenException("virtual-bad-args", "缺少坐标参数 $key")
+        if (value.isNaN() || value.isInfinite()) {
+            throw VirtualScreenException("virtual-bad-args", "坐标参数 $key 不是有效数字")
+        }
+        return value.toFloat()
+    }
+
+    /**
+     * 把 PNG 写进「图片」，返回展示用路径。
+     *
+     * 与 [saveLogFile] 同一个思路（API 29+ 走 MediaStore，28 落应用外部目录），
+     * 只是落到 `Pictures` 而不是 `Downloads`：截图是图片，用户在相册里找它，
+     * 而不是在下载目录里找。
+     */
+    private fun savePngFile(bytes: ByteArray, name: String): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val pending = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "$PICTURES_SUBDIR/")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, pending)
+                ?: throw IOException("系统没有为「图片」返回可写位置")
+            try {
+                resolver.openOutputStream(uri)?.use {
+                    it.write(bytes)
+                    it.flush()
+                } ?: throw IOException("打不开刚创建的图片文件")
+                resolver.update(
+                    uri,
+                    ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) },
+                    null,
+                    null,
+                )
+            } catch (e: Exception) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw e
+            }
+            return "$PICTURES_DISPLAY/$name"
+        }
+        val base = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+            ?: throw IOException("这台设备没有可用的外部存储")
+        val dir = File(base, "DSH Android")
+        if (!dir.isDirectory && !dir.mkdirs()) throw IOException("建不了目录：${dir.absolutePath}")
+        val file = File(dir, name)
+        file.writeBytes(bytes)
+        return file.absolutePath
+    }
+
+    /** 通知是否**会显示**。
+     *
+     * 用 `areNotificationsEnabled`（API 24+）而不是只看 `POST_NOTIFICATIONS`：
+     * 它同时覆盖运行时权限（33+）、用户在设置里关掉的本应用通知、以及全局关闭。
+     * 只有它才是「用户到底会不会看到那条常驻通知」的答案。
+     */
+    private fun notificationsEnabled(): Boolean {
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return false
+        return manager.areNotificationsEnabled()
+    }
+
+    /** 是否已排除电池优化。查不到（ROM 裁掉 PowerManager 的能力）按「未允许」处理。 */
+    private fun batteryUnrestricted(): Boolean {
+        val power = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+        return try {
+            power.isIgnoringBatteryOptimizations(context.packageName)
+        } catch (e: Exception) {
+            Log.w("HostChannel", "cannot query battery optimization state", e)
+            false
+        }
+    }
+
+    /** 应用详情页：几乎所有 ROM 都有，是每一条系统跳转的最后一层兜底。 */
+    private fun appDetailsIntent(): Intent =
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+            .setData(Uri.parse("package:${context.packageName}"))
+
+    /**
+     * 依次尝试几个 Intent，返回是否有一个真的启动了。
+     *
+     * 不在这里 `catch` 后立刻放弃：不同 ROM 缺的是不同的页面（有的没有无障碍页、
+     * 有的没有电池优化页），所以调用方按「最具体 → 最通用」排好顺序，这里只负责
+     * 逐个试。全部失败返回 false，由调用方给可读错误 —— 静默吞掉等于「点了没反应」。
+     */
+    private fun startFirstAvailable(vararg intents: Intent): Boolean {
+        for (intent in intents) {
+            try {
+                context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                return true
+            } catch (e: Exception) {
+                Log.w("HostChannel", "cannot start ${intent.action}", e)
+            }
+        }
+        return false
     }
 
     private fun pollEndpoint(timeoutMs: Long): Map<String, Any>? {

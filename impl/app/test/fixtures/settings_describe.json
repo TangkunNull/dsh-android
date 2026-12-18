@@ -1,0 +1,173 @@
+{
+  "writable": true,
+  "hasDocument": true,
+  "namespaces": [
+    {
+      "ns": "subagent",
+      "autoGenerate": false,
+      "applies": "live",
+      "revision": 4,
+      "schema": {
+        "uid": 43,
+        "refs": {
+          "36": {
+            "type": "number",
+            "meta": { "step": 1, "min": 0, "max": 9007199254740991, "default": 1 }
+          },
+          "42": {
+            "type": "number",
+            "meta": { "step": 1, "min": 1, "max": 9007199254740991, "default": 8 }
+          },
+          "43": {
+            "type": "object",
+            "meta": { "default": {} },
+            "dict": { "maxDepth": 36, "maxActiveSubagents": 42 }
+          }
+        }
+      },
+      "value": { "maxDepth": 1, "maxActiveSubagents": 8 },
+      "base": {},
+      "user": {},
+      "secrets": []
+    },
+    {
+      "ns": "web-search-deepseek",
+      "autoGenerate": false,
+      "applies": "live",
+      "revision": 11,
+      "schema": {
+        "uid": 56,
+        "refs": {
+          "33": { "type": "string", "meta": { "role": "secret" } },
+          "37": { "type": "string", "meta": { "role": "credential-ref", "default": "DEEPSEEK_API_KEY" } },
+          "39": { "type": "string", "meta": {} },
+          "42": { "type": "string", "meta": { "default": "deepseek-v4-flash" } },
+          "45": { "type": "string", "meta": { "default": "2023-06-01" } },
+          "50": { "type": "number", "meta": { "step": 1, "min": 1, "default": 4096 } },
+          "55": { "type": "number", "meta": { "step": 1, "min": 1, "default": 5 } },
+          "56": {
+            "type": "object",
+            "meta": { "default": {} },
+            "dict": {
+              "apiKey": 33,
+              "apiKeyEnv": 37,
+              "baseURL": 39,
+              "model": 42,
+              "apiVersion": 45,
+              "maxTokens": 50,
+              "maxUses": 55
+            }
+          }
+        }
+      },
+      "value": {
+        "apiKeyEnv": "DEEPSEEK_API_KEY",
+        "baseURL": "",
+        "model": "deepseek-v4-flash",
+        "apiVersion": "2023-06-01",
+        "maxTokens": 4096,
+        "maxUses": 5
+      },
+      "base": {},
+      "user": { "maxUses": 5 },
+      "secrets": [{ "path": ["apiKey"], "set": true }]
+    },
+    {
+      "ns": "web-deepseek-api",
+      "autoGenerate": false,
+      "applies": "live",
+      "revision": 7,
+      "schema": {
+        "uid": 76,
+        "refs": {
+          "59": { "type": "string", "meta": { "role": "secret" } },
+          "63": { "type": "string", "meta": { "role": "credential-ref", "default": "DEEPSEEK_API_KEY" } },
+          "66": { "type": "string", "meta": { "default": "https://api.deepseek.com/v1/tools" } },
+          "72": { "type": "number", "meta": { "step": 1, "min": 1, "max": 50, "default": 10 } },
+          "75": { "type": "boolean", "meta": { "default": true } },
+          "76": {
+            "type": "object",
+            "meta": { "default": {} },
+            "dict": {
+              "apiKey": 59,
+              "apiKeyEnv": 63,
+              "baseURL": 66,
+              "count": 72,
+              "sendOriginalQuestion": 75
+            }
+          }
+        }
+      },
+      "value": {
+        "apiKeyEnv": "DEEPSEEK_API_KEY",
+        "baseURL": "https://api.deepseek.com/v1/tools",
+        "count": 10,
+        "sendOriginalQuestion": true
+      },
+      "base": {},
+      "user": {},
+      "secrets": [{ "path": ["apiKey"], "set": false }]
+    },
+    {
+      "ns": "agent-loop",
+      "autoGenerate": false,
+      "applies": "live",
+      "revision": 2,
+      "schema": {
+        "uid": 200,
+        "refs": {
+          "198": { "type": "number", "meta": { "step": 1, "min": 1, "default": 10 } },
+          "200": {
+            "type": "object",
+            "meta": { "default": {} },
+            "dict": { "maxParallelToolCalls": 198 }
+          }
+        }
+      },
+      "value": { "maxParallelToolCalls": 10 },
+      "base": {},
+      "user": {},
+      "secrets": []
+    },
+    {
+      "ns": "bash-sandbox",
+      "autoGenerate": false,
+      "applies": "live",
+      "revision": 5,
+      "schema": {
+        "uid": 94,
+        "refs": {
+          "78": { "type": "string", "meta": {} },
+          "81": { "type": "number", "meta": { "default": 120000 } },
+          "84": { "type": "number", "meta": { "default": 600000 } },
+          "87": { "type": "number", "meta": { "default": 64000 } },
+          "90": { "type": "number", "meta": { "default": 67108864 } },
+          "93": { "type": "number", "meta": { "default": 3000 } },
+          "94": {
+            "type": "object",
+            "meta": { "default": {} },
+            "dict": {
+              "cwd": 78,
+              "timeoutMs": 81,
+              "maxTimeoutMs": 84,
+              "maxOutputBytes": 87,
+              "maxSpillBytes": 90,
+              "graceMs": 93
+            }
+          }
+        }
+      },
+      "value": {
+        "cwd": "/data/user/0/ai.dsh.app/files/home",
+        "timeoutMs": 120000,
+        "maxTimeoutMs": 600000,
+        "maxOutputBytes": 64000,
+        "maxSpillBytes": 67108864,
+        "graceMs": 3000
+      },
+      "base": {},
+      "user": {},
+      "secrets": []
+    }
+  ]
+}

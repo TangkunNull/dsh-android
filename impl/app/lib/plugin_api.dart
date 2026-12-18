@@ -484,6 +484,239 @@ class InstallProgress {
   bool get done => state == 'done';
 }
 
+/// `pluginManager/readBundleDetail` 的结果（上游 `BundleDetail`）。
+///
+/// ```ts
+/// type BundleDetail =
+///   | { status: 'found'; origin: 'locale' | 'readme'; path: string; markdown: string }
+///   | { status: 'none' };
+/// ```
+///
+/// 形状在 `impl/node_modules/@deepseek-ai/dsh-plugin-manager/lib/types/types.d.ts`
+/// 的 `BundleDetail`。`markdown` 是原样的 Markdown（没有 BOM、没有前置
+/// front matter），本仓库没有 Markdown 渲染器，界面按纯文本摘要展示。
+class BundleDocument {
+  /// `found` / `none`。
+  final String status;
+
+  /// `locale`（`meta.detail` 指名的语言文件）/ `readme`（包自己的 README）。
+  final String origin;
+
+  /// 文档在包内的 `/` 分隔路径。
+  final String path;
+  final String markdown;
+
+  const BundleDocument({
+    this.status = 'none',
+    this.origin = '',
+    this.path = '',
+    this.markdown = '',
+  });
+
+  factory BundleDocument.fromJson(Map<String, dynamic> j) => BundleDocument(
+        status: (j['status'] ?? 'none').toString(),
+        origin: (j['origin'] ?? '').toString(),
+        path: (j['path'] ?? '').toString(),
+        markdown: (j['markdown'] ?? '').toString(),
+      );
+
+  bool get found => status == 'found';
+
+  /// 来源的人话（上游 `origin` 只有两个取值）。
+  String get originLabel {
+    switch (origin) {
+      case 'locale':
+        return '包内语言文件';
+      case 'readme':
+        return '包内 README';
+      default:
+        return origin;
+    }
+  }
+}
+
+/// 一个「比已装版本更新」的发布版本（上游 `PluginVersion`）。
+///
+/// ```ts
+/// interface PluginVersion {
+///   version: string; publishedAt?: string; tags: readonly string[];
+///   prerelease: boolean; deprecated?: string; bundle: boolean;
+///   incompatible?: IncompatiblePlugin;
+/// }
+/// ```
+class PluginVersionOption {
+  final String version;
+  final String? publishedAt;
+
+  /// 指向这个版本的 dist-tags（`latest` 等）。
+  final List<String> tags;
+  final bool prerelease;
+
+  /// 注册表的弃用说明。
+  final String? deprecated;
+
+  /// 这个版本声明了 `dsh.bundle` 吗。没声明的版本不能替换一个 bundle。
+  final bool bundle;
+
+  /// 与当前 DSH 不兼容时的原因（`IncompatiblePlugin` 拍平成一行）。
+  final String? incompatibleReason;
+
+  const PluginVersionOption({
+    required this.version,
+    this.publishedAt,
+    this.tags = const [],
+    this.prerelease = false,
+    this.deprecated,
+    this.bundle = false,
+    this.incompatibleReason,
+  });
+
+  factory PluginVersionOption.fromJson(Map<String, dynamic> j) {
+    final raw = j['incompatible'];
+    String? reason;
+    if (raw is Map) {
+      final m = Map<String, dynamic>.from(raw);
+      final reqs = m['requirements'];
+      final detail = reqs is Map
+          ? reqs.entries.map((e) => '${e.key} ${e.value}').join('、')
+          : '';
+      reason = '${m['name'] ?? ''}@${m['version'] ?? ''} 需要 $detail'
+          '（当前 ${m['runtimeVersion'] ?? ''}）';
+    }
+    return PluginVersionOption(
+      version: (j['version'] ?? '').toString(),
+      publishedAt: j['publishedAt']?.toString(),
+      tags: ((j['tags'] as List?) ?? const []).map((e) => e.toString()).toList(),
+      prerelease: j['prerelease'] == true,
+      deprecated: j['deprecated']?.toString(),
+      bundle: j['bundle'] == true,
+      incompatibleReason: reason,
+    );
+  }
+
+  /// 能直接装：声明了 bundle 且与当前 DSH 兼容。
+  bool get installable => bundle && incompatibleReason == null;
+}
+
+/// `pluginManager/listVersions` 的结果（上游 `PluginVersionList`）。
+///
+/// ```ts
+/// type PluginVersionList =
+///   | { status: 'listed'; installed: string; registry: Registry;
+///       attempts: RegistryAttempt[]; versions: PluginVersion[]; omitted: number }
+///   | { status: 'refused';
+///       problem: 'not-updatable' | 'not-found' | 'network' | 'unknown';
+///       reason: string; attempts: RegistryAttempt[] };
+/// ```
+class PluginVersionList {
+  /// `listed` / `refused`。
+  final String status;
+
+  /// 列出来的版本都是「比它更新」的那个已装版本。
+  final String installed;
+
+  /// 给出答复的注册表；更新也从它装。
+  final String? registry;
+  final List<PluginVersionOption> versions;
+
+  /// 超出 `versionListLimit` 没收进列表的更新版本数。
+  final int omitted;
+
+  /// `refused` 时的分类（`not-updatable` 等）与原文原因。
+  final String? problem;
+  final String? reason;
+
+  const PluginVersionList({
+    this.status = 'refused',
+    this.installed = '',
+    this.registry,
+    this.versions = const [],
+    this.omitted = 0,
+    this.problem,
+    this.reason,
+  });
+
+  factory PluginVersionList.fromJson(Map<String, dynamic> j) {
+    final raw = (j['versions'] as List?) ?? const [];
+    return PluginVersionList(
+      status: (j['status'] ?? 'refused').toString(),
+      installed: (j['installed'] ?? '').toString(),
+      registry: j['registry']?.toString(),
+      versions: raw
+          .whereType<Map>()
+          .map((e) => PluginVersionOption.fromJson(Map<String, dynamic>.from(e)))
+          .toList(),
+      omitted: _int(j['omitted']),
+      problem: j['problem']?.toString(),
+      reason: j['reason']?.toString(),
+    );
+  }
+
+  bool get listed => status == 'listed';
+
+  /// 最新的可安装版本（列表本身按 SemVer 降序，最新在前）。
+  PluginVersionOption? get newestInstallable {
+    for (final v in versions) {
+      if (v.installable) return v;
+    }
+    return null;
+  }
+
+  /// `refused` 的人话原因。`not-updatable` 是常态（内置包、git 装的包），
+  /// 不该显示成错误。
+  String get refusalLabel {
+    switch (problem) {
+      case 'not-updatable':
+        return '这个包不是从注册表安装的 profile 依赖，不能在这里更新';
+      case 'not-found':
+        return '注册表里没有这个包';
+      case 'network':
+        return '连不上注册表';
+      case 'unknown':
+        return '读不到版本列表';
+      default:
+        return reason ?? problem ?? '读不到版本列表';
+    }
+  }
+}
+
+/// 一次更新的结果（上游 `PluginUpdateResult`）。
+///
+/// `result` 属于最后一个跑过的步骤（检查 / 卸载 / 安装）。`restore` 只在
+/// 「装了新版失败，又把旧版装回去」时出现 —— 单独显示，否则用户会以为旧版也没了。
+class PluginUpdateOutcome {
+  final String from;
+  final String to;
+
+  /// `check` / `remove` / `install`。
+  final String step;
+  final PluginChange result;
+  final PluginChange? restore;
+
+  const PluginUpdateOutcome({
+    this.from = '',
+    this.to = '',
+    this.step = 'check',
+    this.result = const PluginChange(),
+    this.restore,
+  });
+
+  factory PluginUpdateOutcome.fromJson(Map<String, dynamic> j) => PluginUpdateOutcome(
+        from: (j['from'] ?? '').toString(),
+        to: (j['to'] ?? '').toString(),
+        step: (j['step'] ?? 'check').toString(),
+        result: PluginChange.fromJson(_mapOrNull(j['result'])),
+        restore: j['restore'] is Map
+            ? PluginChange.fromJson(Map<String, dynamic>.from(j['restore'] as Map))
+            : null,
+      );
+
+  bool get ok => result.ok;
+
+  /// 旧版被装回来了（`restore` 成功）：界面必须说清现在是哪个版本。
+  bool get restoredOldVersion => restore != null && restore!.ok;
+}
+
 /// 插件管理 API。所有方法在失败时抛 [HarnessCommandError]（带 `code`）。
 class PluginApi {
   final HarnessBridge bridge;
@@ -536,6 +769,42 @@ class PluginApi {
     final v = frame['v'];
     if (v is! Map) throw const HarnessCommandError('settings', 'describe 回复缺少 v');
     return SettingsDescription.fromJson(Map<String, dynamic>.from(v));
+  }
+
+  /// 写一个设置命名空间（`settings/mutate`）。
+  ///
+  /// `ops` 是路径寻址的编辑，形如
+  /// `[{op:'set', path:['maxDepth'], value:3}, {op:'unset', path:['cwd']}]`
+  /// （上游 `dsh-api-settings-controller/lib/typert.host.js` 的
+  /// `settings/mutate` 参数 schema：`set` 带 value、`unset` 只带 path）。
+  ///
+  /// `expectedRevision` 必须是**读到时**的 revision：上游把它与当前值比对，
+  /// 不一致就抛 `SETTINGS_CONFLICT` → 线上 `settings/conflict`。不带它等于
+  /// 「无条件覆盖」，多端同时编辑时会静默丢掉别人刚写的值，所以这里必传。
+  ///
+  /// 返回写后的新视图（含新的 revision 与 value），调用方应当拿它刷新页面，
+  /// 而不是拿本地草稿当结果。
+  Future<SettingsNamespace> mutateSettings(
+    String ns,
+    List<Map<String, dynamic>> ops,
+    int expectedRevision,
+  ) async {
+    final frame = await _call(
+      {
+        't': 'rpc',
+        'ns': 'settings',
+        'method': 'mutate',
+        'args': <String, dynamic>{
+          'ns': ns,
+          'ops': ops,
+          'expectedRevision': expectedRevision,
+        },
+      },
+      listTimeout,
+    );
+    final v = frame['v'];
+    if (v is! Map) throw const HarnessCommandError('settings', 'mutate 回复缺少 v');
+    return SettingsNamespace.fromJson(Map<String, dynamic>.from(v));
   }
 
   Future<PluginBundle> detail(String name) async {
@@ -613,6 +882,199 @@ class PluginApi {
     );
     return PluginChange.fromJson(_mapOrNull(frame['v']));
   }
+
+  // ---- pluginManager 的通用 RPC 直通 -----------------------------------------
+  //
+  // 下面四条走桥的 `{t:'rpc', ns:'pluginManager', method, args}`（见
+  // `impl/src/host/bridge-server.mjs` 的 `case 'rpc'`），而不是 `plugins` 命令族：
+  //
+  //   * `plugins` 那套 op 只覆盖「装 / 卸 / 启停 / 列表」，读文档、列版本、
+  //     更新这几件事桥里没有对应 op，而它们又都是 pluginManager 自己的 RPC；
+  //   * `args` 按**形参名**包一层，与 `pmCall(l, 'listBundles', {})` 同一条约定
+  //     （`bridge-server.mjs:627`）。形参名以
+  //     `impl/node_modules/@deepseek-ai/dsh-plugin-manager/lib/typert.host.js` 的
+  //     `parameters` 为准：`readBundleDetail(name, language, options?)`、
+  //     `listVersions(name, options?)`、`updateBundle(name, version, options?)`、
+  //     `cancelInstall(requestId)`。
+
+  /// 注册表查询（`pnpm view`）要出网，给 60 秒。
+  static const versionTimeout = Duration(seconds: 60);
+
+  /// 读包内文档：本地目录直接读，npm 包装的包要过 CDN，同样给 60 秒。
+  static const documentTimeout = Duration(seconds: 60);
+
+  /// 更新会先查注册表、再卸载旧版、再装新版，实测几十秒、慢网络几分钟。
+  /// 超时只影响界面（桥侧的调用还在跑），所以宁长勿短。
+  static const updateTimeout = Duration(minutes: 10);
+
+  Future<Map<String, dynamic>> _rpc(
+    String method,
+    Map<String, dynamic> args,
+    Duration timeout,
+  ) =>
+      _call(
+        {'t': 'rpc', 'ns': 'pluginManager', 'method': method, 'args': args},
+        timeout,
+      );
+
+  /// 包的长说明（`meta.detail` 指名的语言文件 > 包内 README）。
+  ///
+  /// `language` 是必填形参：不给会被 typert 判成 `arguments-invalid`。传
+  /// `zh-CN` 时上游按前缀回退到 `zh`、再回退到英文。
+  Future<BundleDocument> readBundleDetail(
+    String name, {
+    String language = 'zh-CN',
+    bool refresh = false,
+  }) async {
+    final frame = await _rpc(
+      'readBundleDetail',
+      <String, dynamic>{
+        'name': name,
+        'language': language,
+        if (refresh) 'options': <String, dynamic>{'refresh': true},
+      },
+      documentTimeout,
+    );
+    return BundleDocument.fromJson(_mapOrNull(frame['v']) ?? const <String, dynamic>{});
+  }
+
+  /// 比已装版本更新的发布版本。
+  Future<PluginVersionList> listVersions(String name, {String? registry}) async {
+    final frame = await _rpc(
+      'listVersions',
+      <String, dynamic>{
+        'name': name,
+        if (registry != null && registry.isNotEmpty)
+          'options': <String, dynamic>{'registry': registry},
+      },
+      versionTimeout,
+    );
+    return PluginVersionList.fromJson(_mapOrNull(frame['v']) ?? const <String, dynamic>{});
+  }
+
+  /// 把已装的注册表 bundle 换成一个更新的版本。
+  ///
+  /// `requestId` 不是给这次调用用的 —— 它命名这次更新里的那次安装，取消
+  /// （[cancelInstall]）与日志都靠它。传一个稳定值，用户点「取消」才有东西可指。
+  Future<PluginUpdateOutcome> updateBundle(
+    String name,
+    String version, {
+    String? registry,
+    String? requestId,
+  }) async {
+    final frame = await _rpc(
+      'updateBundle',
+      <String, dynamic>{
+        'name': name,
+        'version': version,
+        if (registry != null && registry.isNotEmpty || requestId != null)
+          'options': <String, dynamic>{
+            if (registry != null && registry.isNotEmpty) 'registry': registry,
+            if (requestId != null) 'requestId': requestId,
+          },
+      },
+      updateTimeout,
+    );
+    return PluginUpdateOutcome.fromJson(_mapOrNull(frame['v']) ?? const <String, dynamic>{});
+  }
+
+  /// 停掉一次仍在跑的安装 / 更新里的安装步骤。
+  ///
+  /// 回 `cancelled` / `too-late` / `not-running`；`too-late` 是「已经进入应用
+  /// 阶段，停不下来」，不是失败。
+  Future<String> cancelInstall(String requestId) async {
+    final frame = await _rpc(
+      'cancelInstall',
+      <String, dynamic>{'requestId': requestId},
+      const Duration(seconds: 30),
+    );
+    final v = frame['v'];
+    if (v is! Map) return 'unknown';
+    return (v['status'] ?? 'unknown').toString();
+  }
+
+  /// 安装前先问一句「这个 spec 到底是谁」（`pluginManager/inspect`）。
+  ///
+  /// 市场条目给的 `spec` 是包名 + 版本范围，正常情况下一定 accepted；这里
+  /// 主要用来在装之前把「这个包不声明 bundle」这类拒绝说清楚。
+  Future<PluginSpecInspection> inspect(String spec) async {
+    final frame = await _rpc(
+      'inspect',
+      <String, dynamic>{'spec': spec},
+      versionTimeout,
+    );
+    return PluginSpecInspection.fromJson(_mapOrNull(frame['v']) ?? const <String, dynamic>{});
+  }
+
+  /// 这个 profile 里已保存的「版本豁免」记录（`package@version → 允许的 DSH 版本`）。
+  ///
+  /// 只读展示：授予豁免要用户显式接受崩溃与数据丢失的风险（`acceptRisk`），
+  /// 那是桌面端的交互，手机这一轮只把已有记录列出来。
+  Future<Map<String, List<String>>> listVersionExemptions() async {
+    final frame = await _rpc(
+      'listVersionExemptions',
+      const <String, dynamic>{},
+      versionTimeout,
+    );
+    final v = _mapOrNull(frame['v']);
+    final raw = _mapOrNull(v?['exemptions']) ?? const <String, dynamic>{};
+    return raw.map(
+      (k, value) => MapEntry(
+        k,
+        value is List ? value.map((e) => e.toString()).toList() : <String>[],
+      ),
+    );
+  }
+}
+
+/// `pluginManager/inspect` 的结果（上游 `PluginSpecInspection`）。
+///
+/// ```ts
+/// type PluginSpecInspection =
+///   | { status: 'accepted'; kind: 'registry'|'path'|'git'|'tarball';
+///       name?: string; version?: string; description?: string;
+///       bundle: boolean | null; registry: Registry; host?: string }
+///   | { status: 'refused';
+///       problem: 'invalid-spec'|'already-installed'|'not-found'|'not-a-package'
+///              |'not-a-bundle'|'network'|'unknown';
+///       reason: string; registries?: Registry[] };
+/// ```
+class PluginSpecInspection {
+  final String status;
+  final String kind;
+  final String? name;
+  final String? version;
+  final String? description;
+
+  /// 包声明了 bundle patch 吗。null = 这个 spec 形式本身说不清（git / tarball）。
+  final bool? bundle;
+  final String? problem;
+  final String? reason;
+
+  const PluginSpecInspection({
+    this.status = 'refused',
+    this.kind = '',
+    this.name,
+    this.version,
+    this.description,
+    this.bundle,
+    this.problem,
+    this.reason,
+  });
+
+  factory PluginSpecInspection.fromJson(Map<String, dynamic> j) => PluginSpecInspection(
+        status: (j['status'] ?? 'refused').toString(),
+        kind: (j['kind'] ?? '').toString(),
+        name: j['name']?.toString(),
+        version: j['version']?.toString(),
+        description: j['description']?.toString(),
+        bundle: j['bundle'] is bool ? j['bundle'] as bool : null,
+        problem: j['problem']?.toString(),
+        reason: j['reason']?.toString(),
+      );
+
+  bool get accepted => status == 'accepted';
+  bool get isBundle => bundle == true;
 }
 
 Map<String, dynamic>? _mapOrNull(Object? v) =>

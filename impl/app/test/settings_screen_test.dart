@@ -6,22 +6,30 @@
 ///
 /// 这一组里最重要的是两类：
 ///
-///   * **结构**：五个分区的 id / 标题 / 顺序、`通用设置` 的 11 个条目，
+///   * **结构**：五个分区的 id / 标题 / 顺序、`通用设置` 的 10 个条目，
 ///     直接对着 [kSettingsSections] / [kGeneralEntries] 断言，改表就会红；
 ///   * **真假**：外观切换要真的换主题、字号要真的变、能改的值要真的进偏好、
 ///     改不了的必须是禁用行 + 原因（不是假开关）。
 library settings_screen_test;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:dsh_native/app_info.dart';
+import 'package:dsh_native/harness_client.dart';
 import 'package:dsh_native/ir.dart';
+import 'package:dsh_native/model_providers.dart';
 import 'package:dsh_native/plugin_center.dart';
 import 'package:dsh_native/plugin_manager.dart';
 import 'package:dsh_native/settings_prefs.dart';
 import 'package:dsh_native/settings_screen.dart';
+import 'package:dsh_native/unix_bridge.dart' show HarnessCommandError;
 
 void main() {
+  // 模型分区那几个用例要假通道（`ai.dsh/host`），拿 messenger 之前必须先把
+  // binding 建起来。
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   PluginRegistry registry() => PluginRegistry.fromJsonString('''[
     {"id":"a","version":"1.0.0","state":"enabled","slots":1},
     {"id":"b","version":"0.1.0","state":"failed","error":"boom","slots":1}
@@ -90,11 +98,12 @@ void main() {
 
   // ── 结构：分区与条目 ──────────────────────────────────────────────────
 
-  testWidgets('五个分区：id / 标题 / 顺序与上游 settings.section 一致', (tester) async {
+  testWidgets('六个分区：id / 标题 / 顺序与上游 settings.section 一致（phone 是本项目自有分区）', (tester) async {
     expect(kSettingsSections.map((s) => s.id).toList(), <String>[
       'account',
       'general',
       'models',
+      'phone',
       'plugins',
       'agent-presets',
     ]);
@@ -102,6 +111,7 @@ void main() {
       '账号与余额',
       '通用设置',
       '模型',
+      '手机助手',
       '内置插件',
       'Agent 预设',
     ]);
@@ -134,19 +144,19 @@ void main() {
     expect(find.byKey(const Key('account-avatar')), findsNothing);
   });
 
-  testWidgets('通用设置的 11 个条目齐全，顺序就是上游 order', (tester) async {
-    expect(kGeneralEntries.length, 11);
+  testWidgets('通用设置的 10 个条目齐全，顺序就是上游 order', (tester) async {
+    expect(kGeneralEntries.length, 10);
     expect(kGeneralEntries.map((e) => e.id).toList(), <String>[
       'permission',
       'appearance',
       'font-size',
       'transcript-view',
       'developer-tools',
-      'shortcuts',
       'link-opening',
       'composer-enter',
       'performance-usage',
-      'session-log-upload',
+      // 我们自己的条目（上游没有）：可选下载的完整 ICU 数据，紧跟「性能与用量」。
+      'icu-data',
       'current-version',
     ]);
     for (var i = 1; i < kGeneralEntries.length; i++) {
@@ -173,33 +183,115 @@ void main() {
     expect(find.text('自动检查更新'), findsNothing);
   });
 
-  // ── 真假：禁用行 ──────────────────────────────────────────────────────
+  // ── 真假：权限三档（真读真写）─────────────────────────────────────────
 
-  testWidgets('权限 / 快捷键 / 会话日志上传是禁用行 + 原因，不是假开关', (tester) async {
+  testWidgets('权限：没有运行时就说读不到，不做假下拉；点这一行仍进系统授权页', (tester) async {
+    var opened = 0;
+    await pumpSettings(
+      tester,
+      SettingsScreen(
+        registry: registry(),
+        onOpenPermissionGuide: (_) => opened += 1,
+      ),
+    );
+
+    await revealRow(tester, 'permission');
+    // 没有 bridge（桌面 / 测试）时这一行不能选，原因写在标签里。
+    expect(find.byKey(const Key('settings-disabled-permission')), findsOneWidget);
+    expect(find.text('运行时未连接'), findsOneWidget);
+    // 不能有下拉 —— 一个点了没反应的下拉比一句原因坏得多。
+    expect(find.byKey(const Key('settings-select-permission')), findsNothing);
+
+    await tester.tap(find.byKey(const Key('settings-row-permission')));
+    await tester.pumpAndSettle();
+    expect(opened, 1, reason: '这一行的第二件事是移动端的系统授权，入口不能丢');
+  });
+
+  testWidgets('权限：三档按上游中文词典渲染（仅可查看 / 工作区内修改 / 完全权限）', (tester) async {
+    final bridge = _PermissionBridge();
+    await pumpSettings(
+      tester,
+      SettingsScreen(registry: registry(), bridge: bridge),
+    );
+
+    await revealRow(tester, 'permission');
+    // 下拉显示的是当前默认档，不是第一项。
+    expect(find.byKey(const Key('settings-select-permission')), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('settings-row-permission')),
+        matching: find.text('工作区内修改'),
+      ),
+      findsOneWidget,
+    );
+
+    // 打开菜单：三档都在，`auto` 不在。读的是 `permissionPresets/catalog`。
+    await tester.tap(find.byKey(const Key('settings-select-permission')));
+    await tester.pumpAndSettle();
+    expect(find.text('仅可查看'), findsOneWidget);
+    expect(find.text('完全权限'), findsOneWidget);
+    expect(find.text('Auto review'), findsNothing, reason: '实验性 auto 不进手机端列表');
+    expect(bridge.count('permissionPresets.catalog'), 1);
+  });
+
+  testWidgets('权限：选中一档 → settings/mutate 带上 expectedRevision，并提示新会话生效', (tester) async {
+    final bridge = _PermissionBridge();
+    await pumpSettings(
+      tester,
+      SettingsScreen(registry: registry(), bridge: bridge),
+    );
+
+    await revealRow(tester, 'permission');
+    await tester.tap(find.byKey(const Key('settings-select-permission')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('仅可查看').last);
+    await tester.pumpAndSettle();
+
+    final payload = bridge.last('settings.mutate');
+    expect(payload, isNotNull, reason: '点选要真的写，不是只改本地状态');
+    expect(payload!['args'], <String, dynamic>{
+      'ns': 'permission',
+      'ops': [
+        {
+          'op': 'set',
+          'path': ['defaultPreset'],
+          'value': 'read-only',
+        }
+      ],
+      // 参数名是 expectedRevision（typert 描述符的第三项），不是 revision。
+      'expectedRevision': 7,
+    });
+    // 写入成功后重读目录：当前值跟着后端走。
+    expect(bridge.count('permissionPresets.catalog'), 2);
+    expect(find.textContaining('新会话默认权限'), findsWidgets);
+  });
+
+  testWidgets('权限：revision 冲突重读一次后重试，第二次成功', (tester) async {
+    final bridge = _PermissionBridge(conflictOnce: true);
+    await pumpSettings(
+      tester,
+      SettingsScreen(registry: registry(), bridge: bridge),
+    );
+
+    await revealRow(tester, 'permission');
+    await tester.tap(find.byKey(const Key('settings-select-permission')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('完全权限').last);
+    await tester.pumpAndSettle();
+
+    // 两次 describe（第一次 7 冲突 → 第二次读到 8）、两次 mutate。
+    expect(bridge.count('settings.describe'), 2);
+    expect(bridge.count('settings.mutate'), 2);
+    expect(bridge.last('settings.mutate')!['args']['expectedRevision'], 8);
+    expect(bridge.catalogDefault, 'danger-full-access');
+  });
+
+  testWidgets('快捷键 / 会话日志上传两行已删除', (tester) async {
     await pumpSettings(tester, SettingsScreen(registry: registry()));
-
-    for (final id in <String>['permission', 'shortcuts', 'session-log-upload']) {
-      await revealRow(tester, id);
-      expect(find.byKey(Key('settings-disabled-$id')), findsOneWidget, reason: id);
-      final row = find.byKey(Key('settings-row-$id'));
-      // 原因就在这一行里（内容区是懒列表，三行不一定同时在树上，所以按行断言）。
-      expect(
-        find.descendant(of: row, matching: find.text('桌面端专属')),
-        findsOneWidget,
-        reason: '$id 要写明为什么不可用',
-      );
-      // 禁用行里不能有开关 / 下拉 —— 那会变成一个点了没反应的假控件。
-      expect(
-        find.descendant(of: row, matching: find.byType(Switch)),
-        findsNothing,
-        reason: '$id 不该有开关',
-      );
-      expect(
-        find.descendant(of: row, matching: find.byType(PopupMenuButton<String>)),
-        findsNothing,
-        reason: '$id 不该有下拉',
-      );
-    }
+    expect(find.text('快捷键'), findsNothing);
+    expect(find.text('会话日志上传'), findsNothing);
+    expect(find.byKey(const Key('settings-row-shortcuts')), findsNothing);
+    expect(find.byKey(const Key('settings-row-session-log-upload')), findsNothing);
   });
 
   // ── 真假：外观与字号 ──────────────────────────────────────────────────
@@ -367,8 +459,12 @@ void main() {
   });
 
   // ── 账号与余额（未登录态） ────────────────────────────────────────────
+  //
+  // 登录链路（startSignIn → 轮询 → 浏览器 → signed-in / 取消 / 超时 / 退出）
+  // 在 `account_login_test.dart` 里逐条测；这里只钉住「没有桥时这一分区画成
+  // 什么样」——头像占位、未登录、两个入口都在，四个钱入口是禁用行。
 
-  testWidgets('账号分区是未登录态：头像占位 + 未登录 + 添加入口 + 退出登录禁用', (tester) async {
+  testWidgets('账号分区是未登录态：头像占位 + 未登录 + 登录/API Key 两个入口 + 钱入口禁用', (tester) async {
     await pumpSettings(tester, SettingsScreen(registry: registry()));
     await openTab(tester, 'account');
 
@@ -379,14 +475,17 @@ void main() {
       reason: '未登录态必须直说，不要显示一个假用户名',
     );
     expect(find.byKey(const Key('settings-row-add-api-key')), findsOneWidget);
+    // 两个入口都在：主操作是账号登录，旁边保留 API Key。
+    expect(find.byKey(const Key('account-sign-in')), findsOneWidget);
+    expect(find.byKey(const Key('account-api-key')), findsOneWidget);
 
     // 四个钱 / 账号入口 + 退出登录：都不可用，并且都有原因。
     for (final id in <String>['balance-grant', 'balance-topup', 'topup', 'more-account', 'logout']) {
       expect(find.byKey(Key('settings-disabled-$id')), findsOneWidget, reason: id);
     }
     expect(find.text('登录后可见'), findsNWidgets(4));
-    // 没有「登录」按钮：OAuth 下一轮做，这一轮不假装能登。
-    expect(find.text('登录'), findsNothing);
+    // 这一页不再有「下一轮接入」这种半成品措辞。
+    expect(find.textContaining('下一轮接入'), findsNothing);
   });
 
   testWidgets('添加 API Key：弹输入框，写明只存本机，取消不留痕', (tester) async {
@@ -421,27 +520,240 @@ void main() {
     expect(find.byKey(const Key('settings-disabled-deepseek-account')), findsOneWidget);
     expect(find.text('默认模型'), findsOneWidget);
     expect(find.byKey(const Key('llm-save')), findsOneWidget);
+    // OAuth 是下一轮，但副标题不能说「下一轮接入」——那会让人以为整块坏了。
+    expect(find.text('未登录 · 可使用下方 API Key'), findsOneWidget);
+    expect(find.textContaining('下一轮接入'), findsNothing);
     // 通用设置的条目不在这一页。
     expect(find.byKey(const Key('settings-row-appearance')), findsNothing);
   });
 
-  testWidgets('添加模型提供商：展开两项，点了给「下一轮接入」说明', (tester) async {
-    await pumpSettings(tester, SettingsScreen(registry: registry()));
-    await openTab(tester, 'models');
+  // ── 模型：两个「添加模型提供商」入口都是真的 ────────────────────────────
+  //
+  // 这一组用假通道（`ai.dsh/host`）。保存路径的唯一可观察行为就是「调一次
+  // setLlmConfig，参数是那四个字段」，把它记下来断言比事后读文件可靠 ——
+  // 而且能证明「校验不过时**一次都没发**」，这用文件读不出来。
 
-    expect(find.text('第三方模型提供商'), findsNothing, reason: '默认收起');
-    await tester.tap(find.byKey(const Key('settings-row-model-providers')));
-    await tester.pumpAndSettle();
+  group('添加模型提供商', () {
+    final messenger = TestDefaultBinaryMessengerBinding.instance!.defaultBinaryMessenger;
+    const channel = MethodChannel('ai.dsh/host');
+    late List<MethodCall> calls;
 
-    expect(find.text('第三方模型提供商'), findsOneWidget);
-    expect(find.text('自定义模型 API'), findsOneWidget);
+    void mockHost() {
+      calls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        switch (call.method) {
+          case 'llmConfig':
+            // 空配置：表单打开时是三格空 + 默认协议。
+            return <String, dynamic>{};
+          case 'setLlmConfig':
+            return true;
+          default:
+            return null;
+        }
+      });
+    }
 
-    await tester.tap(find.byKey(const Key('settings-row-provider-third-party')));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const Key('next-round-dialog')), findsOneWidget);
-    expect(find.textContaining('这个入口下一轮接入'), findsOneWidget);
-    await tester.tap(find.byKey(const Key('next-round-close')));
-    await tester.pumpAndSettle();
+    tearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    /// 打开「模型」→ 展开「添加模型提供商」。
+    Future<void> expandProviders(WidgetTester tester) async {
+      await openTab(tester, 'models');
+      await tester.tap(find.byKey(const Key('settings-row-model-providers')));
+      await tester.pumpAndSettle();
+    }
+
+    TextField fieldAt(WidgetTester tester, Key key) =>
+        tester.widget<TextField>(find.byKey(key));
+
+    testWidgets('自定义模型 API：滚到表单、协议预选，没有占位弹窗', (tester) async {
+      mockHost();
+      await pumpSettings(tester, SettingsScreen(registry: registry()));
+      await expandProviders(tester);
+
+      await tester.tap(find.byKey(const Key('settings-row-provider-custom-api')));
+      await tester.pumpAndSettle();
+
+      final baseUrl = find.byKey(const Key('llm-base-url'));
+      expect(baseUrl, findsOneWidget);
+      // 「可见」是真滚动过：表单在 1200 高的视口里，不在屏幕外。
+      final rect = tester.getRect(baseUrl);
+      expect(rect.top, greaterThanOrEqualTo(0));
+      expect(rect.bottom, lessThanOrEqualTo(1200));
+      expect(fieldAt(tester, const Key('llm-base-url')).controller!.text, isEmpty);
+      expect(fieldAt(tester, const Key('llm-model')).controller!.text, isEmpty);
+      expect(fieldAt(tester, const Key('llm-api-key')).controller!.text, isEmpty);
+      expect(
+        tester.widget<DropdownButton<String>>(find.byKey(const Key('llm-protocol'))).value,
+        kDefaultLlmProtocol,
+        reason: '自定义入口把协议回到默认值',
+      );
+      // 占位弹窗与那句「下一轮接入」都不在了。
+      expect(find.byKey(const Key('next-round-dialog')), findsNothing);
+      expect(find.textContaining('下一轮接入'), findsNothing);
+    });
+
+    testWidgets('第三方模型提供商：真实列表，含 DeepSeek / OpenAI / Anthropic / 自定义', (tester) async {
+      mockHost();
+      await pumpSettings(tester, SettingsScreen(registry: registry()));
+      await expandProviders(tester);
+
+      await tester.tap(find.byKey(const Key('settings-row-provider-third-party')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('provider-picker')), findsOneWidget);
+      expect(find.byKey(const Key('provider-option-deepseek')), findsOneWidget);
+      expect(find.byKey(const Key('provider-option-openai')), findsOneWidget);
+      expect(find.byKey(const Key('provider-option-anthropic')), findsOneWidget);
+      expect(find.byKey(const Key('provider-option-$kCustomProviderId')), findsOneWidget);
+      expect(find.text('DeepSeek 官方 API'), findsOneWidget);
+      expect(find.text('OpenAI'), findsOneWidget);
+      expect(find.text('Anthropic'), findsOneWidget);
+      expect(find.text('自定义'), findsOneWidget);
+      expect(find.textContaining('下一轮接入'), findsNothing);
+      // 列表里每家都得说自己用哪个协议 —— 选完才发现协议不对就晚了。
+      for (final spec in kThirdPartyProviders) {
+        expect(kLlmProtocols.contains(spec.protocol), isTrue, reason: spec.id);
+      }
+    });
+
+    testWidgets('选 DeepSeek：BASE URL 与模型按仓库常量预填', (tester) async {
+      mockHost();
+      await pumpSettings(tester, SettingsScreen(registry: registry()));
+      await expandProviders(tester);
+      await tester.tap(find.byKey(const Key('settings-row-provider-third-party')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('provider-option-deepseek')));
+      await tester.pumpAndSettle();
+
+      final spec = providerById('deepseek')!;
+      // 值本身也钉住：常量表被改错时这条会先红。
+      expect(spec.baseURL, 'https://api.deepseek.com/v1');
+      expect(spec.model, 'deepseek-chat');
+      expect(fieldAt(tester, const Key('llm-base-url')).controller!.text, spec.baseURL);
+      expect(fieldAt(tester, const Key('llm-model')).controller!.text, spec.model);
+      expect(
+        tester.widget<DropdownButton<String>>(find.byKey(const Key('llm-protocol'))).value,
+        'openai-completions',
+      );
+      // 列表关掉了，也没替用户把 key 写进去，更没落盘。
+      expect(find.byKey(const Key('provider-picker')), findsNothing);
+      expect(fieldAt(tester, const Key('llm-api-key')).controller!.text, isEmpty);
+      expect(calls.where((c) => c.method == 'setLlmConfig'), isEmpty, reason: '预填不写盘');
+    });
+
+    testWidgets('自定义 → 选「自定义」回到同一个清空流程', (tester) async {
+      mockHost();
+      await pumpSettings(tester, SettingsScreen(registry: registry()));
+      await expandProviders(tester);
+      // 先把手填的值放进去，再走「自定义」，确认它真的清空。
+      await tester.enterText(find.byKey(const Key('llm-base-url')), 'https://old.example/v1');
+      await tester.enterText(find.byKey(const Key('llm-model')), 'old-model');
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('settings-row-provider-third-party')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('provider-option-$kCustomProviderId')));
+      await tester.pumpAndSettle();
+
+      expect(fieldAt(tester, const Key('llm-base-url')).controller!.text, isEmpty);
+      expect(fieldAt(tester, const Key('llm-model')).controller!.text, isEmpty);
+      expect(find.byKey(const Key('provider-picker')), findsNothing);
+    });
+
+    testWidgets('保存：不合格就一行都不发，错误落在对应的输入框上', (tester) async {
+      mockHost();
+      await pumpSettings(tester, SettingsScreen(registry: registry()));
+      await openTab(tester, 'models');
+
+      // 1) 三格全空
+      await tester.ensureVisible(find.byKey(const Key('llm-save')));
+      await tester.tap(find.byKey(const Key('llm-save')));
+      await tester.pumpAndSettle();
+      expect(calls.where((c) => c.method == 'setLlmConfig'), isEmpty);
+      expect(find.text('请填写 BASE URL'), findsOneWidget);
+      expect(find.text('请填写模型名'), findsOneWidget);
+      expect(find.text('请填写 API Key'), findsOneWidget);
+
+      // 2) BASE URL 不是 http(s)
+      await tester.enterText(find.byKey(const Key('llm-base-url')), 'api.deepseek.com/v1');
+      await tester.enterText(find.byKey(const Key('llm-model')), 'deepseek-chat');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('llm-save')));
+      await tester.pumpAndSettle();
+      expect(calls.where((c) => c.method == 'setLlmConfig'), isEmpty);
+      expect(find.text('BASE URL 必须以 http:// 或 https:// 开头'), findsOneWidget);
+      expect(find.text('请填写 API Key'), findsOneWidget, reason: 'key 空仍然拦着');
+
+      // 3) 只差 key：仍然不发
+      await tester.enterText(find.byKey(const Key('llm-base-url')), 'https://api.deepseek.com/v1');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('llm-save')));
+      await tester.pumpAndSettle();
+      expect(calls.where((c) => c.method == 'setLlmConfig'), isEmpty);
+      expect(find.byKey(const Key('llm-hint')), findsNothing, reason: '没保存就别报成功');
+    });
+
+    testWidgets('保存：填齐后发 setLlmConfig，payload 正确，提示重启运行时', (tester) async {
+      mockHost();
+      await pumpSettings(tester, SettingsScreen(registry: registry()));
+      await expandProviders(tester);
+      // 走一遍真实路径：选 DeepSeek 预填 → 只补 key → 保存。
+      await tester.tap(find.byKey(const Key('settings-row-provider-third-party')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('provider-option-deepseek')));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byKey(const Key('llm-api-key')), 'sk-test-123');
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('llm-save')));
+      await tester.tap(find.byKey(const Key('llm-save')));
+      await tester.pumpAndSettle();
+
+      final sent = calls.where((c) => c.method == 'setLlmConfig').toList();
+      expect(sent, hasLength(1));
+      expect(sent.single.arguments, <String, dynamic>{
+        'baseURL': 'https://api.deepseek.com/v1',
+        'model': 'deepseek-chat',
+        'protocol': 'openai-completions',
+        'apiKey': 'sk-test-123',
+      });
+      expect(find.text('已保存，重启运行时后生效'), findsOneWidget);
+    });
+
+    testWidgets('360 宽的手机上列表不溢出（模型 id + 协议名很长）', (tester) async {
+      mockHost();
+      await pumpSettings(
+        tester,
+        SettingsScreen(registry: registry()),
+        size: const Size(360, 640),
+      );
+      await openTab(tester, 'models');
+      await revealRow(tester, 'model-providers');
+      await tester.tap(find.byKey(const Key('settings-row-model-providers')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings-row-provider-third-party')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('provider-picker')), findsOneWidget);
+      expect(find.byKey(const Key('provider-option-anthropic')), findsOneWidget);
+      // 溢出会以 FlutterError 的形式冒出来，这里显式收掉并断言为 null。
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('API Key 默认遮挡，点「显示」才明文', (tester) async {
+      mockHost();
+      await pumpSettings(tester, SettingsScreen(registry: registry()));
+      await openTab(tester, 'models');
+
+      const key = Key('llm-api-key');
+      expect(tester.widget<TextField>(find.byKey(key)).obscureText, isTrue);
+      expect(find.text('显示'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('llm-api-key-toggle')));
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(find.byKey(key)).obscureText, isFalse);
+      expect(find.text('隐藏'), findsOneWidget);
+    });
   });
 
   // ── 内置插件 ──────────────────────────────────────────────────────────
@@ -524,12 +836,12 @@ void main() {
     await pumpSettings(tester, SettingsScreen(registry: registry()));
     expect(find.textContaining('plugin-'), findsNothing);
     expect(find.byKey(const Key('settings-tabs')), findsOneWidget);
-    // 五个内置分区，不多不少。
+    // 六个内置分区（含本项目自有的「手机助手」），不多不少。
     final cells = find.descendant(
       of: find.byKey(const Key('settings-tabs')),
       matching: find.byType(InkWell),
     );
-    expect(tester.widgetList(cells).length, 5);
+    expect(tester.widgetList(cells).length, 6);
   });
 
   // ── Agent 预设 ────────────────────────────────────────────────────────
@@ -588,12 +900,17 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('让 Agent 帮我创建预设模式：给一句说明，不静默', (tester) async {
-    await pumpSettings(tester, SettingsScreen(registry: registry()));
+  testWidgets('让 Agent 帮我创建预设模式：把起草提示词交给回调预填，不再弹「下一轮接入」', (tester) async {
+    String? draft;
+    await pumpSettings(
+      tester,
+      SettingsScreen(registry: registry(), onCreateSessionWithDraft: (d) async => draft = d),
+    );
     await openTab(tester, 'agent-presets');
     await tester.tap(find.byKey(const Key('settings-row-preset-create-by-agent')));
     await tester.pumpAndSettle();
-    expect(find.textContaining('下一轮接入'), findsOneWidget);
+    expect(draft, kCreatePresetDraft, reason: '提示词要预填到新建的会话输入框（实现方负责建会话）');
+    expect(find.textContaining('下一轮接入'), findsNothing);
   });
 
   // ── 宽窄两条分支的几何 ────────────────────────────────────────────────
@@ -714,4 +1031,103 @@ void main() {
     await pumpSettings(tester, SettingsScreen(registry: registry()), size: const Size(800, 600));
     await sweepSections(tester);
   });
+}
+
+/// 权限预设的假后端。
+///
+/// 只回答设置页真正会发的三个端点，参数形状照 typert 描述符：
+/// `permissionPresets/catalog`（无参）、`settings/describe`（无参）、
+/// `settings/mutate`（`ns` / `ops` / `expectedRevision`）。
+class _PermissionBridge implements HarnessBridge {
+  _PermissionBridge({this.conflictOnce = false});
+
+  /// 第一次 `settings.mutate` 回一次 revision 冲突（模拟别人刚改过）。
+  final bool conflictOnce;
+
+  final List<Map<String, dynamic>> commands = <Map<String, dynamic>>[];
+
+  /// 当前默认档，写入会改它 —— 「写成功后重读目录」因此能读到新值。
+  String catalogDefault = 'workspace-write';
+
+  int _revision = 7;
+  int _mutates = 0;
+
+  @override
+  Stream<Map<String, dynamic>> get events => const Stream<Map<String, dynamic>>.empty();
+
+  @override
+  void send(Map<String, dynamic> command) {}
+
+  @override
+  void dispose() {}
+
+  static String keyOf(Map<String, dynamic> c) => '${c['ns']}.${c['method']}';
+
+  int count(String key) => commands.where((c) => keyOf(c) == key).length;
+
+  Map<String, dynamic>? last(String key) {
+    for (final c in commands.reversed) {
+      if (keyOf(c) == key) return c;
+    }
+    return null;
+  }
+
+  static Map<String, dynamic> _option(String id, [String? name]) =>
+      <String, dynamic>{'value': id, if (name != null) 'name': name};
+
+  @override
+  Future<Map<String, dynamic>> request(
+    Map<String, dynamic> command, {
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    commands.add(command);
+    switch (keyOf(command)) {
+      case 'permissionPresets.catalog':
+        final tiers = <Map<String, dynamic>>[
+          _option('read-only', 'read-only'),
+          _option('workspace-write', 'workspace-write'),
+          _option('danger-full-access', 'danger-full-access'),
+        ];
+        return <String, dynamic>{
+          't': 'rpc',
+          'v': <String, dynamic>{
+            // `options` 比 `defaultOptions` 多一个 auto：手机端必须滤掉它。
+            'options': <Map<String, dynamic>>[...tiers, _option('auto', 'Auto review')],
+            'defaultOptions': tiers,
+            'defaultPreset': catalogDefault,
+          },
+        };
+      case 'settings.describe':
+        return <String, dynamic>{
+          't': 'rpc',
+          'v': <String, dynamic>{
+            'writable': true,
+            'namespaces': <Map<String, dynamic>>[
+              <String, dynamic>{'ns': 'permission', 'revision': _revision},
+            ],
+          },
+        };
+      case 'settings.mutate':
+        _mutates += 1;
+        if (conflictOnce && _mutates == 1) {
+          // 别人先写了一版：revision 前进一格，这一发被拒。
+          _revision += 1;
+          throw const HarnessCommandError('settings/conflict', 'expected 7, actual 8');
+        }
+        final args = Map<String, dynamic>.from(command['args'] as Map);
+        final ops = (args['ops'] as List).whereType<Map>().toList();
+        for (final op in ops) {
+          if (op['op'] == 'set' && '${(op['path'] as List).first}' == 'defaultPreset') {
+            catalogDefault = '${op['value']}';
+          }
+        }
+        _revision += 1;
+        return <String, dynamic>{
+          't': 'rpc',
+          'v': <String, dynamic>{'ns': 'permission', 'revision': _revision},
+        };
+    }
+    // 账号那几个读（initState 里会发）：这里不关心，回一条错误让它安静降级。
+    throw HarnessCommandError('not-a-fixture', keyOf(command));
+  }
 }

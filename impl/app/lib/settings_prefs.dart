@@ -48,6 +48,39 @@ class SettingsKeys {
 
   /// 「设为新任务默认」记下的预设 id。
   static const String agentPresetDefault = 'settings.agentPresetDefault';
+
+  /// 内置插件「网页视图」的开关：`true` / `false`（默认 false）。
+  ///
+  /// 键名**故意**不是 `settings.` 前缀，而是 `plugins.`：这不是"用户偏好"，
+  /// 而是"某个内置插件装没装/开没开"，而且它有两个读者 ——
+  ///   * Dart 侧（`webview_gate.dart` → 渲染器第二道闸）；
+  ///   * Node 侧（`src/webview/policy.mjs` → `iframe` 序列化）。
+  /// 两边读的是**同一个键、同一个文件**（`filesDir/settings.json`），这是"只有
+  /// 一份真值"的实现方式；键名再改成 `settings.*` 会让人以为是纯界面偏好。
+  static const String webviewEnabled = 'plugins.webview.enabled';
+
+  /// 首启权限引导是否已经看过/跳过：`true` / `false`。
+  ///
+  /// 键名带 `onboarding.` 前缀而不是 `settings.`：它不是「用户偏好」，而是
+  /// 「这台设备上这个一次性流程走过没有」。混进设置项之后，用户在「查看配置」
+  /// 里会看到一条他从来没改过的值，还会以为是自己设的。
+  static const String onboardingPermissionsDone = 'onboarding.permissionsDone';
+
+  /// 会话列表「手动排序」的顺序：存一个 **JSON 数组**（`["session-…", …]`）。
+  ///
+  /// 用 `sessions.` 前缀而不是 `settings.`：这是列表的视图状态，不是设置项
+  /// （与 `onboarding.permissionsDone` 同一个理由）。值是数组而不是逗号拼接：
+  /// 会话 id 里出现过 `-`、`.`，用分隔符拼会在某个 id 上悄悄裂开。
+  static const String sessionsManualOrder = 'sessions.manualOrder';
+
+  /// 会话列表「按工作区」里**折叠起来**的分组：存一个 **JSON 数组**，元素是
+  /// 分组的键，也就是会话的工作目录路径（`cwd`，见 `session_list.dart` 的
+  /// `workspaceGroupKey`）。
+  ///
+  /// 和 `sessions.manualOrder` 一样是视图状态而不是设置项，所以同 `sessions.`
+  /// 前缀。存路径而不是分组下标：下标会随会话更新漂移（来一条新会话，收起来的
+  /// 那一组就变成别的组了）；也不存标题，两个目录都叫 `bar` 是常事。
+  static const String sessionsCollapsedGroups = 'sessions.collapsedGroups';
 }
 
 /// 键值 + JSON 文件的一层薄存储。
@@ -123,6 +156,28 @@ class SettingsStore {
     return v == 'true' || v == '1';
   }
 
+  /// 读一个字符串数组（存的是 JSON 数组）。坏 JSON / 不是数组都当空表 ——
+  /// 一个坏偏好不该让会话列表打不开。
+  List<String> stringListOf(String key) {
+    final raw = _values[key];
+    if (raw == null || raw.isEmpty) return const <String>[];
+    try {
+      final decoded = json.decode(raw);
+      if (decoded is List) {
+        return decoded.whereType<String>().where((e) => e.isNotEmpty).toList();
+      }
+    } catch (_) {
+      // 落到下面的空表。
+    }
+    return const <String>[];
+  }
+
+  /// 写一个字符串数组（编码成 JSON 数组）。空表也照写 —— 「恢复默认排序」要
+  /// 把这一项**清空**，跳过写入会让旧顺序在下次启动时复活。
+  void putStringList(String key, List<String> value) {
+    put(key, json.encode(value));
+  }
+
   /// 写一个值（同步改内存，异步落盘）。值没变就不写文件。
   void put(String key, String value) {
     if (_values[key] == value) return;
@@ -132,6 +187,14 @@ class SettingsStore {
 
   /// 写一个布尔值。
   void putBool(String key, bool value) => put(key, value ? 'true' : 'false');
+
+  /// 立即落盘并等待写完成。
+  ///
+  /// [put] 触发的写是"尽力而为"的异步落盘（`unawaited`），对设置页够用：用户
+  /// 改完外观继续用，下次启动读到的就是他改的值。但首启引导要的是更强的保证 ——
+  /// 用户点「完成」之后可能立刻在最近任务里划掉应用，若写还在路上，下次启动会
+  /// 再弹一遍引导。所以那条路径显式 `await flush()`。
+  Future<void> flush() => _flush();
 
   /// 把整份键值写回文件。落盘失败不影响内存里的值（下次打开还是默认值，
   /// 但至少这一轮用户看到的是自己刚选的）。

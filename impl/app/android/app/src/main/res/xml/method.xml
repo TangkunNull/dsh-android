@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  「DSH 输入法」的输入法子类型声明。
+
+  * `imeSubtypeMode="keyboard"` 是唯一合法的模式值，虽然我们没有键盘界面 —— 系统
+    的输入法子类型只有 keyboard / voice / handwriting 三种，而我们借用的是「能拿到
+    InputConnection」这条通路，形式上属于键盘类。
+  * 不声明 `imeSubtypeLocale`：声明了就会在系统的语言列表里多出一项「DSH 输入法
+    （中文）」，而我们的输入法接受任意 Unicode（提交什么就是什么），标成某个具体
+    语言反而是错的。
+  * `isDefault` 留空：不能把自己设成默认输入法，必须由用户在系统设置里选。
+-->
+<input-method xmlns:android="http://schemas.android.com/apk/res/android">
+    <subtype
+        android:imeSubtypeMode="keyboard"
+        android:label="DSH 输入法" />
+</input-method>

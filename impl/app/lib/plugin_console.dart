@@ -76,6 +76,44 @@ String reasonText(String? code) {
   }
 }
 
+/// 内置安装器（没有 pnpm 的设备）特有的失败码。
+///
+/// 这张表与 `node/installer/index.mjs` 文件头的失败码表逐条对应。分开写是因为
+/// 它们出现的位置不同：pnpm 路径把失败放在 `packageResult.kind`，内置安装器
+/// 同时放在 `error.code` 与 `packageResult.kind`（桥翻译成同一种 ChangeResult）。
+/// 两条路径最终都由 [changeFailureText] 收口，用户看到的是一句话，不是错误码。
+String _builtinFailureText(String? code) {
+  switch (code) {
+    case 'unsupported-spec':
+      return '只支持 npm 包名：git 地址、本地目录、file: 链接在手机上装不了';
+    case 'native-build-unsupported':
+      return '这个包安装时要运行脚本或编译原生代码，手机上不执行安装脚本';
+    case 'version-conflict':
+      // 已退役：内置安装器改成嵌套布局后不再产出这个码（同名不同版本现在装到
+      // `node_modules/<依赖方>/node_modules/<name>`）。文案留着是为了让历史
+      // 记录里已经出现的失败仍能显示成人话。
+      return '依赖里有同名不同版本，请先移除冲突的插件';
+    case 'dependency-cycle':
+      return '这两个插件互相依赖且版本对不上，装不出稳定的依赖树，请先移除其中一个';
+    case 'broken-package':
+      return '包装上了但加载不了（包里的入口文件缺失或写错），已回滚这次安装';
+    case 'unsafe-entry':
+      return '这个包的压缩包里含有越界路径或符号链接，已拒绝安装';
+    case 'too-large':
+      return '这个包超过手机上安装器的体积上限（64 MB），已拒绝下载';
+    case 'bad-tarball':
+      return '下载到的包结构不对（不是有效的 npm 压缩包）';
+    case 'write-failed':
+      return '写入 profile 目录失败，请检查存储空间后重试';
+    case 'profile-missing':
+      return '找不到当前 profile，无法安装';
+    case 'semver-missing':
+      return '运行时缺少 semver，无法解析版本范围（安装包可能不完整）';
+    default:
+      return '';
+  }
+}
+
 /// `packageResult.kind` 的人话版本。安装失败时用户唯一能看懂的东西。
 String _packageKindText(String? kind) {
   switch (kind) {
@@ -100,7 +138,8 @@ String _packageKindText(String? kind) {
     case 'unknown':
       return '安装命令退出异常';
     default:
-      return '';
+      // 内置安装器的码在 error.code 里已经翻译过一次；这里兜住「只有 kind」的情形。
+      return _builtinFailureText(kind);
   }
 }
 
@@ -131,7 +170,13 @@ String changeFailureText(PluginChange c) {
     case 'operation-error':
       break;
     default:
-      if (c.errorCode != null) return reasonText(c.errorCode);
+      if (c.errorCode != null) {
+        // 内置安装器与 pnpm 路径共用这批码；不认识的码仍然原样显示，
+        // 「显示 code」比「显示未知原因」更利于回报问题。
+        final builtin = _builtinFailureText(c.errorCode);
+        if (builtin.isNotEmpty) return builtin;
+        return reasonText(c.errorCode);
+      }
   }
   final kind = _packageKindText(c.packageKind);
   if (kind.isNotEmpty) return kind;
@@ -514,11 +559,26 @@ class _BundleDetailPageState extends State<BundleDetailPage> {
   String? _error;
   String _query = '';
 
+  /// 包内长说明（`pluginManager/readBundleDetail`）。null + [_docError] == null
+  /// 表示还在读；`status == 'none'` 表示这个包没有提供文档。
+  BundleDocument? _doc;
+  bool _loadingDoc = true;
+  String? _docError;
+  bool _docExpanded = false;
+
+  /// 比已装版本更新的发布版本（`pluginManager/listVersions`）。
+  PluginVersionList? _versions;
+  bool _loadingVersions = true;
+  String? _versionsError;
+
   @override
   void initState() {
     super.initState();
     _bundle = widget.initial;
     unawaited(_load());
+    // 文档和版本各自独立失败：说明读不到不该让详情页少一半内容。
+    unawaited(_loadDoc());
+    unawaited(_loadVersions());
   }
 
   Future<void> _load() async {
@@ -536,6 +596,48 @@ class _BundleDetailPageState extends State<BundleDetailPage> {
       setState(() {
         _loading = false;
         _error = '$e';
+      });
+    }
+  }
+
+  Future<void> _loadDoc() async {
+    setState(() {
+      _loadingDoc = true;
+      _docError = null;
+    });
+    try {
+      final doc = await widget.api.readBundleDetail(widget.name);
+      if (!mounted) return;
+      setState(() {
+        _doc = doc;
+        _loadingDoc = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingDoc = false;
+        _docError = '$e';
+      });
+    }
+  }
+
+  Future<void> _loadVersions() async {
+    setState(() {
+      _loadingVersions = true;
+      _versionsError = null;
+    });
+    try {
+      final list = await widget.api.listVersions(widget.name);
+      if (!mounted) return;
+      setState(() {
+        _versions = list;
+        _loadingVersions = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingVersions = false;
+        _versionsError = '$e';
       });
     }
   }
@@ -560,12 +662,44 @@ class _BundleDetailPageState extends State<BundleDetailPage> {
         return;
       }
       widget.onChanged?.call();
-      if (change.needsRestart) _toast('$_tRestartNotice已保存，重启后生效。');
+      // 组件开关的后端结果是 `applied` / `restart-required` / `overridden`
+      // 三种，说清是哪一种 —— 只说「成功」会让用户回到列表里发现没变。
+      final action = enabled ? '已启用' : '已停用';
+      if (change.needsRestart) {
+        _toast('「${part.title}」$action，需要重启运行时生效。${_restartReasonText(change.restartReason)}');
+      } else if (change.application == 'overridden') {
+        _toast('「${part.title}」$action，但被更高优先级的配置覆盖了。');
+      } else {
+        _toast('「${part.title}」$action，已生效。');
+      }
       await _load();
     } catch (e) {
       if (!mounted) return;
       _toast('${enabled ? '启用' : '停用'}组件失败：$e');
     }
+  }
+
+  /// 版本更新。`pluginManager/updateBundle` 是一次阻塞调用（先查注册表、
+  /// 再卸旧版、再装新版），没有可轮询的中间状态，所以进度是「一个不可关的
+  /// 对话框 + 已用时长 + 取消按钮」，与安装对话框同形。
+  Future<void> _openUpdate(PluginVersionOption target) async {
+    final from = _versions?.installed ?? _bundle?.version ?? '';
+    final done = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => UpdateBundleDialog(
+        api: widget.api,
+        name: widget.name,
+        from: from,
+        to: target.version,
+        registry: _versions?.registry,
+      ),
+    );
+    if (!mounted) return;
+    // 不管成功失败都重拉：失败时旧版可能已被装回来，版本号会变。
+    await _load();
+    await _loadVersions();
+    if (done == true) widget.onChanged?.call();
   }
 
   Future<void> _confirmRemove() async {
@@ -754,6 +888,242 @@ class _BundleDetailPageState extends State<BundleDetailPage> {
             ),
         ]),
       ],
+      ..._versionsSection(t),
+      ..._docSection(t),
+    ];
+  }
+
+  // ---- 版本与更新 -------------------------------------------------------------
+
+  /// 版本区。
+  ///
+  /// `listVersions` 只回「比已装版本更新」的版本，所以：
+  ///
+  ///   * `listed` + 空列表 = 已是最新（说一句「已是最新版本」，不是错误）；
+  ///   * `listed` + 有列表 = 可更新，按钮装在最新那个**可安装**的版本上
+  ///     （没声明 bundle 或与当前 DSH 不兼容的版本不能换上去）；
+  ///   * `refused` = 这个包根本不在注册表上（git/本地装、内置包），
+  ///     那是常态，按提示语显示而不是报错。
+  List<Widget> _versionsSection(DshTokens t) {
+    if (_loadingVersions) {
+      return [
+        _GroupLabel('版本'),
+        Padding(
+          padding: const EdgeInsets.only(left: 2, bottom: 6),
+          child: Row(children: [
+            SizedBox(width: 11, height: 11, child: CircularProgressIndicator(strokeWidth: 1.6, color: t.labelTertiary)),
+            const SizedBox(width: 8),
+            Text('正在查询新版本…', style: TextStyle(fontSize: DshTokens.fontMicro, color: t.labelTertiary)),
+          ]),
+        ),
+      ];
+    }
+    if (_versionsError != null) {
+      return [
+        _GroupLabel('版本'),
+        _Notice(
+          key: const Key('bundle-versions-error'),
+          text: '读不到版本列表\n$_versionsError',
+          tone: t.stateError,
+          action: _TextAction(label: _tRetry, icon: Icons.refresh, onTap: () => unawaited(_loadVersions())),
+        ),
+      ];
+    }
+    final list = _versions;
+    if (list == null) return const <Widget>[];
+    if (!list.listed) {
+      return [
+        _GroupLabel('版本'),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(2, 0, 2, 6),
+          child: Text(
+            list.refusalLabel,
+            key: const Key('bundle-versions-refused'),
+            style: TextStyle(fontSize: DshTokens.fontMicro, height: 1.5, color: t.labelTertiary),
+          ),
+        ),
+      ];
+    }
+    final newest = list.newestInstallable;
+    if (newest == null) {
+      return [
+        _GroupLabel('版本'),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(2, 0, 2, 6),
+          child: Text(
+            list.versions.isEmpty
+                ? '已是最新版本（v${list.installed}）。'
+                : '注册表里没有可用的更新版本（已装 v${list.installed}）。',
+            key: const Key('bundle-versions-latest'),
+            style: TextStyle(fontSize: DshTokens.fontMicro, height: 1.5, color: t.labelTertiary),
+          ),
+        ),
+      ];
+    }
+    return [
+      _GroupLabel('版本'),
+      _Card(children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 10, 14, 6),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '可更新到 v${newest.version}',
+                      key: const Key('bundle-update-available'),
+                      style: TextStyle(fontSize: DshTokens.fontSecondary, fontWeight: FontWeight.w500, color: t.labelPrimary),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '当前 v${list.installed}'
+                      '${list.versions.length > 1 ? ' · 共 ${list.versions.length} 个新版本' : ''}'
+                      '${list.omitted > 0 ? ' · 另有 ${list.omitted} 个未列出' : ''}',
+                      style: TextStyle(fontSize: DshTokens.fontMicro, color: t.labelTertiary),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (widget.readOnly)
+                Text('只读', style: TextStyle(fontSize: DshTokens.fontMicro, color: t.labelTertiary))
+              else
+                ElevatedButton(
+                  key: const Key('bundle-update-run'),
+                  onPressed: () => unawaited(_openUpdate(newest)),
+                  style: ElevatedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+                    minimumSize: const Size(0, 30),
+                  ),
+                  child: const Text('更新', style: TextStyle(fontSize: DshTokens.fontCaption)),
+                ),
+            ],
+          ),
+        ),
+        for (final v in list.versions.take(5))
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
+            child: Row(children: [
+              Text(
+                'v${v.version}',
+                style: TextStyle(fontSize: DshTokens.fontMicro, fontFamily: 'monospace', color: t.labelSecondary),
+              ),
+              const SizedBox(width: 6),
+              if (v.prerelease)
+                Text('预发布', style: TextStyle(fontSize: 10, color: t.stateWarn)),
+              if (!v.bundle) ...[
+                const SizedBox(width: 6),
+                Text('未声明组合包，不能替换', style: TextStyle(fontSize: 10, color: t.stateWarn)),
+              ],
+              if (v.incompatibleReason != null) ...[
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '不兼容：${v.incompatibleReason}',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 10, color: t.stateWarn),
+                  ),
+                ),
+              ] else if (v.deprecated != null) ...[
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '已弃用：${v.deprecated}',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 10, color: t.stateWarn),
+                  ),
+                ),
+              ],
+            ]),
+          ),
+      ]),
+    ];
+  }
+
+  // ---- 包内说明 ---------------------------------------------------------------
+
+  /// 长说明（`meta.detail` 指名的语言文件 > 包内 README）。
+  ///
+  /// 没有 Markdown 渲染器，按纯文本摘要显示（`summaryOf`）。默认收起到 12 行：
+  /// README 动辄几百行，全铺开会把「组件开关」压到看不见 —— 那才是这一页的
+  /// 主要动作。
+  List<Widget> _docSection(DshTokens t) {
+    if (_loadingDoc) {
+      return [
+        _GroupLabel('说明'),
+        Padding(
+          padding: const EdgeInsets.only(left: 2, bottom: 6),
+          child: Text('正在读取说明…', style: TextStyle(fontSize: DshTokens.fontMicro, color: t.labelTertiary)),
+        ),
+      ];
+    }
+    if (_docError != null) {
+      return [
+        _GroupLabel('说明'),
+        _Notice(
+          key: const Key('bundle-doc-error'),
+          text: '读不到插件说明\n$_docError',
+          tone: t.stateError,
+          action: _TextAction(label: _tRetry, icon: Icons.refresh, onTap: () => unawaited(_loadDoc())),
+        ),
+      ];
+    }
+    final doc = _doc;
+    if (doc == null || !doc.found) {
+      return [
+        _GroupLabel('说明'),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(2, 0, 2, 6),
+          child: Text(
+            '这个包没有提供长说明（既没有语言文件也没有 README）。',
+            key: const Key('bundle-doc-none'),
+            style: TextStyle(fontSize: DshTokens.fontMicro, height: 1.5, color: t.labelTertiary),
+          ),
+        ),
+      ];
+    }
+    final text = summaryOfMarkdown(doc.markdown, expanded: _docExpanded);
+    return [
+      _GroupLabel('说明'),
+      _Card(children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 10, 14, 4),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '来源：${doc.originLabel}${doc.path.isEmpty ? '' : ' · ${doc.path}'}',
+                style: TextStyle(fontSize: DshTokens.fontMicro, color: t.labelTertiary),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                text,
+                key: const Key('bundle-doc-markdown'),
+                style: TextStyle(fontSize: DshTokens.fontCaption, height: 1.6, color: t.labelSecondary),
+              ),
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(10, 0, 10, 6),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton(
+              key: const Key('bundle-doc-toggle'),
+              onPressed: () => setState(() => _docExpanded = !_docExpanded),
+              style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2)),
+              child: Text(
+                _docExpanded ? '收起' : '展开全文',
+                style: TextStyle(fontSize: DshTokens.fontCaption, color: t.link),
+              ),
+            ),
+          ),
+        ),
+      ]),
     ];
   }
 }
@@ -773,7 +1143,20 @@ class InstallDialog extends StatefulWidget {
   final PluginApi api;
   final PluginRegistries? registries;
 
-  const InstallDialog({super.key, required this.api, this.registries});
+  /// 预填的 spec。插件市场的「安装」把条目自带的 `install.spec` 传进来 ——
+  /// 用户点的是市场里的那一项，不该再让他在输入框里把包名重打一遍。
+  final String? initialSpec;
+
+  /// 优先问的注册表（市场条目的 `install.registry`）。null = 让 pnpm 自己决定。
+  final String? registry;
+
+  const InstallDialog({
+    super.key,
+    required this.api,
+    this.registries,
+    this.initialSpec,
+    this.registry,
+  });
 
   @override
   State<InstallDialog> createState() => _InstallDialogState();
@@ -788,11 +1171,18 @@ Future<bool> showInstallDialog(
   BuildContext context, {
   required PluginApi api,
   PluginRegistries? registries,
+  String? initialSpec,
+  String? registry,
 }) async {
   final installed = await showDialog<bool>(
     context: context,
     barrierDismissible: false,
-    builder: (_) => InstallDialog(api: api, registries: registries),
+    builder: (_) => InstallDialog(
+      api: api,
+      registries: registries,
+      initialSpec: initialSpec,
+      registry: registry,
+    ),
   );
   return installed == true;
 }
@@ -807,6 +1197,13 @@ class _InstallDialogState extends State<InstallDialog> {
   String? _failure;
   PluginChange? _change;
   bool _cancelling = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final initial = widget.initialSpec?.trim();
+    if (initial != null && initial.isNotEmpty) _spec.text = initial;
+  }
 
   @override
   void dispose() {
@@ -826,7 +1223,7 @@ class _InstallDialogState extends State<InstallDialog> {
       _progress = null;
     });
     try {
-      final started = await widget.api.install(spec);
+      final started = await widget.api.install(spec, registry: widget.registry);
       if (!mounted) return;
       setState(() => _progress = started);
       _beginPolling(started.requestId);
@@ -1116,6 +1513,268 @@ String _restartReasonText(String? reason) {
     default:
       return '';
   }
+}
+
+// ---- 更新对话 ---------------------------------------------------------------
+
+/// 「更新到 vX」的进度与结果。
+///
+/// 与安装对话框不同，`pluginManager/updateBundle` **是一次阻塞调用**：它自己
+/// 会先查注册表、再卸旧版、再装新版，中途没有可轮询的状态（`waitForInstall`
+/// 也是等到 settle 才回）。所以这里不造轮询，只做安装框那三件必要的事：
+///
+///   * `barrierDismissible: false`（更新中误触背景不该让进度消失）；
+///   * 已用时长（用户判断「卡住了没有」的唯一依据）；
+///   * 取消 —— 走 `pluginManager/cancelInstall(requestId)`，`too-late` 如实说明。
+///
+/// 结果按 `PluginUpdateResult` 分三种：成功、失败、以及「失败但旧版已装回」
+/// （`restore`）。第三种必须单独说，否则用户会以为插件没了。
+class UpdateBundleDialog extends StatefulWidget {
+  final PluginApi api;
+  final String name;
+  final String from;
+  final String to;
+
+  /// `listVersions` 报的注册表：更新从同一个源装，避免跨源版本错配。
+  final String? registry;
+
+  const UpdateBundleDialog({
+    super.key,
+    required this.api,
+    required this.name,
+    required this.from,
+    required this.to,
+    this.registry,
+  });
+
+  @override
+  State<UpdateBundleDialog> createState() => _UpdateBundleDialogState();
+}
+
+class _UpdateBundleDialogState extends State<UpdateBundleDialog> {
+  Timer? _ticker;
+  int _elapsedSeconds = 0;
+  bool _running = true;
+  bool _cancelling = false;
+  String? _failure;
+  PluginUpdateOutcome? _outcome;
+
+  /// 这次更新的请求 id：取消与日志都靠它（`UpdateBundleOptions.requestId`）。
+  late final String _requestId = 'update-${DateTime.now().millisecondsSinceEpoch}';
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      setState(() => _elapsedSeconds += 1);
+    });
+    unawaited(_run());
+  }
+
+  @override
+  void dispose() {
+    _ticker?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _run() async {
+    try {
+      final outcome = await widget.api.updateBundle(
+        widget.name,
+        widget.to,
+        registry: widget.registry,
+        requestId: _requestId,
+      );
+      if (!mounted) return;
+      _ticker?.cancel();
+      setState(() {
+        _running = false;
+        _outcome = outcome;
+      });
+    } on TimeoutException {
+      if (!mounted) return;
+      _ticker?.cancel();
+      // Dart 侧的等待结束了，桥侧那次调用还在跑：不能谎称失败。
+      setState(() {
+        _running = false;
+        _failure = '等待超时，更新可能仍在后台进行。请返回列表刷新版本号确认。';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      _ticker?.cancel();
+      setState(() {
+        _running = false;
+        _failure = e is HarnessCommandError ? '[${e.code}] ${e.message}' : '$e';
+      });
+    }
+  }
+
+  Future<void> _cancel() async {
+    setState(() => _cancelling = true);
+    try {
+      final status = await widget.api.cancelInstall(_requestId);
+      if (!mounted) return;
+      setState(() => _cancelling = false);
+      if (status == 'too-late') {
+        _toast('取消未被接受：已经进入应用新版本的阶段，请等待结果。');
+      } else if (status == 'not-running') {
+        _toast('这次更新已经结束了，正在等结果。');
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _cancelling = false);
+      _toast('取消失败：$e');
+    }
+  }
+
+  void _toast(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(text, style: const TextStyle(fontSize: 13))),
+    );
+  }
+
+  bool get _succeeded {
+    final outcome = _outcome;
+    if (outcome == null) return false;
+    return outcome.ok;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = DshTokens.of(context);
+    return AlertDialog(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(DshTokens.radiusLg)),
+      titlePadding: const EdgeInsets.fromLTRB(20, 18, 20, 0),
+      title: Row(children: [
+        Icon(
+          _running
+              ? Icons.system_update_alt
+              : (_succeeded ? Icons.check_circle_outline : Icons.error_outline),
+          size: 16,
+          color: _running
+              ? t.labelSecondary
+              : (_succeeded ? t.stateSuccess : t.stateError),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            _running
+                ? '正在更新插件…'
+                : (_succeeded ? '更新完成' : '更新未完成'),
+            style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w600),
+          ),
+        ),
+      ]),
+      contentPadding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
+      content: SizedBox(width: 420, child: _content(t)),
+      actions: _running
+          ? [
+              TextButton(
+                key: const Key('bundle-update-cancel'),
+                onPressed: _cancelling ? null : () => unawaited(_cancel()),
+                child: Text(_cancelling ? '正在停止…' : '取消更新'),
+              ),
+            ]
+          : [
+              ElevatedButton(
+                key: const Key('bundle-update-close'),
+                onPressed: () => Navigator.of(context).pop(_succeeded),
+                child: const Text('完成'),
+              ),
+            ],
+    );
+  }
+
+  Widget _content(DshTokens t) {
+    final outcome = _outcome;
+    if (_running) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            '${widget.name}  v${widget.from} → v${widget.to}',
+            key: const Key('bundle-update-progress'),
+            style: TextStyle(fontSize: DshTokens.fontSecondary, fontFamily: 'monospace', color: t.labelPrimary),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '已用时 $_elapsedSeconds 秒。更新会先查注册表、再卸旧版本、再装新版本，'
+            '通常十几秒到一分钟。',
+            style: TextStyle(fontSize: DshTokens.fontMicro, height: 1.55, color: t.labelTertiary),
+          ),
+          const SizedBox(height: 10),
+          LinearProgressIndicator(minHeight: 2, backgroundColor: t.borderL1, color: t.labelSecondary),
+        ],
+      );
+    }
+    if (_failure != null) {
+      return _Box(text: _failure!, tone: t.stateError);
+    }
+    if (outcome == null) {
+      return _Box(text: '没有拿到更新结果。', tone: t.stateWarn);
+    }
+    final result = outcome.result;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (!result.ok)
+          _Box(text: '更新失败：${changeFailureText(result)}', tone: t.stateError)
+        else ...[
+          Text(
+            '${widget.name}  v${outcome.from.isEmpty ? widget.from : outcome.from} → '
+            'v${outcome.to.isEmpty ? widget.to : outcome.to}',
+            style: TextStyle(fontSize: DshTokens.fontSecondary, fontFamily: 'monospace', color: t.labelPrimary),
+          ),
+          if (result.needsRestart)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: _Box(text: '$_tRestartNotice${_restartReasonText(result.restartReason)}', tone: t.stateWarn),
+            ),
+        ],
+        if (outcome.restoredOldVersion)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: _Box(
+              text: '新版本没有装成，已经把 v${widget.from} 装回来了；插件按旧版继续运行。',
+              tone: t.stateWarn,
+            ),
+          ),
+        if (result.logPath != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+              '日志：${result.logPath}',
+              style: TextStyle(fontSize: 10, fontFamily: 'monospace', color: t.labelTertiary),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+/// Markdown → 纯文本（详情页的「说明」区）。
+///
+/// 与 `market_page.dart` 的 `summaryOf` 同一套处理，但这里是**本包详情**用的，
+/// 默认只留前 12 行 —— README 太长会把组件开关挤出首屏。
+String summaryOfMarkdown(String markdown, {bool expanded = false}) {
+  var text = markdown;
+  text = text.replaceAll(RegExp(r'```[\s\S]*?```'), '（代码块）');
+  text = text.replaceAll(RegExp(r'!\[[^\]]*\]\([^)]*\)'), '');
+  text = text.replaceAllMapped(RegExp(r'\[([^\]]*)\]\([^)]*\)'), (m) => m.group(1) ?? '');
+  text = text.replaceAll(RegExp(r'^\s{0,3}#{1,6}\s*', multiLine: true), '');
+  text = text.replaceAll(RegExp(r'^\s*[-*+]\s+', multiLine: true), '· ');
+  text = text.replaceAll(RegExp(r'[`*_>]'), '');
+  text = text.replaceAll(RegExp(r'\n{3,}'), '\n\n');
+  text = text.trim();
+  if (expanded) return text;
+  final lines = text.split('\n');
+  if (lines.length <= 12 && text.length <= 700) return text;
+  final head = lines.take(12).join('\n');
+  return '${head.trimRight()}…';
 }
 
 // ---- 小控件 -----------------------------------------------------------------

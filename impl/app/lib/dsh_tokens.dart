@@ -331,6 +331,14 @@ class DshTokens {
   Color get inlineCode => raw('--dsw-alias-markdown-inline-code');
   Color get tooltipBg => raw('--dsw-alias-tooltip-bg');
 
+  /// 行内标记底（`--dsw-alias-markdown-tag`）：浅色 `#f1f3f5`，深色 `#2c2c2e`。
+  ///
+  /// 右侧栏 tab 条的**选中态底色**用的就是它 —— dockkit 的
+  /// `._tabActive{background:var(--dsw-alias-markdown-tag)}`（见 right_sidebar.dart
+  /// 文件头部对上流 CSS 的引用）。它是这套 token 里唯一一个"比底色深一档但不属于
+  /// 交互层"的颜色，用作 chip 选中底恰好不需要再加一层透明度。
+  Color get markdownTag => raw('--dsw-alias-markdown-tag');
+
   /// 主按钮底：**黑白**，不是品牌蓝。上游 `brand-primary` 本身就是黑（浅色）。
   Color get primaryFill => raw('--dsw-alias-button-primary-fill');
   Color get primaryHover => raw('--dsw-alias-button-primary-hover');

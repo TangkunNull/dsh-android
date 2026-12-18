@@ -6,7 +6,14 @@
 // of extension property 'applicationVariants'" — a message that says nothing
 // about Flutter.
 buildscript {
-    ext.kotlin_version = '1.7.10'
+    // 1.9.24，与 `impl/android/build.gradle`（探针包那条根工程）保持同一个版本。
+    //
+    // 为什么不能再留在 1.7.10：`:harness` 现在依赖 libadb-android / spake2-android，
+    // 这两个库是用 Kotlin 1.9 编译的，它们的 metadata 版本（1.9.0）比 1.7 编译器
+    // 能读的（1.7.1）新，1.7.10 编译时会直接报
+    // "Class 'kotlin.Unit' was compiled with an incompatible version of Kotlin"。
+    // 两个根工程版本对齐之后，同一个 harness 源码在两条构建路径下都能编。
+    ext.kotlin_version = '1.9.24'
     repositories {
         google()
         mavenCentral()
@@ -21,6 +28,9 @@ allprojects {
     repositories {
         google()
         mavenCentral()
+        // libadb-android（无线调试配对）只在 JitPack 发布；它的 SPAKE2 依赖
+        // （com.github.MuntashirAkon.spake2-java）同样在那里。`:harness` 需要它。
+        maven { url 'https://jitpack.io' }
     }
 }
 

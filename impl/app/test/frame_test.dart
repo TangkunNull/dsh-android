@@ -74,9 +74,30 @@ void main() {
     expect(deco?.color, const Color(0xFF0B1020));
   });
 
-  testWidgets('没有 frame 内容（外链 src / 空 srcdoc）仍给占位说明', (tester) async {
+  testWidgets('没有 frame 内容（外链 src / 空 srcdoc）给「零 WebView」占位说明', (tester) async {
+    // 这一条以前断言的是通用的「iframe 区域在移动端不可用」。那句话把
+    // "产品策略不支持" 说成了 "暂时坏了" —— 读的人会一直等一个不会来的实现。
+    // 现在占位块要给出结论 + 原因，所以断言也跟着改。
     await tester.pumpWidget(host(node(iframe())));
-    expect(find.textContaining('移动端不可用'), findsOneWidget);
+    expect(find.textContaining('此插件需要内嵌网页（iframe），当前版本不支持'), findsOneWidget);
+  });
+
+  testWidgets('外链 src 的 iframe：占位块里写明来源域名与零 WebView 策略', (tester) async {
+    final n = node({
+      'id': 'ifr2',
+      't': 'iframe',
+      'tag': 'iframe',
+      'src': 'https://example.com/x',
+      'frameMode': 'src',
+      'frameHost': 'example.com',
+      'frameError': 'zero_webview',
+      'frameNote': '零 WebView 策略：本版本不支持内嵌网页',
+    });
+    await tester.pumpWidget(host(n));
+    expect(find.textContaining('零 WebView 策略'), findsOneWidget);
+    expect(find.textContaining('example.com'), findsOneWidget);
+    // 不能出现空白框以外的东西：没有 frame 子树，也就没有任何内嵌内容被渲染。
+    expect(find.byType(SingleChildScrollView), findsNothing);
   });
 
   testWidgets('frame 里的节点可以嵌套滚动，不会撑破外层', (tester) async {

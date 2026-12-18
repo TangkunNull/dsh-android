@@ -190,6 +190,30 @@ void main() {
       expect(list.single.blank, true);
     });
 
+    test('cwd 真的解析出来：它是列表分组的唯一依据', () async {
+      // 顶层 `cwd`（真机行的形状）优先；没有就退回投影里的 workingDirectory。
+      final topLevel = await HarnessSessionSource(FakeBridge([
+        {'t': 'sessions', 'v': [realRow()]},
+      ])).list();
+      expect(topLevel.single.cwd, '/tmp/probe-ws');
+
+      final withoutTopLevel = <String, dynamic>{...realRow()}..remove('cwd');
+      final fromProjection = await HarnessSessionSource(FakeBridge([
+        {'t': 'sessions', 'v': [withoutTopLevel]},
+      ])).list();
+      expect(fromProjection.single.cwd, '/tmp/probe-ws',
+          reason: '投影里同一份值叫 workingDirectory，认它才不会把会话丢进「未指定工作区」');
+
+      // 两处都没有就是 null（表示「后端没记录」），不是空串 —— 空串会被当成
+      // 根目录那样的分组键，那是另一种意思。
+      final noCwd = <String, dynamic>{...withoutTopLevel}
+        ..remove('projections');
+      final absent = await HarnessSessionSource(FakeBridge([
+        {'t': 'sessions', 'v': [noCwd]},
+      ])).list();
+      expect(absent.single.cwd, isNull);
+    });
+
     test('values wins over the legacy projections.sessionListMetadata path', () async {
       final bridge = FakeBridge([
         {

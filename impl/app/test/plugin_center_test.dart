@@ -13,6 +13,8 @@
 library plugin_center_test;
 
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -194,38 +196,28 @@ void main() {
     expect(find.byKey(const Key('builtin-detail-error')), findsOneWidget);
     expect(find.textContaining('读不到设置服务'), findsOneWidget);
     expect(find.textContaining('no provider mounted'), findsOneWidget);
-    // 只读这件事必须写在页面上，不能让用户以为这里能改。
-    expect(find.textContaining('只读'), findsWidgets);
+    // 说清「这里改不了」，而不是画一张点了没反应的空白表单。
+    expect(find.textContaining('无法在这里修改'), findsOneWidget);
+    expect(find.byKey(const Key('builtin-config-save')), findsNothing);
   });
 
-  testWidgets('配置读到了：详情页列出命名空间与当前值', (tester) async {
+  testWidgets('配置读到了：详情页按 schema 渲染可编辑表单', (tester) async {
+    final payload = Map<String, dynamic>.from(
+      jsonDecode(File('test/fixtures/settings_describe.json').readAsStringSync()) as Map,
+    );
     final bridge = FakeBridge({
       'plugins/list': catalogReply([kWhale]),
-      'rpc/settings.describe': describeReply([
-        {
-          'ns': 'subagent',
-          'value': {'maxDepth': 2, 'maxActive': 4},
-          'secrets': <Map<String, dynamic>>[],
-          'revision': 7,
-        },
-        {
-          'ns': 'bash-sandbox',
-          'value': {'timeoutMs': 120000},
-          'secrets': <Map<String, dynamic>>[],
-          'revision': 3,
-        },
-      ]),
+      'rpc/settings.describe': describeReply((payload['namespaces'] as List).cast<Map<String, dynamic>>()),
     });
     await pumpCenter(tester, bridge);
 
     await tester.tap(find.byKey(const Key('builtin-subagent')));
     await tester.pumpAndSettle();
-    expect(find.text('subagent'), findsOneWidget);
-    // 值是按字段一行一行列的（命名空间各异，树形控件撑不住），不是一段 JSON。
-    expect(find.text('maxDepth'), findsOneWidget);
-    expect(find.text('2'), findsOneWidget);
-    expect(find.text('maxActive'), findsOneWidget);
-    expect(find.text('7'), findsOneWidget, reason: '修订号');
+    expect(find.text('subagent'), findsWidgets);
+    // 真实 schema 里的两个字段都变成了输入控件，且能保存。
+    expect(find.byKey(const Key('settings-field-maxDepth')), findsOneWidget);
+    expect(find.byKey(const Key('settings-field-maxActiveSubagents')), findsOneWidget);
+    expect(find.byKey(const Key('builtin-config-save')), findsOneWidget);
 
     // 终端那一项落在 bash-sandbox（平台互斥的两个命名空间之一）。
     await tester.tap(find.byKey(const Key('builtin-detail-back')));
@@ -233,7 +225,7 @@ void main() {
     await tester.tap(find.byKey(const Key('builtin-shell')));
     await tester.pumpAndSettle();
     expect(find.text('bash-sandbox'), findsOneWidget);
-    expect(find.text('timeoutMs'), findsOneWidget);
+    expect(find.byKey(const Key('settings-field-timeoutMs')), findsOneWidget);
     expect(find.text('120000'), findsOneWidget);
   });
 
@@ -308,7 +300,8 @@ void main() {
     expect(find.text('鲸鱼宠物'), findsOneWidget);
     expect(find.byKey(const Key('plugin-diagnostics-dsh-plugin-whale-pet')), findsNothing);
 
-    await tester.tap(find.byKey(const Key('plugin-card-head-dsh-plugin-whale-pet')));
+    // 展开诊断是右侧那颗箭头（整行点击已经用来进详情页了）。
+    await tester.tap(find.byKey(const Key('plugin-card-expand-dsh-plugin-whale-pet')));
     await tester.pumpAndSettle();
 
     final diagnostics = find.byKey(const Key('plugin-diagnostics-dsh-plugin-whale-pet'));
@@ -379,5 +372,99 @@ void main() {
 
     expect(find.byKey(const Key('plugin-center-empty')), findsOneWidget);
     expect(find.text('还没有安装任何插件。'), findsOneWidget);
+  });
+
+  testWidgets('点卡片进详情页：组件开关 / 版本 / 说明都在那一页', (tester) async {
+    final bridge = FakeBridge({
+      'plugins/list': catalogReply([kWhale]),
+      'rpc/settings.describe': describeReply(const []),
+      'plugins/detail': {
+        't': 'plugins',
+        'op': 'detail',
+        'v': {
+          ...kWhale,
+          'partList': [
+            {
+              'entryId': 'include:whale',
+              'moduleName': 'whale-pet',
+              'title': '鲸鱼',
+              'id': 'row-whale',
+              'enabled': true,
+              'state': 'running',
+            },
+          ],
+        },
+      },
+      'rpc/pluginManager.readBundleDetail': {
+        't': 'rpc',
+        'ns': 'pluginManager',
+        'method': 'readBundleDetail',
+        'v': {'status': 'found', 'origin': 'readme', 'path': 'README.md', 'markdown': '一只会游泳的鲸鱼。'},
+      },
+      'rpc/pluginManager.listVersions': {
+        't': 'rpc',
+        'ns': 'pluginManager',
+        'method': 'listVersions',
+        'v': {
+          'status': 'listed',
+          'installed': '0.2.9',
+          'registry': 'https://registry.npmjs.org/',
+          'versions': [
+            {'version': '0.3.0', 'tags': ['latest'], 'prerelease': false, 'bundle': true},
+          ],
+          'omitted': 0,
+        },
+      },
+    });
+    await pumpCenter(tester, bridge);
+
+    await tester.tap(find.byKey(const Key('plugin-card-head-dsh-plugin-whale-pet')));
+    await tester.pumpAndSettle();
+
+    // 详情页三段：说明（readBundleDetail）、版本（listVersions）、组件（listPlugins）。
+    expect(find.textContaining('一只会游泳的鲸鱼。'), findsWidgets);
+    expect(find.byKey(const Key('bundle-update-available')), findsOneWidget);
+    expect(find.byKey(const Key('part-include:whale')), findsOneWidget);
+    expect(find.byKey(const Key('plugin-center-add')), findsNothing, reason: '已经在详情页上了');
+  });
+
+  testWidgets('「+ 添加插件」里第二项是插件市场，点进 Discover', (tester) async {
+    final bridge = FakeBridge({
+      'plugins/list': catalogReply([kWhale]),
+      'rpc/settings.describe': describeReply(const []),
+      'rpc/pluginMarket.listIndexes': {
+        't': 'rpc',
+        'ns': 'pluginMarket',
+        'method': 'listIndexes',
+        'v': [
+          {'url': 'https://market.example.com/plugins.json', 'title': {'zh': '官方索引'}},
+        ],
+      },
+      'rpc/pluginMarket.search': {
+        't': 'rpc',
+        'ns': 'pluginMarket',
+        'method': 'search',
+        'v': {
+          'url': 'https://market.example.com/plugins.json',
+          'title': {'zh': '官方索引'},
+          'metadata': {'categories': {}, 'labels': {}, 'sortKeys': {}},
+          'fetchedAt': 1,
+          'entries': <Map<String, dynamic>>[],
+          'total': 0,
+          'nextOffset': null,
+        },
+      },
+    });
+    await pumpCenter(tester, bridge);
+
+    await tester.tap(find.byKey(const Key('plugin-center-add')));
+    await tester.pumpAndSettle();
+    expect(find.text('浏览插件市场'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('plugin-center-add-market')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('market-search')), findsOneWidget);
+    expect(find.byKey(const Key('market-empty')), findsOneWidget);
   });
 }

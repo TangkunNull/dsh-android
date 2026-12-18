@@ -37,6 +37,20 @@ abstract class SessionSource {
   Future<SessionSummary?> create();
 }
 
+/// 「能在**指定目录**新建会话」的数据源 —— 「添加工作区」的落点。
+///
+/// 单开一个接口而不是给 [SessionSource] 加方法：`SessionSource` 有七个实现
+/// （本文件两个 + 测试里五个假数据源），Dart 的 `implements` **不继承**默认实现，
+/// 加一个方法就要改全部七个 —— 而那些假数据源与「工作区」毫无关系。而「能不能在
+/// 用户选的目录里建会话」本来就是一项能力，不是每个数据源都有。
+///
+/// 调用方（`main.dart` 的 `_newChat`）用 `is` 判断：不支持时退回普通 `create()`，
+/// 会话落在默认目录 —— 比抛一个用户看不懂的错好。
+abstract class SessionSourceWithCwd implements SessionSource {
+  /// 用 [cwd] 建会话。`cwd` 是 `SessionCreateRequest` 的正式字段，不是我们编的键。
+  Future<SessionSummary?> createIn(String cwd);
+}
+
 /// 没有后端时的空实现。
 ///
 /// 刻意返回空列表而不是样例数据：桌面/测试里看到「还没有会话」是真实情况，
@@ -52,7 +66,7 @@ class EmptySessionSource implements SessionSource {
 }
 
 /// 走 harness 桥的真实实现。
-class HarnessSessionSource implements SessionSource {
+class HarnessSessionSource implements SessionSourceWithCwd {
   HarnessSessionSource(this._bridge);
 
   final HarnessBridge _bridge;
@@ -89,7 +103,16 @@ class HarnessSessionSource implements SessionSource {
   }
 
   @override
-  Future<SessionSummary?> create() async {
+  Future<SessionSummary?> create() => _create(null);
+
+  /// 在用户选定的目录里建会话（「添加工作区」）。
+  ///
+  /// `cwd` 是 `SessionCreateRequest` 的正式字段（`sessions.d.ts` 的四个可选字段
+  /// 之一：workspaceId / cwd / sessionId / agentPreset），不是我们编的键。
+  @override
+  Future<SessionSummary?> createIn(String cwd) => _create(cwd);
+
+  Future<SessionSummary?> _create(String? cwd) async {
     // `args` 的 key 是**方法形参名**，不是随便一层包装：typert 按源码签名
     // 校验，`session/create` 的签名是 `create(request: SessionCreateRequest)`，
     // 所以必须发 `{"args": {"request": {...}}}`。发空对象会得到
@@ -100,29 +123,38 @@ class HarnessSessionSource implements SessionSource {
     // 这也是真机上「新建会话」报错的原因。注意 `session/list` 那边是
     // `list(_request)`，带下划线 —— 两个方法长得像，key 不一样。
     //
-    // `SessionCreateRequest` 的四个字段（workspaceId / cwd / sessionId /
-    // agentPreset）全部可选，空对象合法：实测后端会落到进程自己的工作目录，
-    // 所以这里不需要猜一个 cwd 塞进去（写死 `/tmp` 会让会话的工作区变成一个
-    // 用户没选过的目录）。
+    // `SessionCreateRequest` 的四个字段全部可选，空对象合法：实测后端会落到进程
+    // 自己的工作目录，所以不带 cwd 时不需要猜一个塞进去（写死 `/tmp` 会让会话的
+    // 工作区变成一个用户没选过的目录）。只有「用户真的选了目录」那条路才带 cwd。
+    final request = <String, dynamic>{
+      if (cwd != null) 'cwd': cwd,
+    };
     final reply = await _bridge.request({
       't': 'rpc',
       'ns': 'session',
       'method': 'create',
-      'args': <String, dynamic>{'request': <String, dynamic>{}},
+      'args': <String, dynamic>{'request': request},
     });
     final v = reply['v'];
-    if (v is! Map) return null;
-    final id = v['sessionId']?.toString();
-    if (id == null || id.isEmpty) return null;
-    return SessionSummary(
-      id: id,
-      // 「新会话」不是随手写的占位串：后端刚建的会话 `blank == true`，上游侧栏
-      // 对 blank 行的显示值就是这个词（真值来源见 [_toSummary] 的注释）。以前
-      // 这里写「新会话」、列表回落写「未命名会话」，于是新建后进对话、再返回
-      // 列表，同一个会话换了个名字。
-      title: kBlankSessionTitle,
-      updatedAt: DateTime.now(),
-    );
+    if (v is Map) {
+      final id = v['sessionId']?.toString();
+      if (id == null || id.isEmpty) return null;
+      return SessionSummary(
+        id: id,
+        // 「新会话」不是随手写的占位串：后端刚建的会话 `blank == true`，上游侧栏
+        // 对 blank 行的显示值就是这个词（真值来源见 [_toSummary] 的注释）。以前
+        // 这里写「新会话」、列表回落写「未命名会话」，于是新建后进对话、再返回
+        // 列表，同一个会话换了个名字。
+        title: kBlankSessionTitle,
+        updatedAt: DateTime.now(),
+        // `cwd` 只有**我们传过**时才知道：回包只有 `sessionId`
+        // （`sessions.d.ts:237`），工作目录得等下一次 `session/list` 才带回来。
+        // 传过就带上 —— 用户刚选的目录要立刻出现在对应分组，否则「新建工作区」
+        // 之后侧栏看起来什么也没发生，得等一次刷新才有个新组。
+        cwd: cwd,
+      );
+    }
+    return null;
   }
 
   /// `session.list` 的一行 → 列表项。
@@ -179,6 +211,18 @@ class HarnessSessionSource implements SessionSource {
     // 版本只留了投影里的那份就认不出来。
     final isBlank = raw['blank'] == true || meta?['blank'] == true;
 
+    // 工作目录：**这是列表分组唯一的依据**，也是 `session/list` 真有的字段
+    // （`sessions.d.ts:145-175` 的 `cwd?: string`，注解是 `header.cwd`
+    // passthrough）。两个层级都认：真机上顶层 `cwd` 有值（
+    // `fixtures/gateway/session-list.json` 的 `/tmp/probe-ws`），同一行的投影里
+    // 还有一份 `projections.values.workingDirectory`。先取顶层，再退回投影 ——
+    // 不写死单一路径，换版本时不会静默退化成「所有会话都在未指定工作区」。
+    //
+    // 取不到就是 null（不是空串）：null 表示「后端没记录」，界面上归到「未指定
+    // 工作区」组；空串会被当成 `/` 一样的分组键，那是另一种意思。
+    final cwdRaw = raw['cwd'] ?? values?['cwd'] ?? values?['workingDirectory'];
+    final cwd = cwdRaw is String && cwdRaw.trim().isNotEmpty ? cwdRaw.trim() : null;
+
     return SessionSummary(
       id: id,
       // 兜底按上游 `displayTitle` 的规则分两种：blank 行给「新会话」，其余
@@ -190,6 +234,7 @@ class HarnessSessionSource implements SessionSource {
       messageCount: _asInt(raw['messageCount']) ?? 0,
       running: raw['running'] == true,
       blank: isBlank,
+      cwd: cwd,
     );
   }
 
