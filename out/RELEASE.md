@@ -7,6 +7,7 @@
 
 | 制品 | 体积 | versionCode | libnode | 下载 |
 |---|---|---|---|---|
+| `dsh-android-0.1.50-release.apk` | 80 MB | 46 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.49-release.apk` | 80 MB | 45 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.48-release.apk` | 80 MB | 44 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.47-release.apk` | 80 MB | 43 | full（small-icu） | 本地待测（未发布） |
@@ -37,7 +38,7 @@
 探针版（`ai.dsh.probe`）：点「生成报告」，导出环境与启动日志，用于没有 adb 时定位问题。
 
 产物命名：主应用 `dsh-android-<版本>-release.apk`，探针 `dsh-probe-<版本>-release.apk`。
-两者 versionName / versionCode 始终对齐（0.1.49 / 45），避免"哪个包对应哪次修复"说不清。
+两者 versionName / versionCode 始终对齐（0.1.50 / 46），避免"哪个包对应哪次修复"说不清。
 0.1.18 起只重打主应用：改动在 Flutter / Kotlin 壳层与 host 桥，探针包无需重出。
 运行时的 buildId 是 `4043708568b4420d`（18331 文件）——**这一版动了 `impl/src/`**
 （导航回传、几何回流），覆盖安装后首次启动会重解包一次（30~40 秒，属预期）。
@@ -47,6 +48,7 @@ minSdk 28（Android 9+），arm64-v8a。
 
 | 文件 | 体积 | SHA-256 | versionCode | 运行时 buildId |
 |---|---|---|---|---|
+| `dsh-android-0.1.50-release.apk` | 80 MB | `c9fa40df1dcc79e2be16c5ff90c769449528f6ab2f455e713c7d4594b485eac2` | 46 | `8e35020d45bfccae`（未变） |
 | `dsh-android-0.1.49-release.apk` | 80 MB | `9a55d1e078c9521e58623d9d363ac822b2b3844e23697ad0f1d74b0abbd742cc` | 45 | `8e35020d45bfccae`（未变） |
 | `dsh-android-0.1.48-release.apk` | 80 MB | `60e91de86ca20ee65f89d1e8a86fd7b9f453caf51de57e3ca70a2c1e52ef1da8` | 44 | `8e35020d45bfccae` |
 | `dsh-android-0.1.47-release.apk` | 80 MB | `6afab03f5f0594124ece7bcc09aaebc9d9d222fc402df0e2600e4e0f2d351118` | 43 | `625f3307131ef892`（未变） |
@@ -80,6 +82,17 @@ minSdk 28（Android 9+），arm64-v8a。
 | `dsh-android-0.1.18-release.apk` | 63 MB | `a9a710a5b938662a1771bff9528937c429604e5284e3629a0ca14af059381d3c` | 14 | `8100fb8ec3fc5af7`（16433 文件） |
 | `dsh-android-0.1.17-release.apk` | 63 MB | `c4069ec7ff8e77460d072d9aee95cdc3077601542308c235c4858457bf8ae9f0` | 13 | `8100fb8ec3fc5af7`（16433 文件） |
 | `dsh-probe-0.1.17-release.apk` | 54 MB | `1a966f74bca0fc70426f171ee50a612ab5c7a7ec763f930079a775c7f12c3cec` | 13 | `8100fb8ec3fc5af7`（16433 文件） |
+
+### 0.1.50 改了什么
+
+归档当前打开的会话时联动关闭（B1）：
+
+| 项 | 内容 |
+|---|---|
+| 宽屏 | `ArchiveStore` 监听：`_selected` 被归档 → 清空中栏（`_BlankConversation`），右栏随之消失；从对话页三点菜单或侧栏行内归档当前会话都生效；归档失败/取消不动 |
+| 窄屏 | 对话页三点菜单归档成功 → 出栈回列表（`onArchived` 只给窄屏 push 的实例）；默认「仅未归档」下该行已消失，且不会自动再进新会话 |
+| 抽屉 | 手机竖屏抽屉里归档当前会话 → 先关抽屉再弹出对话页，回到列表根页 |
+| 恢复 | 恢复已归档会话不自动切回该会话 |
 
 ### 0.1.49 改了什么
 

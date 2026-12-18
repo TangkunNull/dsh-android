@@ -608,8 +608,20 @@ class _HomeShellState extends State<HomeShell> {
 
   /// 归档集合变了（基线到了 / 列表里归档 / 对话页三点菜单归档）：重建一次，
   /// 让 `_Conversation` 的 `isArchived` 跟着翻，三点菜单的文案不用等下次进来。
+  ///
+  /// 宽屏如果归档的正是中栏当前会话（`_selected`），把中栏清空回
+  /// [_BlankConversation]（右栏随 `selected == null` 自然消失）—— 不自动选
+  /// 别的会话、也不新建。归档失败不会走到这里（集合没变），所以当前对话原样
+  /// 保留。重复通知是幂等的：`_selected` 已经是 null 时什么都不动。
   void _onArchiveChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    final selected = _selected;
+    final archive = _archive;
+    if (selected != null && (archive?.isArchived(selected.id) ?? false)) {
+      setState(() => _selected = null);
+      return;
+    }
+    setState(() {});
   }
 
   /// bridge 只在冷启动完成后**赋值一次**，所以这里不需要防抖：两次通知之间
@@ -857,7 +869,13 @@ class _HomeShellState extends State<HomeShell> {
   /// 内容就是外壳那份 [SessionListScreen]（embedded 形态）：筛选、搜索、排序、
   /// 归档与宽屏左栏完全同一条路，不是第二套列表。`onCollapse` 不传 —— 抽屉本
   /// 来就能划走，多一颗「收起」只会让人以为它还能收成 rail。
-  Widget _narrowSidebarDrawer(SessionSummary current) {
+  ///
+  /// [onActiveArchived]：抽屉里归档的正好是当前对话页那条会话时，由外壳把
+  /// 抽屉和对话页一起收掉（见 [_openChat] 里传进来的收尾动作）。
+  Widget _narrowSidebarDrawer(
+    SessionSummary current, {
+    VoidCallback? onActiveArchived,
+  }) {
     final t = DshTokens.of(context);
     return Drawer(
       key: const Key('sidebar-drawer'),
@@ -887,6 +905,7 @@ class _HomeShellState extends State<HomeShell> {
           archive: _archive,
           embedded: true,
           activeId: current.id,
+          onActiveArchived: onActiveArchived,
           header: _shellSlots == null
               ? null
               : Padding(
@@ -920,7 +939,15 @@ class _HomeShellState extends State<HomeShell> {
         ? MockDshClient()
         : HarnessDshClient(bridge, sessionId: s.id);
     final store = SessionStore();
-    final route = MaterialPageRoute<void>(
+    final nav = Navigator.of(context);
+    // 关掉这次压栈的对话页回列表：只 pop 这一页（不是再 push 一层列表），
+    // 且只在这页仍是当前页时才动导航栈 —— 避免重复回调把根路由也弹掉。
+    late final MaterialPageRoute<void> route;
+    void closeChat() {
+      if (route.isCurrent) nav.pop();
+    }
+
+    route = MaterialPageRoute<void>(
       builder: (_) => ChatScreen(
         store: store,
         client: client,
@@ -935,12 +962,22 @@ class _HomeShellState extends State<HomeShell> {
         slots: _shellSlots,
         onSlotEvent: widget.onSlotEvent,
         // 窄屏左上角的菜单按钮 + 抽屉（侧栏）。宽屏侧栏常驻，不走这条。
-        sidebarDrawer: _narrowSidebarDrawer(s),
-        // 三点菜单：归档 / 恢复 / 新建会话 / 设置。窄屏从这里归档后，返回列表
-        // 时那一行已经被同一份 `_archive` 的集合藏掉了。
+        sidebarDrawer: _narrowSidebarDrawer(
+          s,
+          onActiveArchived: () {
+            // 抽屉里归档的就是当前对话页的会话：抽屉本身是对话页路由上的
+            // LocalHistoryEntry —— 先 pop 一下关抽屉，再把对话页出栈回列表。
+            if (nav.canPop()) nav.pop();
+            closeChat();
+          },
+        ),
+        // 三点菜单：归档 / 恢复 / 新建会话 / 设置。
         isArchived: _archive?.isArchived(s.id) ?? false,
         sessionRunning: s.running,
         onArchive: (stopActivity) => _archiveSession(s, stopActivity),
+        // 窄屏归档成功就关掉对话页回到列表（默认「仅未归档」下该行已经消失）；
+        // 宽屏不传这个回调，中栏由 [_onArchiveChanged] 清空。
+        onArchived: closeChat,
         onRestore: () => _unarchiveSession(s),
         onNewChat: () => _newChat(replace: true),
         onOpenSettings: _openSettings,
@@ -950,7 +987,6 @@ class _HomeShellState extends State<HomeShell> {
         },
       ),
     );
-    final nav = Navigator.of(context);
     // replace：从抽屉里换会话或在对话页里新建会话时，把当前这页换掉而不是
     // 再压一层（返回键一次就回到列表，而不是回到上一个会话）。
     final pushed = replace ? nav.pushReplacement(route) : nav.push(route);

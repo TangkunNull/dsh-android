@@ -305,6 +305,12 @@ class SessionListScreen extends StatefulWidget {
   /// 当前选中的会话（只有 embedded 时用得上），决定哪一行高亮。
   final String? activeId;
 
+  /// 归档成功且归档的正好是 [activeId] 那一行时回调。
+  ///
+  /// 窄屏抽屉用它「收掉抽屉 + 对话页」回到列表；宽屏不传 —— 那里中栏由外壳
+  /// 监听归档集合清空，侧栏行本身不能操作导航栈。
+  final VoidCallback? onActiveArchived;
+
   /// 收起成 56px 的图标轨。null 表示这条侧栏不能收（窄屏页面形态）。
   final VoidCallback? onCollapse;
 
@@ -344,6 +350,7 @@ class SessionListScreen extends StatefulWidget {
     this.onRefresh,
     this.embedded = false,
     this.activeId,
+    this.onActiveArchived,
     this.onCollapse,
     this.bridge,
     this.registry,
@@ -836,7 +843,10 @@ class _SessionListScreenState extends State<SessionListScreen> {
     if (!result.ok) {
       // 失败不改本地集合 —— 这一行留在原地，不让用户以为归档成功了。
       _toast('归档失败：${result.error ?? '未知原因'}');
+      return;
     }
+    // 归档的正是当前高亮 / 打开的会话：通知调用方收掉界面（窄屏：抽屉 + 对话页）。
+    if (widget.activeId == session.id) widget.onActiveArchived?.call();
   }
 
   /// 恢复一行已归档的会话。

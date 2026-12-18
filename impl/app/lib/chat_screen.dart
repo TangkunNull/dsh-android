@@ -74,6 +74,12 @@ class ChatScreen extends StatefulWidget {
   /// 置灰，而不是点了没反应。
   final Future<bool> Function(bool stopActivity)? onArchive;
 
+  /// 归档当前会话**成功之后**的通知（不成功 / 取消确认都不会调）。
+  ///
+  /// 窄屏用它关掉对话页回到列表（`pop` 这一页）；宽屏不传 —— 那里由外壳监听
+  /// 归档集合把中栏清空，绝不能在这条路径上操作根路由。
+  final VoidCallback? onArchived;
+
   /// 恢复当前已归档的会话。语义同 [onArchive]。null = 菜单项置灰。
   final Future<bool> Function()? onRestore;
 
@@ -107,6 +113,7 @@ class ChatScreen extends StatefulWidget {
     this.isArchived = false,
     this.sessionRunning = false,
     this.onArchive,
+    this.onArchived,
     this.onRestore,
     this.onNewChat,
     this.onOpenSettings,
@@ -186,6 +193,9 @@ class _ChatScreenState extends State<ChatScreen> {
     final ok = await onArchive(stopActivity);
     if (!mounted || !ok) return;
     setState(() => _archived = true);
+    // 归档成功后的联动（窄屏：把这一页出栈回列表）。失败 / 取消已经在上面的
+    // 分支返回，调用方看到的对话页原样保留。
+    widget.onArchived?.call();
   }
 
   /// 三点菜单的「恢复会话」。

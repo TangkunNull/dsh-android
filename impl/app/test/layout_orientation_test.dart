@@ -252,7 +252,7 @@ void main() {
       expect(find.text('设置'), findsOneWidget);
     });
 
-    testWidgets('点归档：发出 archiveSession（带 sessionId），文案翻成恢复会话', (tester) async {
+    testWidgets('点归档：发出 archiveSession（带 sessionId），窄屏归档后对话页出栈', (tester) async {
       final bridge = _FakeArchiveBridge();
       final archive = ArchiveStore(bridge);
       await archive.load();
@@ -270,18 +270,18 @@ void main() {
       await tester.tap(find.byKey(const Key('chat-archive')));
       await tester.pumpAndSettle();
 
-      final command = bridge.requests.last;
+      // 出栈后列表会刷新并重读基线（workspace-state），这里只看归档那条 rpc。
+      final command = bridge.requests.lastWhere((c) => c['t'] == 'rpc');
       expect(command['t'], 'rpc');
       expect(command['ns'], 'workspace');
       expect(command['method'], 'archiveSession');
       expect((command['args'] as Map)['request'], <String, dynamic>{'sessionId': 'b1'});
       expect(archive.isArchived('b1'), isTrue);
 
-      // 归档成功后菜单文案跟着翻（同一个会话就能恢复回来）。
-      await tester.tap(find.byKey(const Key('chat-more')));
-      await tester.pumpAndSettle();
-      expect(find.text('恢复会话'), findsOneWidget);
-      expect(find.text('归档会话'), findsNothing);
+      // 归档成功后窄屏对话页自动出栈回列表（默认「仅未归档」下该行已隐藏）。
+      expect(find.byType(ChatScreen), findsNothing);
+      expect(find.byType(SessionListScreen), findsOneWidget);
+      expect(find.byKey(const Key('session-b1')), findsNothing);
     });
 
     testWidgets('点恢复：发出 unarchiveSession（带 sessionId）', (tester) async {
@@ -341,7 +341,7 @@ void main() {
       await tester.tap(find.byKey(const Key('archive-confirm')));
       await tester.pumpAndSettle();
 
-      final command = bridge.requests.single;
+      final command = bridge.requests.lastWhere((c) => c['t'] == 'rpc');
       expect(command['method'], 'archiveSession');
       expect((command['args'] as Map)['request'],
           <String, dynamic>{'sessionId': 'r1', 'stopActivity': true});
