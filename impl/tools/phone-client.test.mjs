@@ -147,10 +147,10 @@ test('错误码分流：服务端细码透传 / 401 → phone-unavailable / 端�
 });
 
 test('端点路径来自 DSH_HOME 上两级（不写死 /data/data）', () => {
-  const home = '/data/user/0/ai.dsh.app/files/runtime/dsh-home';
+  const home = '/data/user/0/com.dshandroid.ai/files/runtime/dsh-home';
   assert.equal(
     resolveEndpointPath({ DSH_HOME: home }),
-    '/data/user/0/ai.dsh.app/files/phone.endpoint.json',
+    '/data/user/0/com.dshandroid.ai/files/phone.endpoint.json',
   );
   assert.equal(
     resolveEndpointPath({ DSH_HOME: home, DSH_PHONE_ENDPOINT: '/tmp/x/phone.endpoint.json' }),

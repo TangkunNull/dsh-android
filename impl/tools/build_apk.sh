@@ -6,7 +6,7 @@
 # 构建两个 app 模块，并校验那些「错了也不报错」的点。
 #
 #   bash impl/tools/build_apk.sh            # 探针宿主 ai.dsh.probe（默认，行为与旧版一致）
-#   bash impl/tools/build_apk.sh flutter    # Flutter 壳 ai.dsh.app（主产品）
+#   bash impl/tools/build_apk.sh flutter    # Flutter 壳 com.dshandroid.ai（主产品）
 #   bash impl/tools/build_apk.sh all        # 两个都构建
 #
 # 探针宿主（impl/android，AGP 8.5.2 + Gradle 8.7）验证的是 libnode/解压/沙箱探测这条
@@ -209,7 +209,15 @@ build_flutter() {
   [ -n "$probe_ver" ] || fail "读不到 probe 的 versionName（impl/android/app/build.gradle）"
   [ "$probe_ver" = "$flutter_ver" ] \
     || fail "版本号不一致：probe=$probe_ver，flutter=$flutter_ver —— 把 pubspec 的 version 改成 $probe_ver"
-  echo "  ok    $probe_ver（probe 与 flutter 相同）"
+  # versionCode 也要跟 probe 对齐：0.1.52/0.1.53 曾因只查 versionName 让
+  # app/build.gradle 留着旧 versionCode 47 一路发出去（日志说 48/49，APK 里是 47）。
+  probe_vc=$(sed -n 's/^ *versionCode \([0-9][0-9]*\)$/\1/p' "$android/app/build.gradle" | head -1)
+  flutter_vc=$(sed -n 's/^version: *[0-9][^+]*+\([0-9][0-9]*\).*/\1/p' "$flutter_app/pubspec.yaml" | head -1)
+  [ -n "$probe_vc" ] || fail "读不到 probe 的 versionCode（impl/android/app/build.gradle）"
+  [ -n "$flutter_vc" ] || fail "读不到 pubspec 的 versionCode（version: x.y.z+N 的 +N）"
+  [ "$probe_vc" = "$flutter_vc" ] \
+    || fail "versionCode 不一致：probe=$probe_vc，flutter=$flutter_vc —— 两处改成同一个数"
+  echo "  ok    $probe_ver+$probe_vc（probe 与 flutter 相同）"
 
   # 1) JDK 17。机器默认是 20，Gradle 7.6.3 不支持；它报的是
   #    "Unsupported class file major version 64"，跟 JDK 三个字毫无关系。
@@ -377,6 +385,13 @@ build_flutter() {
   step "复制产物到 out/$outname"
   mkdir -p "$here/../../out"
   cp -f "$apk" "$here/../../out/$outname"
+  # 读回 APK 本身核对实际写进去的包名与版本（构建配置写对 ≠ APK 里一定对）。
+  badging=$("$AAPT2" dump badging "$here/../../out/$outname" 2>/dev/null | head -1 || true)
+  case "$badging" in
+    *"versionCode='$flutter_vc'"*"versionName='$flutter_ver'"*) ;;
+    *) fail "APK 版本与预期不符：期望 versionCode=$flutter_vc versionName=$flutter_ver；实际：$badging" ;;
+  esac
+  echo "  ok    $(printf '%s' "$badging" | sed -n "s/.*package: name='\([^']*\)' versionCode='\([^']*\)' versionName='\([^']*\)'.*/\1 code=\2 version=\3/p")"
 
   echo
   echo "APK: $apk ($(du -h "$apk" | cut -f1))"
@@ -388,7 +403,7 @@ build_flutter() {
 # 这样 `build_apk.sh --stacktrace` 这类旧用法不会突然变成「未知目标」。
 #   probe [mode]     诊断壳（ai.dsh.probe）→ out/dsh-probe-<版本>-release.apk
 #                    mode 取 release（默认）或 debug
-#   flutter [mode]   主应用（ai.dsh.app）→ out/dsh-android-<版本>-release.apk
+#   flutter [mode]   主应用（com.dshandroid.ai）→ out/dsh-android-<版本>-release.apk
 #                    mode 取 debug（默认）或 release
 #   all              探针 release + 主应用 debug + 主应用 release
 target=probe

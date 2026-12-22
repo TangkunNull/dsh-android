@@ -50,7 +50,7 @@ void main() {
     mockChannel((method) {
       switch (method) {
         case 'paths':
-          return <String, Object?>{'filesDir': '/data/user/0/ai.dsh.app/files'};
+          return <String, Object?>{'filesDir': '/data/user/0/com.dshandroid.ai/files'};
         case 'startHarness':
           return true;
         case 'awaitReady':
@@ -63,7 +63,7 @@ void main() {
               'updatedAt': 1732000000000,
             },
             'endpoint': <String, Object?>{
-              'socket': '/data/user/0/ai.dsh.app/files/harness.sock',
+              'socket': '/data/user/0/com.dshandroid.ai/files/harness.sock',
               'token': 'tk-1',
               'pid': 4242,
               'proto': 1,
@@ -78,7 +78,7 @@ void main() {
       final endpoint = await HostBootstrap.ensureRunning();
 
       expect(endpoint, isNotNull);
-      expect(endpoint!.socketPath, '/data/user/0/ai.dsh.app/files/harness.sock');
+      expect(endpoint!.socketPath, '/data/user/0/com.dshandroid.ai/files/harness.sock');
       expect(endpoint.token, 'tk-1');
       expect(endpoint.pid, 4242);
       expect(HostBootstrap.status.value, '已就绪');
@@ -156,7 +156,7 @@ void main() {
       switch (method) {
         case 'endpoint':
           return <String, Object?>{
-            'socket': '/data/user/0/ai.dsh.app/files/harness.sock',
+            'socket': '/data/user/0/com.dshandroid.ai/files/harness.sock',
             'token': 'tk-2',
             'pid': 99,
             'proto': 1,
@@ -171,7 +171,7 @@ void main() {
 
       expect(endpoint, isNotNull);
       expect(endpoint!.token, 'tk-2');
-      expect(endpoint.socketPath, '/data/user/0/ai.dsh.app/files/harness.sock');
+      expect(endpoint.socketPath, '/data/user/0/com.dshandroid.ai/files/harness.sock');
       expect(endpoint.pid, 99);
       expect(calls, <String>['endpoint']);
     });

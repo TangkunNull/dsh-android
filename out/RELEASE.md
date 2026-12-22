@@ -7,8 +7,9 @@
 
 | 制品 | 体积 | versionCode | libnode | 下载 |
 |---|---|---|---|---|
-| `dsh-android-0.1.53-release.apk` | 80 MB | 49 | full（small-icu） | 本地待测（未发布） |
-| `dsh-android-0.1.52-release.apk` | 80 MB | 48 | full（small-icu） | 本地待测（未发布） |
+| `dsh-android-0.1.54-release.apk` | 80 MB | 50 | full（small-icu） | [Release v0.1.54](https://github.com/TangkunNull/dsh-android/releases/tag/v0.1.54) |
+| `dsh-android-0.1.53-release.apk` | 80 MB | 47 | full（small-icu） | 本地待测（未发布） |
+| `dsh-android-0.1.52-release.apk` | 80 MB | 47 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.51-release.apk` | 80 MB | 47 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.50-release.apk` | 80 MB | 46 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.49-release.apk` | 80 MB | 45 | full（small-icu） | 本地待测（未发布） |
@@ -37,11 +38,11 @@
 | `dsh-android-0.1.24-release.apk` | 73 MB | 20 | full（small-icu） | [Release v0.1.24](https://github.com/TangkunNull/dsh-android/releases/tag/v0.1.24) |
 | `dsh-probe-0.1.17-release.apk` | 54 MB | 13 | full（small-icu） | 本地产出（未发 Release） |
 
-主应用（`ai.dsh.app`）：Flutter 原生 UI，桌面名称 **DSH Android**，连同一套 harness，是最终交付形态。
+主应用（`com.dshandroid.ai`，0.1.54 起；此前为 `ai.dsh.app`）：Flutter 原生 UI，桌面名称 **DSH Android**，连同一套 harness，是最终交付形态。
 探针版（`ai.dsh.probe`）：点「生成报告」，导出环境与启动日志，用于没有 adb 时定位问题。
 
 产物命名：主应用 `dsh-android-<版本>-release.apk`，探针 `dsh-probe-<版本>-release.apk`。
-两者 versionName / versionCode 始终对齐（0.1.53 / 49），避免"哪个包对应哪次修复"说不清。
+两者 versionName / versionCode 始终对齐（0.1.54 / 50）；主应用包名 0.1.54 起为 `com.dshandroid.ai`（此前 `ai.dsh.app`；旧版无法覆盖升级），避免"哪个包对应哪次修复"说不清。
 0.1.18 起只重打主应用：改动在 Flutter / Kotlin 壳层与 host 桥，探针包无需重出。
 运行时的 buildId 是 `4043708568b4420d`（18331 文件）——**这一版动了 `impl/src/`**
 （导航回传、几何回流），覆盖安装后首次启动会重解包一次（30~40 秒，属预期）。
@@ -51,8 +52,9 @@ minSdk 28（Android 9+），arm64-v8a。
 
 | 文件 | 体积 | SHA-256 | versionCode | 运行时 buildId |
 |---|---|---|---|---|
-| `dsh-android-0.1.53-release.apk` | 80 MB | `cd3700337ec92fa59d3fb06c2a3c606aa7c9ee3dfd34edba9247c9c9512774e3` | 49 | `703ae2e03cf51167`（未变） |
-| `dsh-android-0.1.52-release.apk` | 80 MB | `e487b3570dac0dd1fda428b0179429ea5748ec96d677250bfed1ebc2875a66a1` | 48 | `703ae2e03cf51167`（未变） |
+| `dsh-android-0.1.54-release.apk` | 80 MB | `cbddd93c2079bebcae7490c055742ec79cb67a3e9b1b950950ac78b6a6c82394` | 50 | `703ae2e03cf51167`（未变） |
+| `dsh-android-0.1.53-release.apk` | 80 MB | `cd3700337ec92fa59d3fb06c2a3c606aa7c9ee3dfd34edba9247c9c9512774e3` | 47 | `703ae2e03cf51167`（未变） |
+| `dsh-android-0.1.52-release.apk` | 80 MB | `e487b3570dac0dd1fda428b0179429ea5748ec96d677250bfed1ebc2875a66a1` | 47 | `703ae2e03cf51167`（未变） |
 | `dsh-android-0.1.51-release.apk` | 80 MB | `d4529a2cc313b7df0f6e3731d3410601628631596762962a86f7b204a2427f0a` | 47 | `703ae2e03cf51167` |
 | `dsh-android-0.1.50-release.apk` | 80 MB | `c9fa40df1dcc79e2be16c5ff90c769449528f6ab2f455e713c7d4594b485eac2` | 46 | `8e35020d45bfccae`（未变） |
 | `dsh-android-0.1.49-release.apk` | 80 MB | `9a55d1e078c9521e58623d9d363ac822b2b3844e23697ad0f1d74b0abbd742cc` | 45 | `8e35020d45bfccae`（未变） |
@@ -88,6 +90,18 @@ minSdk 28（Android 9+），arm64-v8a。
 | `dsh-android-0.1.18-release.apk` | 63 MB | `a9a710a5b938662a1771bff9528937c429604e5284e3629a0ca14af059381d3c` | 14 | `8100fb8ec3fc5af7`（16433 文件） |
 | `dsh-android-0.1.17-release.apk` | 63 MB | `c4069ec7ff8e77460d072d9aee95cdc3077601542308c235c4858457bf8ae9f0` | 13 | `8100fb8ec3fc5af7`（16433 文件） |
 | `dsh-probe-0.1.17-release.apk` | 54 MB | `1a966f74bca0fc70426f171ee50a612ab5c7a7ec763f930079a775c7f12c3cec` | 13 | `8100fb8ec3fc5af7`（16433 文件） |
+
+### 0.1.54 改了什么
+
+应用包名改为 `com.dshandroid.ai`（用户指定，原 `com.dsh android.ai` 去掉空格）：
+
+| 项 | 内容 |
+|---|---|
+| applicationId | `impl/app/android/app/build.gradle` 改 `com.dshandroid.ai`；namespace/Kotlin 包仍 `ai.dsh.app`，MethodChannel（`ai.dsh/host` 等）不变 |
+| 后果 | 新包名是**新应用**：不能覆盖升级旧 `ai.dsh.app`；旧版会话/设置/已装插件/权限不会迁移；首次启动重新解包运行时并需重新授权（通知、全盘文件、无障碍、输入法、悬浮窗、Shizuku/无线调试） |
+| 清单校验 | `aapt2 dump badging`：package `com.dshandroid.ai`，versionCode 50，versionName 0.1.54；Shizuku authority 自动为 `com.dshandroid.ai.shizuku`；组件类仍 `ai.dsh.app.*`（正常） |
+| 版本记录更正 | 0.1.52 / 0.1.53 的 `app/build.gradle` 仍写死 `versionCode 47`（构建脚本只校验了 versionName），实际 APK 为 47；0.1.54 起改为 50 并与探针对齐 |
+| 仓库 Release | 删除旧包名 Release（v0.1.24 / v0.1.23 / v0.1.15-probe）及标签；只保留新包名 Release v0.1.54 |
 
 ### 0.1.53 改了什么
 

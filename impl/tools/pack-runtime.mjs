@@ -1143,7 +1143,7 @@ function extractZip(zipFile, destDir) {
 // 起 Node 的那一刻才炸：
 //
 //   Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'react-reconciler'
-//   imported from /data/data/ai.dsh.app/files/runtime/node/reconciler.mjs
+//   imported from /data/data/com.dshandroid.ai/files/runtime/node/reconciler.mjs
 //
 // 这条链路上没有任何一个环节会替我们发现它：闭包算法只走 package.json 的
 // dependencies（顶层 import 是代码，不是声明），裁剪规则只删不查，`--verify`

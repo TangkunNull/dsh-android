@@ -61,7 +61,7 @@ Android 上没有现成的 Node.js，而 DSH 的宿主是一整个 Node 进程�
 
 | 产物 | 包名 | 用途 | 体积 |
 |---|---|---|---|
-| `dsh-android-<版本>-release.apk` | `ai.dsh.app` | **主应用**，桌面名称为 `DSH Android` | 约 63 MB |
+| `dsh-android-<版本>-release.apk` | `com.dshandroid.ai` | **主应用**，桌面名称为 `DSH Android` | 约 63 MB |
 | `dsh-probe-<版本>-release.apk` | `ai.dsh.probe` | 诊断壳：点「生成报告」导出环境与启动日志 | 约 54 MB |
 
 - **系统要求**：Android 9（API 28）及以上，**仅 arm64**（`libnode.so` 只有 arm64 构建，没有 32 位或 x86 包）。
@@ -128,7 +128,7 @@ Flutter 到 gateway 只有**两跳**：socket 到 `:harness`，然后同进程�
 │   │   ├── runtime/          libnode JNI 桥、预编译 .so、头文件
 │   │   ├── harness/          :harness 前台服务（Kotlin）
 │   │   └── app/              探针壳（ai.dsh.probe）
-│   ├── app/                  Flutter 主应用（ai.dsh.app）
+│   ├── app/                  Flutter 主应用（com.dshandroid.ai）
 │   ├── protocol/             协议声明的唯一真相（只有 .d.ts，无实现）
 │   ├── tools/                构建、打包、回归、诊断脚本
 │   ├── fixtures/             测试夹具（真实协议样本、插件样本）
