@@ -19,7 +19,6 @@ import 'package:dsh_native/app_info.dart';
 import 'package:dsh_native/harness_client.dart';
 import 'package:dsh_native/ir.dart';
 import 'package:dsh_native/model_providers.dart';
-import 'package:dsh_native/plugin_center.dart';
 import 'package:dsh_native/plugin_manager.dart';
 import 'package:dsh_native/settings_prefs.dart';
 import 'package:dsh_native/settings_screen.dart';
@@ -758,53 +757,38 @@ void main() {
 
   // ── 内置插件 ──────────────────────────────────────────────────────────
 
-  testWidgets('内置插件分区：只读清单 + 跳插件页的入口', (tester) async {
+  testWidgets('内置插件分区照上游库存页：标题 + 说明 + 库存组件，旧入口与诊断都不在', (tester) async {
     await pumpSettings(tester, SettingsScreen(registry: registry()));
     await openTab(tester, 'plugins');
-    expect(find.byKey(const Key('plugin-console')), findsOneWidget);
-    expect(find.byKey(const Key('settings-row-open-plugin-center')), findsOneWidget);
-    // 构建期兼容性快照仍在（「这些插件能不能原生渲染」的第二入口）。
-    expect(find.byKey(const Key('open-plugins')), findsOneWidget);
+    expect(find.byKey(const Key('plugins-settings-section')), findsOneWidget);
+    expect(find.text('查看内置部署的插件列表'), findsOneWidget);
+    expect(find.byKey(const Key('plugin-inventory')), findsOneWidget);
+    // 旧设置页那一版（打开插件页 / 只读 PluginConsole / 构建期快照）不能复活。
+    expect(find.byKey(const Key('plugin-console')), findsNothing);
+    expect(find.byKey(const Key('settings-row-open-plugin-center')), findsNothing);
+    expect(find.byKey(const Key('open-plugins')), findsNothing);
+    expect(find.text('兼容性（构建期快照）'), findsNothing);
   });
 
-  testWidgets('plugin summary counts enabled and broken', (tester) async {
+  testWidgets('没有运行时：库存页给上游错误态与重试，不显示假列表', (tester) async {
     await pumpSettings(tester, SettingsScreen(registry: registry()));
     await openTab(tester, 'plugins');
-    expect(find.text('1/2 已启用，1 个需要处理'), findsOneWidget);
+    expect(find.text('暂时无法读取插件。'), findsOneWidget);
+    expect(find.byKey(const Key('plugin-inventory-retry')), findsOneWidget);
+    expect(find.text('还没有安装任何插件。'), findsNothing);
+    expect(find.textContaining('运行时未连接'), findsNothing);
   });
 
-  testWidgets('no broken plugins drops the suffix', (tester) async {
-    final r = PluginRegistry.fromJsonString('[{"id":"a","state":"enabled"}]');
-    await pumpSettings(tester, SettingsScreen(registry: r));
+  testWidgets('假 bridge 返回库存快照：渲染会话插件 / 全局插件与默认预设', (tester) async {
+    final bridge = _InventoryBridge();
+    await pumpSettings(tester, SettingsScreen(registry: registry(), bridge: bridge));
     await openTab(tester, 'plugins');
-    expect(find.text('1/1 已启用'), findsOneWidget);
-  });
-
-  testWidgets('点「打开插件页」走注入的回调（不依赖真实 bridge）', (tester) async {
-    var opened = 0;
-    await pumpSettings(
-      tester,
-      SettingsScreen(registry: registry(), onOpenPluginCenter: (_) => opened++),
-    );
-    await openTab(tester, 'plugins');
-    await tester.tap(find.byKey(const Key('settings-row-open-plugin-center')));
-    await tester.pumpAndSettle();
-    expect(opened, 1);
-  });
-
-  testWidgets('没注入回调时「打开插件页」真的压栈到 PluginCenterScreen', (tester) async {
-    await pumpSettings(tester, SettingsScreen(registry: registry()));
-    await openTab(tester, 'plugins');
-    await tester.tap(find.byKey(const Key('settings-row-open-plugin-center')));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 400));
-    expect(find.byType(PluginCenterScreen), findsOneWidget);
-  });
-
-  testWidgets('插件分区里没有运行时就说没有，不给假列表', (tester) async {
-    await pumpSettings(tester, SettingsScreen(registry: registry()));
-    await openTab(tester, 'plugins');
-    expect(find.textContaining('运行时未连接'), findsOneWidget);
+    expect(bridge.requested, contains('pluginInventory.list'));
+    expect(find.text('会话插件'), findsOneWidget);
+    expect(find.text('全局插件'), findsOneWidget);
+    expect(find.text('由 Agent 预设按会话组成'), findsOneWidget);
+    expect(find.text('标准模式（默认）'), findsOneWidget);
+    expect(find.text('子智能体'), findsWidgets);
   });
 
   testWidgets('插件注入的 section 各自成一个分区', (tester) async {
@@ -1031,6 +1015,71 @@ void main() {
     await pumpSettings(tester, SettingsScreen(registry: registry()), size: const Size(800, 600));
     await sweepSections(tester);
   });
+}
+
+/// 「内置插件」库存页的假后端：只回答 `pluginInventory/list`。
+class _InventoryBridge implements HarnessBridge {
+  final List<String> requested = <String>[];
+
+  @override
+  Stream<Map<String, dynamic>> get events => const Stream<Map<String, dynamic>>.empty();
+
+  @override
+  void send(Map<String, dynamic> command) {}
+
+  @override
+  void dispose() {}
+
+  static String keyOf(Map<String, dynamic> c) => '${c['ns']}.${c['method']}';
+
+  @override
+  Future<Map<String, dynamic>> request(
+    Map<String, dynamic> command, {
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    final key = keyOf(command);
+    requested.add(key);
+    if (key == 'pluginInventory.list') {
+      return <String, dynamic>{
+        't': 'rpc',
+        'ns': 'pluginInventory',
+        'method': 'list',
+        'v': <String, dynamic>{
+          'managementAvailable': true,
+          'entries': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'entryId': 'include:subagent',
+              'moduleName': 'dsh-host-subagent',
+              'meta': <String, dynamic>{
+                'title': <String, String>{'zh': '子智能体'},
+                'description': <String, String>{'zh': '设置递归层级与模型'},
+              },
+              'enabled': true,
+              'fiberPhase': 'active',
+            },
+          ],
+          'agentPresets': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'id': 'standard',
+              'isDefault': true,
+              'rows': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'entryId': 'include:subagent',
+                  'moduleName': 'dsh-host-subagent',
+                  'meta': <String, dynamic>{
+                    'title': <String, String>{'zh': '子智能体'},
+                  },
+                  'enabled': true,
+                  'fiberPhase': 'active',
+                },
+              ],
+            },
+          ],
+        },
+      };
+    }
+    throw HarnessCommandError('not-a-fixture', key);
+  }
 }
 
 /// 权限预设的假后端。

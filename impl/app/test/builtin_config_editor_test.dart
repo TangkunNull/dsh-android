@@ -93,7 +93,7 @@ BuiltinConfigItem itemFor(String ns) => BuiltinConfigItem(
       title: ns,
       description: '测试用命名空间',
       namespaces: <String>[ns],
-      icon: Icons.extension_outlined,
+      art: 'default',
       order: 10,
     );
 

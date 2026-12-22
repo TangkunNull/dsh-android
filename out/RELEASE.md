@@ -7,6 +7,7 @@
 
 | 制品 | 体积 | versionCode | libnode | 下载 |
 |---|---|---|---|---|
+| `dsh-android-0.1.53-release.apk` | 80 MB | 49 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.52-release.apk` | 80 MB | 48 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.51-release.apk` | 80 MB | 47 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.50-release.apk` | 80 MB | 46 | full（small-icu） | 本地待测（未发布） |
@@ -40,7 +41,7 @@
 探针版（`ai.dsh.probe`）：点「生成报告」，导出环境与启动日志，用于没有 adb 时定位问题。
 
 产物命名：主应用 `dsh-android-<版本>-release.apk`，探针 `dsh-probe-<版本>-release.apk`。
-两者 versionName / versionCode 始终对齐（0.1.52 / 48），避免"哪个包对应哪次修复"说不清。
+两者 versionName / versionCode 始终对齐（0.1.53 / 49），避免"哪个包对应哪次修复"说不清。
 0.1.18 起只重打主应用：改动在 Flutter / Kotlin 壳层与 host 桥，探针包无需重出。
 运行时的 buildId 是 `4043708568b4420d`（18331 文件）——**这一版动了 `impl/src/`**
 （导航回传、几何回流），覆盖安装后首次启动会重解包一次（30~40 秒，属预期）。
@@ -50,6 +51,7 @@ minSdk 28（Android 9+），arm64-v8a。
 
 | 文件 | 体积 | SHA-256 | versionCode | 运行时 buildId |
 |---|---|---|---|---|
+| `dsh-android-0.1.53-release.apk` | 80 MB | `cd3700337ec92fa59d3fb06c2a3c606aa7c9ee3dfd34edba9247c9c9512774e3` | 49 | `703ae2e03cf51167`（未变） |
 | `dsh-android-0.1.52-release.apk` | 80 MB | `e487b3570dac0dd1fda428b0179429ea5748ec96d677250bfed1ebc2875a66a1` | 48 | `703ae2e03cf51167`（未变） |
 | `dsh-android-0.1.51-release.apk` | 80 MB | `d4529a2cc313b7df0f6e3731d3410601628631596762962a86f7b204a2427f0a` | 47 | `703ae2e03cf51167` |
 | `dsh-android-0.1.50-release.apk` | 80 MB | `c9fa40df1dcc79e2be16c5ff90c769449528f6ab2f455e713c7d4594b485eac2` | 46 | `8e35020d45bfccae`（未变） |
@@ -86,6 +88,19 @@ minSdk 28（Android 9+），arm64-v8a。
 | `dsh-android-0.1.18-release.apk` | 63 MB | `a9a710a5b938662a1771bff9528937c429604e5284e3629a0ca14af059381d3c` | 14 | `8100fb8ec3fc5af7`（16433 文件） |
 | `dsh-android-0.1.17-release.apk` | 63 MB | `c4069ec7ff8e77460d072d9aee95cdc3077601542308c235c4858457bf8ae9f0` | 13 | `8100fb8ec3fc5af7`（16433 文件） |
 | `dsh-probe-0.1.17-release.apk` | 54 MB | `1a966f74bca0fc70426f171ee50a612ab5c7a7ec763f930079a775c7f12c3cec` | 13 | `8100fb8ec3fc5af7`（16433 文件） |
+
+### 0.1.53 改了什么
+
+内置插件图标、插件页隐藏核心包、设置「内置插件」改为上游库存页：
+
+| 项 | 内容 |
+|---|---|
+| 插件插画 | 新增 9 张 36dp（108px@3x）原版彩色插画：终端/循环/子智能体/搜索/默认占位（上游 `PluginArtwork*`）+ 语音输入/插件市场/自动授权审查/Forge（四个实验包 `icon.svg`）；内置配置与实验性插件行改用 `Image.asset` 36×36 |
+| 插件页过滤 | 按上游 `HIDDEN_BUNDLES`（8 项，含 `@deepseek-ai/dsh-base`）从「已安装插件」隐藏核心内置包；过滤后为空走现有空态 + 添加插件入口；其余实验性/自装插件不变 |
+| 设置内置插件 | 重做 `_pluginsBody`：标题「内置插件」+ 说明「查看内置部署的插件列表」+ 上游 `dsh-client-ui-settings-plugin-inventory` 只读库存页：搜索框、会话插件（按 Agent 预设切换）与全局插件两分组、可展开卡片（完整名称/来自/配置状态/运行状态/禁用条件）、状态点与 Tag、骨架/错误重试/空态，文案与样式逐条对齐上游 |
+| 数据 | 新 `plugin_inventory.dart` 通过桥通用 RPC `pluginInventory/list` 读取 entries + agentPresets；服务未挂载时回退 `PluginApi.list()` 合成仅全局快照 |
+| 命名 | `@deepseek-ai/dsh-base` 的标题回退统一为「DSH 基础核心包」（不再裸显示 scope 包名）；核心包只在设置库存里以组件形式出现 |
+| 测试 | 新增 `plugin_inventory_test.dart` 等；`flutter test` 802 passed / 3 skipped / 0 failed，`flutter analyze` 0 error（仅 2 条既有 info） |
 
 ### 0.1.52 改了什么
 

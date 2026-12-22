@@ -467,4 +467,92 @@ void main() {
     expect(find.byKey(const Key('market-search')), findsOneWidget);
     expect(find.byKey(const Key('market-empty')), findsOneWidget);
   });
+
+  testWidgets('内置配置与实验性插件换成 36px 彩色插画 PNG（assets/plugin_art）', (tester) async {
+    await pumpCenter(tester, null);
+
+    const builtinArts = <String, String>{
+      'subagent': 'assets/plugin_art/subagent.png',
+      'web-search': 'assets/plugin_art/search.png',
+      'agent-loop': 'assets/plugin_art/loop.png',
+      'shell': 'assets/plugin_art/terminal.png',
+      'phone': 'assets/plugin_art/default.png',
+      'webview': 'assets/plugin_art/default.png',
+    };
+    for (final entry in builtinArts.entries) {
+      final img = tester.widget<Image>(find.byKey(Key('builtin-art-${entry.key}')));
+      expect((img.image as AssetImage).assetName, entry.value, reason: entry.key);
+      expect(img.width, 36);
+      expect(img.height, 36);
+      expect(img.fit, BoxFit.contain);
+    }
+
+    const experimentalArts = <String, String>{
+      'dsh-experimental-voice-input-bundle': 'assets/plugin_art/voice-input.png',
+      'dsh-experimental-plugin-market-bundle': 'assets/plugin_art/plugin-market.png',
+      'dsh-experimental-auto-review': 'assets/plugin_art/auto-review.png',
+      'dsh-experimental-forge-bundle': 'assets/plugin_art/forge.png',
+    };
+    for (final entry in experimentalArts.entries) {
+      final img = tester.widget<Image>(find.byKey(Key('experimental-art-${entry.key}')));
+      expect((img.image as AssetImage).assetName, entry.value, reason: entry.key);
+      expect(img.width, 36);
+      expect(img.height, 36);
+      expect(img.fit, BoxFit.contain);
+    }
+    // 原来的 Material 单色图标不再出现。
+    expect(find.byIcon(Icons.hub_outlined), findsNothing);
+    expect(find.byIcon(Icons.travel_explore_outlined), findsNothing);
+    expect(find.byIcon(Icons.mic_none_outlined), findsNothing);
+  });
+
+  testWidgets('已安装插件不显示上游 HIDDEN_BUNDLES 核心包，过滤后为空给空态', (tester) async {
+    final hidden = <Map<String, dynamic>>[
+      for (final name in kHiddenBundles)
+        <String, dynamic>{
+          'name': name,
+          'title': name,
+          'availability': 'installation',
+          'enabled': true,
+          'installed': false,
+          'parts': <String, dynamic>{'total': 1, 'running': 1, 'failed': 0, 'off': 0},
+        },
+    ];
+    final bridge = FakeBridge({
+      'plugins/list': catalogReply(hidden),
+      'rpc/settings.describe': describeReply(const []),
+    });
+    await pumpCenter(tester, bridge);
+
+    expect(find.byKey(const Key('plugin-center-empty')), findsOneWidget);
+    expect(find.text('还没有安装任何插件。'), findsOneWidget);
+    for (final name in kHiddenBundles) {
+      expect(find.byKey(Key('plugin-card-$name')), findsNothing, reason: name);
+    }
+    // 隐藏的是「已安装」组，实验性组的四项与开关仍在。
+    expect(find.byKey(const Key('experimental-switch-dsh-experimental-voice-input-bundle')), findsOneWidget);
+    expect(find.byKey(const Key('experimental-switch-dsh-experimental-plugin-market-bundle')), findsOneWidget);
+  });
+
+  testWidgets('隐藏包与普通包混在一起：只显示普通包', (tester) async {
+    final bridge = FakeBridge({
+      'plugins/list': catalogReply([
+        kWhale,
+        <String, dynamic>{
+          'name': '@deepseek-ai/dsh-base',
+          'title': '@deepseek-ai/dsh-base',
+          'availability': 'installation',
+          'enabled': true,
+          'installed': false,
+          'parts': <String, dynamic>{'total': 97, 'running': 81, 'failed': 0, 'off': 16},
+        },
+      ]),
+      'rpc/settings.describe': describeReply(const []),
+    });
+    await pumpCenter(tester, bridge);
+
+    expect(find.byKey(const Key('plugin-card-dsh-plugin-whale-pet')), findsOneWidget);
+    expect(find.byKey(const Key('plugin-card-@deepseek-ai/dsh-base')), findsNothing);
+    expect(find.byKey(const Key('plugin-center-empty')), findsNothing);
+  });
 }

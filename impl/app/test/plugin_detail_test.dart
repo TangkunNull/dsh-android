@@ -361,4 +361,36 @@ void main() {
     expect(find.byKey(const Key('bundle-update-run')), findsOneWidget);
     expect(find.byKey(const Key('part-include:whale')), findsOneWidget);
   });
+
+  testWidgets('详情标题回退：@deepseek-ai/dsh-base 显示友好中文名', (tester) async {
+    final bridge = FakeBridge({
+      'plugins/detail': {
+        't': 'plugins',
+        'op': 'detail',
+        'v': {
+          'name': '@deepseek-ai/dsh-base',
+          'title': '@deepseek-ai/dsh-base',
+          'availability': 'installation',
+          'enabled': true,
+          'installed': false,
+          'parts': {'total': 0, 'running': 0, 'failed': 0, 'off': 0},
+        },
+      },
+      'rpc/pluginManager.readBundleDetail': rpcReply('pluginManager', 'readBundleDetail', {'status': 'none'}),
+      'rpc/pluginManager.listVersions': rpcReply('pluginManager', 'listVersions', {
+        'status': 'refused',
+        'problem': 'not-updatable',
+        'reason': 'built-in',
+        'attempts': <Map<String, dynamic>>[],
+      }),
+    });
+    await tester.binding.setSurfaceSize(const Size(820, 1600));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(host(BundleDetailPage(api: PluginApi(bridge), name: '@deepseek-ai/dsh-base')));
+    await tester.pumpAndSettle();
+
+    final appBar = tester.widget<AppBar>(find.byType(AppBar));
+    expect((appBar.title as Text).data, 'DSH 基础核心包');
+    expect(find.text('DSH 基础核心包'), findsOneWidget);
+  });
 }

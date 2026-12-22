@@ -301,6 +301,23 @@ class SettingsNamespace {
   List<String> get secretPaths => secrets.map((s) => s.path).where((p) => p.isNotEmpty).toList();
 }
 
+/// 随 DSH 提供的核心包的友好中文显示名。
+///
+/// 上游这些包里有些把裸包名当标题（`@deepseek-ai/dsh-base`）。界面上任何
+/// 「标题回退到包名」的地方都不过裸包名，改用这里的名字。
+const Map<String, String> kBundleDisplayNames = <String, String>{
+  '@deepseek-ai/dsh-base': 'DSH 基础核心包',
+};
+
+/// 包标题：逐字用给定标题；空或只是裸包名时换成友好显示名。
+String bundleDisplayTitle(String? title, String name) {
+  final trimmed = (title ?? '').trim();
+  if (trimmed.isEmpty || trimmed == name) {
+    return kBundleDisplayNames[name] ?? name;
+  }
+  return kBundleDisplayNames[trimmed] ?? trimmed;
+}
+
 /// 一条凭据声明。`path` 是字段路径，`set` 是「用户设过没有」。
 class SettingsSecret {
   final String path;

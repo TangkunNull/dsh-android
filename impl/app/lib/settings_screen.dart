@@ -55,8 +55,7 @@ import 'model_providers.dart';
 import 'onboarding_permissions.dart';
 import 'permission_presets.dart';
 import 'phone_control_screen.dart';
-import 'plugin_center.dart';
-import 'plugin_console.dart';
+import 'plugin_inventory.dart';
 import 'plugin_manager.dart';
 import 'renderer.dart';
 import 'settings_perf.dart';
@@ -221,20 +220,14 @@ class SettingsScreen extends StatefulWidget {
   /// （桌面、测试），此时「性能与用量」那一行显示的是「未接入」而不是假的绿点。
   final ValueListenable<String>? runtimeStatus;
 
-  /// 运行期插件 UI 导出诊断（`slots` 命令的结果摘要）。null 表示这个构建里
-  /// 没有接这条通路（桌面、测试），分区里就不放这一行。
+  /// 运行期插件 UI 导出诊断（`slots` 命令的结果摘要）。设置页的「内置插件」
+  /// 分区已改为上游库存页，不再渲染诊断行；字段保留给壳层传递，避免破坏调用方。
   final ValueListenable<SlotDiagnostics?>? slotInfo;
 
   /// 本地偏好存储。null = 现造一个（走 `ai.dsh/host` 的 `paths` 落
   /// `filesDir/settings.json`）。测试注入一个 `SettingsStore(persist: false)`
   /// 就能拿到「点了以后存了什么」。
   final SettingsStore? store;
-
-  /// 「内置插件」分区里「打开插件页」的跳转。
-  ///
-  /// 默认 push [PluginCenterScreen]；注入一个回调就能在测试里断言「点了真的
-  /// 有反应」，而不必去拉起插件桥。
-  final void Function(BuildContext context)? onOpenPluginCenter;
 
   /// 「通用设置 → 权限」的跳转：默认 push [OnboardingPermissionsScreen]。
   ///
@@ -295,7 +288,6 @@ class SettingsScreen extends StatefulWidget {
     this.bridge,
     this.slotInfo,
     this.store,
-    this.onOpenPluginCenter,
     this.onOpenPermissionGuide,
     this.permissionsClient,
     this.accountTimings = AccountFlowTimings.production,
@@ -818,24 +810,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       builder: (_) => OnboardingPermissionsScreen(
         client: widget.permissionsClient,
         store: _store,
-      ),
-    ));
-  }
-
-  void _openPluginCenter() {
-    final override = widget.onOpenPluginCenter;
-    if (override != null) {
-      override(context);
-      return;
-    }
-    Navigator.of(context).push(MaterialPageRoute(
-      builder: (_) => PluginCenterScreen(
-        bridge: widget.bridge,
-        registry: widget.registry,
-        slotInfo: widget.slotInfo,
-        // 共用同一个 store：插件页里的「网页视图」要写 settings.json，
-        // 自造实例会用旧快照盖掉设置页刚写的键。
-        settingsStore: _store,
       ),
     ));
   }
@@ -2502,66 +2476,38 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   // ── 内置插件 ──────────────────────────────────────────────────────────
 
-  /// 只读的插件清单 + 真正的管理入口。
-  ///
-  /// 上游「设置 → 内置插件」是一个只读 tab，装 / 启停都在顶层「插件」页。
-  /// 这里照这个分工：清单（[PluginConsole]）+ 一行「打开插件页」跳到
-  /// [PluginCenterScreen]，另外保留构建期兼容性快照 —— 那回答的是
-  /// 「这些插件在原生渲染上过得去吗」，和「设备上装了什么」是两件事。
+  /// 上游「设置 → 内置插件」是 `dsh-client-ui-settings-plugins` 的分区头
+  /// （标题 18/600 + 说明 13 tertiary）包着 `dsh-client-ui-settings-plugin-inventory`
+  /// 的只读 tab。装 / 启停 / 卸载仍在顶层「插件」页，两处不重复入口。
   List<Widget> _pluginsBody(DshTokens t) {
-    final broken = widget.registry.broken;
     return [
-      _settingRow(
-        id: 'open-plugin-center',
-        label: '打开插件页',
-        subtitle: '安装、启用与配置插件',
-        control: Icon(Icons.chevron_right, size: 18, color: t.labelSecondary),
-        onTap: _openPluginCenter,
-      ),
-      const SizedBox(height: 12),
-      // 只读清单：与上游「设置 → 内置插件」同一个分工 —— 能看状态，
-      // 装 / 启停 / 卸载都在上面那行「打开插件页」里。
-      PluginConsole(key: const Key('plugin-console'), bridge: widget.bridge, readOnly: true),
-      // 运行期 UI 导出诊断：插件界面现在有两个来源（运行期导出 / 构建期
-      // 快照兜底），出问题时（比如装了插件界面还是空的）用户能在这里看出
-      // 「导出有没有跑、跑了几个包、错了几个」。
-      if (widget.slotInfo != null)
-        _Section(
-          icon: Icons.insights,
-          title: '插件界面（运行期导出）',
+      ConstrainedBox(
+        key: const Key('plugins-settings-section'),
+        constraints: const BoxConstraints(maxWidth: 760),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _Row(
-              label: 'UI 导出',
-              subtitle: '运行时从已装插件导出的插槽界面',
-              control: ValueListenableBuilder<SlotDiagnostics?>(
-                valueListenable: widget.slotInfo!,
-                builder: (context, d, _) {
-                  final tone = d == null
-                      ? t.labelTertiary
-                      : (!d.fromRuntime || d.errors > 0 ? t.stateError : t.labelPrimary);
-                  return _Value(d?.label ?? '尚未取得', tone: tone);
-                },
+            Text(
+              '内置插件',
+              style: TextStyle(
+                fontSize: 18,
+                height: 26 / 18,
+                fontWeight: FontWeight.w600,
+                color: t.labelPrimary,
               ),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              '查看内置部署的插件列表',
+              style: TextStyle(fontSize: 13, height: 20 / 13, color: t.labelTertiary),
+            ),
+            const SizedBox(height: 12),
+            PluginInventorySection(
+              key: const Key('plugin-inventory'),
+              bridge: widget.bridge,
             ),
           ],
         ),
-      _Section(
-        icon: Icons.rule,
-        title: '兼容性（构建期快照）',
-        children: [
-          InkWell(
-            key: const Key('open-plugins'),
-            onTap: () => Navigator.of(context).push(MaterialPageRoute(
-              builder: (_) => PluginManagerScreen(registry: widget.registry),
-            )),
-            child: _Row(
-              label: '插件管理',
-              subtitle: '${widget.registry.enabledCount}/${widget.registry.all.length} 已启用'
-                  '${broken.isEmpty ? '' : '，${broken.length} 个需要处理'}',
-              control: const Icon(Icons.chevron_right, size: 18),
-            ),
-          ),
-        ],
       ),
     ];
   }

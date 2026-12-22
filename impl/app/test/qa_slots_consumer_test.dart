@@ -141,7 +141,7 @@ void main() {
     });
   });
 
-  group('B3 设置页诊断行与 stats 一致', () {
+  group('B3 设置页内置插件分区改为上游库存页', () {
     Widget settingsHost(ValueNotifier<SlotDiagnostics?> info) => MaterialApp(
           home: SettingsScreen(
             registry: PluginRegistry.empty(),
@@ -166,51 +166,20 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    testWidgets('诊断行 = 「N 个包 / M 个槽位 / K 个错误」，数字逐字段来自 stats/errors', (tester) async {
+    testWidgets('不再渲染旧运行期导出诊断行；无运行时显示库存页错误态', (tester) async {
       final info = ValueNotifier<SlotDiagnostics?>(null);
       await tester.pumpWidget(settingsHost(info));
       await tester.pump();
       await openPluginsTab(tester);
-      expect(find.text('尚未取得'), findsOneWidget, reason: '拉取完成前是占位文案');
+
+      expect(find.text('查看内置部署的插件列表'), findsOneWidget);
+      expect(find.byKey(const Key('plugin-inventory')), findsOneWidget);
+      expect(find.text('尚未取得'), findsNothing);
+      expect(find.text('暂时无法读取插件。'), findsOneWidget);
 
       info.value = runtimeBundle().diagnostics;
       await tester.pump();
-      expect(find.text('60 个包 / 70 个槽位 / 0 个错误'), findsOneWidget,
-          reason: '数字必须与 stats.packages/slots 及 errors.length 一致');
-    });
-
-    testWidgets('errors 有内容时 K 与 errors.length 一致', (tester) async {
-      final info = ValueNotifier<SlotDiagnostics?>(null);
-      final bundle = SlotBundle.fromRuntimeFrame(const {
-        'plugin': 'runtime',
-        'slots': {
-          'a': {'id': 'n', 't': 'box'},
-        },
-        'errors': [
-          {'name': 'p1', 'stage': 'render', 'message': 'x'},
-          {'name': 'p2', 'stage': 'export', 'message': 'y'},
-          {'name': 'p3', 'stage': 'resolve', 'message': 'z'},
-        ],
-        'stats': {'packages': 7, 'slots': 3},
-      });
-      info.value = bundle.diagnostics;
-      await tester.pumpWidget(settingsHost(info));
-      await tester.pump();
-      await openPluginsTab(tester);
-      expect(find.text('7 个包 / 3 个槽位 / 3 个错误'), findsOneWidget);
-    });
-
-    testWidgets('截断时诊断行带「超时截断」', (tester) async {
-      final info = ValueNotifier<SlotDiagnostics?>(null);
-      info.value = SlotBundle.fromRuntimeFrame(const {
-        'plugin': 'runtime',
-        'slots': {},
-        'stats': {'packages': 3, 'slots': 1, 'truncated': true},
-      }).diagnostics;
-      await tester.pumpWidget(settingsHost(info));
-      await tester.pump();
-      await openPluginsTab(tester);
-      expect(find.textContaining('超时截断'), findsOneWidget);
+      expect(find.text('60 个包 / 70 个槽位 / 0 个错误'), findsNothing);
     });
   });
 

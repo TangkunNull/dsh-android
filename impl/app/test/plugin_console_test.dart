@@ -116,6 +116,9 @@ void main() {
     expect(find.textContaining('1 个组件'), findsOneWidget);
     // 内置包在「已安装插件」组里，且因为 management-required 没有开关。
     expect(find.byKey(const Key('plugin-bundle-@deepseek-ai/dsh-base')), findsOneWidget);
+    // 核心包标题用友好中文名，不显示裸包名。
+    expect(find.text('DSH 基础核心包'), findsOneWidget);
+    expect(find.text('@deepseek-ai/dsh-base'), findsNothing);
     expect(find.byKey(const Key('switch-dsh-plugin-whale-pet')), findsOneWidget);
     expect(find.byKey(const Key('switch-@deepseek-ai/dsh-base')), findsNothing);
     expect(find.text('插件管理所需，不能停用或卸载'), findsOneWidget);

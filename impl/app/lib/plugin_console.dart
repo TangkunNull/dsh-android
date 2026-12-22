@@ -712,7 +712,7 @@ class _BundleDetailPageState extends State<BundleDetailPage> {
         return AlertDialog(
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(DshTokens.radiusLg)),
           titlePadding: const EdgeInsets.fromLTRB(20, 18, 20, 0),
-          title: Text('卸载「${b.title}」？', style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w600)),
+          title: Text('卸载「${bundleDisplayTitle(b.title, b.name)}」？', style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w600)),
           contentPadding: const EdgeInsets.fromLTRB(20, 10, 20, 0),
           content: Text(
             '卸载后它提供的功能会消失。',
@@ -765,7 +765,7 @@ class _BundleDetailPageState extends State<BundleDetailPage> {
             onPressed: () => Navigator.of(context).pop(),
           ),
           title: Text(
-            b?.title ?? widget.name,
+            bundleDisplayTitle(b?.title, widget.name),
             style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: t.labelPrimary),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
@@ -1910,7 +1910,7 @@ class _BundleRow extends StatelessWidget {
                 Row(children: [
                   Flexible(
                     child: Text(
-                      bundle.title,
+                      bundleDisplayTitle(bundle.title, bundle.name),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: DshTokens.fontSecondary, fontWeight: FontWeight.w500, color: t.labelPrimary),

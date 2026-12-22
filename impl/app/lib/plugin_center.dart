@@ -67,6 +67,21 @@ const String kTSettingsUnavailable = '读不到设置服务，这个部署没有
 const String kTDiagnostics = '兼容性诊断';
 const String kTSnapshotMissing = '构建期快照里没有这个包';
 
+/// 上游 `dsh-client-ui-plugin-manager/lib/client.js:17-27` 的 `HIDDEN_BUNDLES`。
+///
+/// 这些随 DSH 安装/提供的核心包在插件页「已安装插件」里不显示卡片；它们只应
+/// 在设置→「内置插件」的只读库存里出现。过滤用完整包名集合，与上游逐项一致。
+const Set<String> kHiddenBundles = <String>{
+  '@deepseek-ai/dsh-base',
+  '@deepseek-ai/dsh-web-app',
+  '@deepseek-ai/dsh-headless',
+  '@deepseek-ai/dsh-sdk-app',
+  '@deepseek-ai/dsh-acp-app',
+  '@deepseek-ai/dsh-sdk-minimal',
+  '@deepseek-ai/dsh-experimental-terminal-bundle',
+  '@deepseek-ai/dsh-experimental-tool-worktree',
+};
+
 /// 「内置插件配置」的一项。
 ///
 /// 上游这四项是各插件往 `plugins.item` 槽位注册的（`dsh-client-ui-settings-subagent`
@@ -83,7 +98,13 @@ class BuiltinConfigItem {
   /// 这项配置落在哪些设置命名空间上。多个 = 平台/实现互斥（`bash-sandbox`
   /// 与 `pwsh-sandbox` 只会有其中一个被宿主提供）。
   final List<String> namespaces;
-  final IconData icon;
+
+  /// `assets/plugin_art/<art>.png` 的基名（原版 36px 彩色插画，108×108 栅格图）。
+  ///
+  /// 来源：`dsh-web-frontend/dist/assets/index-BgUyXZcc.js` 的五个 `PluginArtwork*`
+  /// 组件（偏移 895040 `OU` 终端 / 895407 `MU` Agent 循环 / 896422 `TU` 子智能体 /
+  /// 897287 `LU` 网页搜索 / 898628 `NU` 默认占位，均为 36×36 viewBox SVG）。
+  final String art;
 
   /// 上游注册时的 `order`（10/20/30/40），决定渲染顺序。
   final int order;
@@ -98,7 +119,7 @@ class BuiltinConfigItem {
     required this.title,
     required this.description,
     required this.namespaces,
-    required this.icon,
+    required this.art,
     required this.order,
     this.platformExclusive = false,
   });
@@ -112,7 +133,7 @@ const List<BuiltinConfigItem> kBuiltinConfigItems = <BuiltinConfigItem>[
     title: '子智能体',
     description: '设置子智能体的递归层级、数量和模型。',
     namespaces: ['subagent'],
-    icon: Icons.hub_outlined,
+    art: 'subagent',
     order: 10,
   ),
   BuiltinConfigItem(
@@ -120,7 +141,7 @@ const List<BuiltinConfigItem> kBuiltinConfigItems = <BuiltinConfigItem>[
     title: '网页搜索',
     description: '设置 DeepSeek 的搜索提供方。',
     namespaces: ['web-search-deepseek', 'web-deepseek-api', 'web'],
-    icon: Icons.travel_explore_outlined,
+    art: 'search',
     order: 20,
   ),
   BuiltinConfigItem(
@@ -128,7 +149,7 @@ const List<BuiltinConfigItem> kBuiltinConfigItems = <BuiltinConfigItem>[
     title: 'Agent 循环',
     description: '控制 Agent 派发工具调用的方式。',
     namespaces: ['agent-loop'],
-    icon: Icons.sync,
+    art: 'loop',
     order: 30,
   ),
   BuiltinConfigItem(
@@ -136,7 +157,7 @@ const List<BuiltinConfigItem> kBuiltinConfigItems = <BuiltinConfigItem>[
     title: '终端',
     description: '限制每条命令最多能跑多久、最多输出多少内容。',
     namespaces: ['bash-sandbox', 'pwsh-sandbox'],
-    icon: Icons.terminal,
+    art: 'terminal',
     order: 40,
     platformExclusive: true,
   ),
@@ -153,7 +174,7 @@ const List<BuiltinConfigItem> kBuiltinConfigItems = <BuiltinConfigItem>[
     description: '无障碍读屏、点击、滑动、输入、截图与启动应用；开启时自动跳到无障碍设置。'
         '虚拟屏（在对话里开其他应用的小窗）另需 Shizuku 或无线调试。',
     namespaces: [],
-    icon: Icons.phone_android,
+    art: 'default',
     order: 50,
   ),
   // 第 6 项：网页视图。与「手机助手」同一类 —— 本项目自己的内置插件，有真开关，
@@ -168,7 +189,7 @@ const List<BuiltinConfigItem> kBuiltinConfigItems = <BuiltinConfigItem>[
     description: '启用后，需要内嵌网页的插件会创建系统 WebView。'
         '仅在打开这类插件时加载，核心界面不使用 WebView。默认关闭。',
     namespaces: [],
-    icon: Icons.public,
+    art: 'default',
     order: 60,
   ),
 ];
@@ -180,13 +201,18 @@ class ExperimentalBundle {
   final String name;
   final String title;
   final String description;
-  final IconData icon;
+
+  /// `assets/plugin_art/<art>.png` 的基名（包根目录 `icon.svg` 的 36px 插画）。
+  ///
+  /// 来源：`dsh-experimental-{voice-input-bundle,plugin-market-bundle,auto-review,
+  /// forge-bundle}/icon.svg`，栅格化成 108×108 PNG。
+  final String art;
 
   const ExperimentalBundle({
     required this.name,
     required this.title,
     required this.description,
-    required this.icon,
+    required this.art,
   });
 
   /// 短名（去掉 `@scope/`），只用于生成测试/组件用的稳定 key。
@@ -202,25 +228,25 @@ const List<ExperimentalBundle> kExperimentalBundles = <ExperimentalBundle>[
     name: '@deepseek-ai/dsh-experimental-voice-input-bundle',
     title: '语音输入',
     description: '本地 SenseVoice 语音输入，首次使用时会下载运行组件。',
-    icon: Icons.mic_none_outlined,
+    art: 'voice-input',
   ),
   ExperimentalBundle(
     name: '@deepseek-ai/dsh-experimental-plugin-market-bundle',
     title: '自定义插件索引',
     description: '按插件索引浏览并安装插件。',
-    icon: Icons.storefront_outlined,
+    art: 'plugin-market',
   ),
   ExperimentalBundle(
     name: '@deepseek-ai/dsh-experimental-auto-review',
     title: '自动授权审查',
     description: 'Auto 权限预设下，按工具逐条做一次 LLM 授权审查。',
-    icon: Icons.verified_user_outlined,
+    art: 'auto-review',
   ),
   ExperimentalBundle(
     name: '@deepseek-ai/dsh-experimental-forge-bundle',
     title: '变更请求与工作树',
     description: '为 Git 仓库里的会话提供变更请求面板与工作树选项。',
-    icon: Icons.account_tree_outlined,
+    art: 'forge',
   ),
 ];
 
@@ -476,7 +502,7 @@ class _PluginCenterScreenState extends State<PluginCenterScreen> {
         return AlertDialog(
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(DshTokens.radiusLg)),
           titlePadding: const EdgeInsets.fromLTRB(20, 18, 20, 0),
-          title: Text('卸载「${bundle.title}」？', style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w600)),
+          title: Text('卸载「${bundleDisplayTitle(bundle.title, bundle.name)}」？', style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w600)),
           contentPadding: const EdgeInsets.fromLTRB(20, 10, 20, 0),
           content: Text(
             '卸载后它提供的功能会消失。',
@@ -684,7 +710,9 @@ class _PluginCenterScreenState extends State<PluginCenterScreen> {
     final catalog = _catalog;
     final installed = catalog == null
         ? const <PluginBundle>[]
-        : catalog.installedBundles.where((b) => !b.optional).toList();
+        : catalog.installedBundles
+            .where((b) => !b.optional && !kHiddenBundles.contains(b.name))
+            .toList();
 
     return Column(
       key: _installedAnchor,
@@ -813,11 +841,24 @@ class _BuiltinRow extends StatelessWidget {
     return InkWell(
       onTap: onTap,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
+        padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
         child: Row(
           children: [
-            Icon(item.icon, size: 18, color: t.labelSecondary),
-            const SizedBox(width: 10),
+            // 原版 36px 彩色插画放在 48 框里（配 14/22 标题与两行说明）。
+            SizedBox(
+              width: 48,
+              height: 48,
+              child: Center(
+                child: Image.asset(
+                  'assets/plugin_art/${item.art}.png',
+                  key: Key('builtin-art-${item.id}'),
+                  width: 36,
+                  height: 36,
+                  fit: BoxFit.contain,
+                ),
+              ),
+            ),
+            const SizedBox(width: 2),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -873,11 +914,23 @@ class _ExperimentalRow extends StatelessWidget {
     final b = bundle;
     final enabled = b?.enabled ?? false;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 8, 8, 8),
+      padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
       child: Row(
         children: [
-          Icon(spec.icon, size: 18, color: t.labelSecondary),
-          const SizedBox(width: 10),
+          SizedBox(
+            width: 48,
+            height: 48,
+            child: Center(
+              child: Image.asset(
+                'assets/plugin_art/${spec.art}.png',
+                key: Key('experimental-art-${spec.shortName}'),
+                width: 36,
+                height: 36,
+                fit: BoxFit.contain,
+              ),
+            ),
+          ),
+          const SizedBox(width: 2),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -992,7 +1045,7 @@ class _InstalledCard extends StatelessWidget {
                       Row(children: [
                         Flexible(
                           child: Text(
-                            bundle.title,
+                            bundleDisplayTitle(bundle.title, bundle.name),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(fontSize: 14, height: 22 / 14, fontWeight: FontWeight.w500, color: t.labelPrimary),
