@@ -7,6 +7,7 @@
 
 | 制品 | 体积 | versionCode | libnode | 下载 |
 |---|---|---|---|---|
+| `dsh-android-0.1.52-release.apk` | 80 MB | 48 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.51-release.apk` | 80 MB | 47 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.50-release.apk` | 80 MB | 46 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.49-release.apk` | 80 MB | 45 | full（small-icu） | 本地待测（未发布） |
@@ -39,7 +40,7 @@
 探针版（`ai.dsh.probe`）：点「生成报告」，导出环境与启动日志，用于没有 adb 时定位问题。
 
 产物命名：主应用 `dsh-android-<版本>-release.apk`，探针 `dsh-probe-<版本>-release.apk`。
-两者 versionName / versionCode 始终对齐（0.1.51 / 47），避免"哪个包对应哪次修复"说不清。
+两者 versionName / versionCode 始终对齐（0.1.52 / 48），避免"哪个包对应哪次修复"说不清。
 0.1.18 起只重打主应用：改动在 Flutter / Kotlin 壳层与 host 桥，探针包无需重出。
 运行时的 buildId 是 `4043708568b4420d`（18331 文件）——**这一版动了 `impl/src/`**
 （导航回传、几何回流），覆盖安装后首次启动会重解包一次（30~40 秒，属预期）。
@@ -49,6 +50,7 @@ minSdk 28（Android 9+），arm64-v8a。
 
 | 文件 | 体积 | SHA-256 | versionCode | 运行时 buildId |
 |---|---|---|---|---|
+| `dsh-android-0.1.52-release.apk` | 80 MB | `e487b3570dac0dd1fda428b0179429ea5748ec96d677250bfed1ebc2875a66a1` | 48 | `703ae2e03cf51167`（未变） |
 | `dsh-android-0.1.51-release.apk` | 80 MB | `d4529a2cc313b7df0f6e3731d3410601628631596762962a86f7b204a2427f0a` | 47 | `703ae2e03cf51167` |
 | `dsh-android-0.1.50-release.apk` | 80 MB | `c9fa40df1dcc79e2be16c5ff90c769449528f6ab2f455e713c7d4594b485eac2` | 46 | `8e35020d45bfccae`（未变） |
 | `dsh-android-0.1.49-release.apk` | 80 MB | `9a55d1e078c9521e58623d9d363ac822b2b3844e23697ad0f1d74b0abbd742cc` | 45 | `8e35020d45bfccae`（未变） |
@@ -84,6 +86,20 @@ minSdk 28（Android 9+），arm64-v8a。
 | `dsh-android-0.1.18-release.apk` | 63 MB | `a9a710a5b938662a1771bff9528937c429604e5284e3629a0ca14af059381d3c` | 14 | `8100fb8ec3fc5af7`（16433 文件） |
 | `dsh-android-0.1.17-release.apk` | 63 MB | `c4069ec7ff8e77460d072d9aee95cdc3077601542308c235c4858457bf8ae9f0` | 13 | `8100fb8ec3fc5af7`（16433 文件） |
 | `dsh-probe-0.1.17-release.apk` | 54 MB | `1a966f74bca0fc70426f171ee50a612ab5c7a7ec763f930079a775c7f12c3cec` | 13 | `8100fb8ec3fc5af7`（16433 文件） |
+
+### 0.1.52 改了什么
+
+新对话（空会话）界面对齐官方桌面端 HeroShell + InputBar：
+
+| 项 | 内容 |
+|---|---|
+| 空态 Hero | `NewSessionView`：鲸鱼标 34px +「探索未至之境」26/500 +「预览版」徽标（`state-business-tertiary` 底 / `label-primary-bluish` 字 / 12px 等宽）；整体垂直居中，上限宽 780 |
+| 工作区行 | 文件夹图标 16 + 名称 13/500 + chevron 12（宽 360 上限）；名称取 `cwd` basename，`cwd` 为空显示「默认工作区」，仍可直接输入 |
+| 输入卡 | 圆角 28、`input-major` 底、elevation-soft 阴影；输入字号 16/行高 24（触屏口径），hero 占位「描述你想要构建的内容, / 调用指令, @ 文件或对话」，普通占位「发消息或创建任务, / 调用指令, @ 文件或对话」 |
+| 底部工具行 | 左：28 圆「+」钮（selector 底，空输入点它插入 `/`）；右：模型选择器移入卡内 + 34 圆发送钮（`#4176E6` 蓝底、上游 16px 实心箭头、空输入 0.4 透明度） |
+| 图标 | `dsh_icons.dart` 补 `folder-open-outline` / `folder-close`（上游 bundle 逐字 path）与 `arrow-up`；token 补 `stateBusinessTertiary` / `labelPrimaryBluish` / `buttonInfoFill` / `selectorFill` |
+| 宽屏空白页 | `_BlankConversation` 复用同一套 hero；输入并发送会新建会话并自动发送首条（`sendInitialDraft`，只发一次、dispose 后不触发） |
+| 测试 | 新增 hero 展示/发送、自动发送去重、宽屏空白页发送用例；`flutter test` 792 passed / 3 skipped / 0 failed，`flutter analyze` 仅既有 info |
 
 ### 0.1.51 改了什么
 

@@ -303,6 +303,10 @@ class DshTokens {
   /// 输入框/卡片底（`--dsw-specific-input-major`）。
   Color get inputFill => dark ? const Color(0xFF2C2C2E) : const Color(0xFFFFFFFF);
 
+  /// 输入栏左下角「+」圆钮的底色（`--dsw-specific-selector`，上游
+  /// `InputBar.module.css` 的 `.uV2eYG_add`）。
+  Color get selectorFill => raw('--dsw-specific-selector');
+
   // — 文字 ————————————————————————————————————————————————
   Color get labelPrimary => raw('--dsw-alias-label-primary');
   Color get labelSecondary => raw('--dsw-alias-label-secondary');
@@ -324,6 +328,16 @@ class DshTokens {
   Color get stateSuccess => raw('--dsw-alias-state-success-primary');
   Color get stateWarn => raw('--dsw-alias-state-warn-primary');
   Color get stateIdle => raw('--dsw-alias-state-idle-primary');
+  Color get stateBusinessPrimary => raw('--dsw-alias-state-business-primary');
+
+  /// 「预览版」徽标底色（上游 `HeroShell.module.css` 的 `.pXSMma_previewBadge`）。
+  Color get stateBusinessTertiary => raw('--dsw-alias-state-business-tertiary');
+
+  /// 徽标前景（`--dsw-alias-label-primary-bluish`，浅色 `#0e3074`）。
+  Color get labelPrimaryBluish => raw('--dsw-alias-label-primary-bluish');
+
+  /// 发送圆钮底色（`--dsw-alias-button-info-fill`，浅色 `#4176e6`）。
+  Color get buttonInfoFill => raw('--dsw-alias-button-info-fill');
 
   Color get interactiveHover => raw('--dsw-alias-interactive-bg-hover');
   Color get interactiveActive => raw('--dsw-alias-interactive-bg-active');

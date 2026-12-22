@@ -12,6 +12,7 @@ import 'dsh_tokens.dart';
 import 'harness_client.dart';
 import 'question_sheet.dart';
 import 'message_list.dart';
+import 'new_session_view.dart';
 import 'right_sidebar.dart';
 import 'session.dart';
 import 'slots.dart';
@@ -45,12 +46,26 @@ class ChatScreen extends StatefulWidget {
   /// 当前会话 id，透给工作台显示。
   final String? sessionId;
 
-  /// 进入会话时预填到输入框的草稿（不自动发送）。
+  /// 进入会话时预填到输入框的草稿（默认不自动发送）。
   ///
   /// 「让 Agent 帮我创建预设模式」与「创建你的插件」都靠它落地：先把提示词
   /// 写进一个新会话的输入框，用户看过、改过再自己点发送 —— 预设的内容本来就是
   /// 要用户确认的东西，替用户按发送等于把确认环节跳过了。
   final String? initialDraft;
+
+  /// 预填草稿后是否自动发送。
+  ///
+  /// 只有「宽屏无选中会话的空白页直接发第一条消息」这条路径传 true：用户是在
+  /// 新会话输入框里打完字点发送的，不该再让他点第二次。预设/插件起草仍走默认
+  /// 的 false（先给用户确认）。
+  final bool sendInitialDraft;
+
+  /// 会话工作目录（`SessionSummary.cwd`）。
+  ///
+  /// 新会话 hero 的工作区 chip 显示它的 basename；null 时用「默认工作区」，
+  /// 并且仍允许直接输入（上游没有会话时会禁用输入，但本项目的新会话常常
+  /// `cwd == null`，禁掉就没法开始对话了）。
+  final String? cwd;
 
   /// 插件 UI 那一份（`boot.slots` / 运行期导出）。右栏的 tab 从它取
   /// `sidebar.right.pane.tab`（见 `right_sidebar.dart` 的结论）。
@@ -117,6 +132,8 @@ class ChatScreen extends StatefulWidget {
     this.bridge,
     this.sessionId,
     this.initialDraft,
+    this.sendInitialDraft = false,
+    this.cwd,
     this.slots,
     this.onSlotEvent,
     this.rightPanelInShell = false,
@@ -164,6 +181,15 @@ class _ChatScreenState extends State<ChatScreen> {
       _input.text = draft;
       _input.selection = TextSelection.collapsed(offset: draft.length);
       _focus.requestFocus();
+    }
+    // 空白页直发路径：首帧后把预填内容当作一次正常发送（需要 context 与
+    // store 都已经挂上，不能在 initState 里同步触发）。
+    if (widget.sendInitialDraft) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (_input.text.trim().isEmpty) return;
+        unawaited(_send());
+      });
     }
     // 模型目录是异步的：不主动要，下拉框会一直是空的。
     final c = widget.client;
@@ -522,26 +548,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w500, letterSpacing: 0),
               ),
               actions: [
-                if (widget.client.models.length > 1)
-                  DropdownButton<String>(
-                    key: const Key('model-picker'),
-                    value: widget.store.model,
-                    hint: const Text('模型'),
-                    underline: const SizedBox(),
-                    isDense: true,
-                    icon: const Icon(Icons.expand_more, size: 14),
-                    style: TextStyle(
-                      fontSize: DshTokens.fontCaption,
-                      color: DshTokens.of(context).labelTertiary,
-                    ),
-                    items: widget.client.models
-                        .map((m) => DropdownMenuItem(
-                              value: m,
-                              child: Text(m, style: TextStyle(fontSize: DshTokens.fontCaption, color: DshTokens.of(context).labelSecondary)),
-                            ))
-                        .toList(),
-                    onChanged: (v) => widget.store.model = v,
-                  ),
+                // 模型选择器已移到输入卡内（上游模型在输入栏里，不在 AppBar）。
                 // 右栏入口（窄屏形态）。图标是上游 `panel-left-outline` 的水平镜像
                 // （dsh-client-ui-sidebar-right/lib/client.js:1530 的 `scaleX(-1)`）。
                 //
@@ -584,12 +591,26 @@ class _ChatScreenState extends State<ChatScreen> {
               ],
             ),
             body: Builder(builder: (context) {
-              final chat = Column(
-                children: [
-                  Expanded(
-                    child: msgs.isEmpty
-                        ? const _Empty()
-                        : _Centered(
+              // 空会话且不在跑：整页就是桌面端的新会话 hero（鲸鱼 + 标题 + 预览
+              // 徽标 + 工作区行 + 输入卡），整体垂直居中。有消息后回到消息列表
+              // + 底部同款输入卡（`ChatScreen` 的两种形态共用 [DshComposer]）。
+              final hero = msgs.isEmpty && !widget.store.busy;
+              final chat = hero
+                  ? NewSessionView(
+                      controller: _input,
+                      focus: _focus,
+                      cwd: widget.cwd,
+                      busy: widget.store.busy,
+                      onSend: _send,
+                      leading: widget.composerLeading,
+                      models: widget.client.models,
+                      model: widget.store.model,
+                      onModelChange: (v) => widget.store.model = v,
+                    )
+                  : Column(
+                      children: [
+                        Expanded(
+                          child: _Centered(
                             child: MessageListView(
                               key: const Key('message-list'),
                               messages: msgs,
@@ -598,19 +619,24 @@ class _ChatScreenState extends State<ChatScreen> {
                               itemBuilder: (c, m, i) => _MessageTile(message: m),
                             ),
                           ),
-                  ),
-                  // 输入框和消息列同宽：两者边缘对齐，视线才不会在底部拐一下。
-                  _Centered(
-                    child: _Composer(
-                      controller: _input,
-                      focus: _focus,
-                      busy: widget.store.busy,
-                      onSend: _send,
-                      leading: widget.composerLeading,
-                    ),
-                  ),
-                ],
-              );
+                        ),
+                        // 输入卡上限 780（内容列 748 + 32），与消息列视觉对齐。
+                        _Centered(
+                          width: kComposerMaxWidth,
+                          child: DshComposer(
+                            controller: _input,
+                            focus: _focus,
+                            busy: widget.store.busy,
+                            hero: false,
+                            onSend: _send,
+                            leading: widget.composerLeading,
+                            models: widget.client.models,
+                            model: widget.store.model,
+                            onModelChange: (v) => widget.store.model = v,
+                          ),
+                        ),
+                      ],
+                    );
               // 工作台列**默认收起**（`_workspaceOpen = false`）：新对话一进来不该
               // 先被占掉 340 宽。手机上放不下一列 340 宽的面板 —— 那里走底部抽屉
               // （AppBar 上那颗键）。
@@ -643,33 +669,15 @@ class _ChatScreenState extends State<ChatScreen> {
 /// 是否一样。
 class _Centered extends StatelessWidget {
   final Widget child;
-  const _Centered({required this.child});
+  final double width;
+  const _Centered({required this.child, this.width = DshTokens.contentWidth});
 
   @override
   Widget build(BuildContext context) {
     return LayoutBuilder(builder: (context, c) {
-      final pad = math.max(16.0, (c.maxWidth - DshTokens.contentWidth) / 2);
+      final pad = math.max(16.0, (c.maxWidth - width) / 2);
       return Padding(padding: EdgeInsets.symmetric(horizontal: pad), child: child);
     });
-  }
-}
-
-class _Empty extends StatelessWidget {
-  const _Empty();
-
-  @override
-  Widget build(BuildContext context) {
-    final t = DshTokens.of(context);
-    return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(Icons.bolt, size: 22, color: t.labelTertiary),
-          const SizedBox(height: 10),
-          Text('开始一段新对话', style: TextStyle(fontSize: DshTokens.fontBody, color: t.labelTertiary)),
-        ],
-      ),
-    );
   }
 }
 
@@ -1058,100 +1066,6 @@ class _Block extends StatelessWidget {
             ),
           ),
         ],
-      ),
-    );
-  }
-}
-
-/// 输入区。
-///
-/// 原版是一个居中的大圆角框（`radius-xl` 以上），框内右上角是文本、右下角
-/// 是发送圆钮。手机上把发送钮留在框外右侧 —— 框内右侧会让输入区变窄，而窄
-/// 屏最缺的就是宽度。
-class _Composer extends StatelessWidget {
-  final TextEditingController controller;
-  final FocusNode focus;
-  final bool busy;
-  final VoidCallback onSend;
-  final Widget? leading;
-
-  const _Composer({
-    required this.controller,
-    required this.focus,
-    required this.busy,
-    required this.onSend,
-    this.leading,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final t = DshTokens.of(context);
-    return SafeArea(
-      top: false,
-      child: Padding(
-        padding: const EdgeInsets.only(top: 6, bottom: 8),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            if (leading != null) ...[leading!, const SizedBox(width: 4)],
-            Expanded(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 148),
-                child: Container(
-                  decoration: BoxDecoration(
-                    color: t.inputFill,
-                    borderRadius: BorderRadius.circular(DshTokens.radiusXl + 4),
-                    border: Border.all(color: t.borderL2, width: DshTokens.hairline),
-                  ),
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                  child: TextField(
-                    key: const Key('composer-input'),
-                    controller: controller,
-                    focusNode: focus,
-                    minLines: 1,
-                    maxLines: 5,
-                    textInputAction: TextInputAction.newline,
-                    style: TextStyle(fontSize: DshTokens.fontBody, height: 1.45, color: t.labelPrimary),
-                    decoration: InputDecoration(
-                      hintText: '发消息…',
-                      hintStyle: TextStyle(fontSize: DshTokens.fontBody, color: t.labelTertiary),
-                      isDense: true,
-                      filled: false,
-                      border: InputBorder.none,
-                      enabledBorder: InputBorder.none,
-                      focusedBorder: InputBorder.none,
-                      contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-                    ),
-                    onSubmitted: (_) => onSend(),
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            SizedBox(
-              width: 34,
-              height: 34,
-              child: Material(
-                color: busy ? t.bgLayer2 : t.primaryFill,
-                shape: const CircleBorder(),
-                child: InkWell(
-                  key: const Key('send-button'),
-                  customBorder: const CircleBorder(),
-                  onTap: busy ? null : onSend,
-                  child: Center(
-                    child: busy
-                        ? SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: CircularProgressIndicator(strokeWidth: 1.8, color: t.labelTertiary),
-                          )
-                        : Icon(Icons.arrow_upward, size: 17, color: t.onPrimary),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
       ),
     );
   }

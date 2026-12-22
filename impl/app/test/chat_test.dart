@@ -118,4 +118,45 @@ void main() {
     await tester.pumpAndSettle();
     expect(store.model, 'dsh-reasoner');
   });
+
+  testWidgets('空会话 hero 对齐桌面端：标题/徽标/占位符/默认工作区，输入后可发送', (tester) async {
+    final store = SessionStore();
+    final client = MockDshClient(tick: const Duration(milliseconds: 1));
+    await tester.pumpWidget(MaterialApp(home: ChatScreen(store: store, client: client)));
+
+    expect(find.text('探索未至之境'), findsOneWidget);
+    expect(find.text('预览版'), findsOneWidget);
+    expect(find.text('描述你想要构建的内容, / 调用指令, @ 文件或对话'), findsOneWidget);
+    expect(find.text('默认工作区'), findsOneWidget);
+
+    await tester.enterText(find.byKey(const Key('composer-input')), '造一个插件');
+    await tester.tap(find.byKey(const Key('send-button')));
+    await tester.pump();
+    expect(store.messages.first.text, '造一个插件');
+    await pumpFrames(tester, frames: 5);
+  });
+
+  testWidgets('sendInitialDraft：首帧后自动发送恰好一次，卸载后不再触发', (tester) async {
+    final store = SessionStore();
+    final client = MockDshClient(tick: const Duration(milliseconds: 1));
+    await tester.pumpWidget(MaterialApp(
+      home: ChatScreen(
+        store: store,
+        client: client,
+        initialDraft: '自动发出的草稿',
+        sendInitialDraft: true,
+      ),
+    ));
+    await tester.pump();
+
+    expect(store.messages.where((m) => m.role == Role.user).length, 1);
+    expect(store.messages.first.text, '自动发出的草稿');
+    expect(find.text('探索未至之境'), findsNothing, reason: '有消息后不再是空会话 hero');
+
+    // 模拟发送后页面立刻被换掉：dispose 后残留回调不能重复发送或 setState 抛错。
+    await tester.pumpWidget(const MaterialApp(home: SizedBox()));
+    await pumpFrames(tester, frames: 5);
+    expect(store.messages.where((m) => m.role == Role.user).length, 1,
+        reason: '不能重复发送');
+  });
 }

@@ -18,6 +18,7 @@ import 'client.dart';
 import 'dsh_icons.dart';
 import 'dsh_tokens.dart';
 import 'harness_client.dart';
+import 'new_session_view.dart';
 import 'host_boot.dart';
 import 'host_clipboard.dart';
 import 'ir.dart';
@@ -578,15 +579,15 @@ class _HomeShellState extends State<HomeShell> {
   /// 宽屏时当前打开的会话。窄屏不用它 —— 那里的导航是压栈。
   SessionSummary? _selected;
 
-  /// 待消费的初始草稿（宽屏路径）：[_openChat] 在宽屏下不压栈，草稿要等
-  /// 下一次 build 把它递给 [_Conversation] → ChatScreen。用一次就清掉，
-  /// 避免之后的无关重建把同一句草稿又塞回去。
-  String? _pendingDraft;
+  /// 待消费的初始草稿与「是否自动发送」（宽屏路径）：[_openChat] 在宽屏下不
+  /// 压栈，草稿要等下一次 build 把它递给 [_Conversation] → ChatScreen。用一次
+  /// 就清掉，避免之后的无关重建把同一句草稿又塞回去。
+  _PendingComposition? _pendingInjection;
 
-  String? _takePendingDraft() {
-    final d = _pendingDraft;
-    _pendingDraft = null;
-    return d;
+  _PendingComposition _takePendingInjection() {
+    final p = _pendingInjection;
+    _pendingInjection = null;
+    return p ?? const _PendingComposition(null, false);
   }
 
   /// 侧栏是否收成 56px 的图标轨（`dsh-client-ui-layout` 的 rail）。
@@ -747,7 +748,13 @@ class _HomeShellState extends State<HomeShell> {
 
   /// 新建会话。[cwd] 非 null 时在**用户选定的目录**里建（「添加工作区」那条路），
   /// 否则沿用后端自己的工作目录（`session/create` 的默认行为）。
-  Future<void> _newChat({bool announce = true, String? draft, String? cwd, bool replace = false}) async {
+  Future<void> _newChat({
+    bool announce = true,
+    String? draft,
+    bool sendInitialDraft = false,
+    String? cwd,
+    bool replace = false,
+  }) async {
     // 手动点「新建会话」= 已经在对话里了，之后不该再被自动推一次。
     _autoEntered = true;
     try {
@@ -760,7 +767,12 @@ class _HomeShellState extends State<HomeShell> {
         return;
       }
       setState(() => _sessions = [s, ..._sessions]);
-      _openChat(s, initialDraft: draft, replace: replace);
+      _openChat(
+        s,
+        initialDraft: draft,
+        sendInitialDraft: sendInitialDraft,
+        replace: replace,
+      );
     } catch (e) {
       if (!mounted) return;
       if (announce) _toast('新建会话失败：$e');
@@ -954,7 +966,12 @@ class _HomeShellState extends State<HomeShell> {
     );
   }
 
-  void _openChat(SessionSummary s, {String? initialDraft, bool replace = false}) {
+  void _openChat(
+    SessionSummary s, {
+    String? initialDraft,
+    bool sendInitialDraft = false,
+    bool replace = false,
+  }) {
     // 只要打开过任何会话，本次启动就不该再自动进入了 —— 包括用户手动点了
     // 列表里的一行：从对话返回时 `_load` 会刷新列表，那时再把人推进另一个
     // 新会话，等于返回键没用。
@@ -966,8 +983,9 @@ class _HomeShellState extends State<HomeShell> {
         _panel = null;
         _panelDiscover = false;
       });
-      // 宽屏的中栏由 [_Conversation] 建 ChatScreen，草稿要绕一层传下去。
-      _pendingDraft = initialDraft;
+      // 宽屏的中栏由 [_Conversation] 建 ChatScreen，草稿与「自动发送」要绕一层
+      // 传下去（空白页直发路径）。
+      _pendingInjection = _PendingComposition(initialDraft, sendInitialDraft);
       return;
     }
     final bridge = _bridge;
@@ -992,6 +1010,8 @@ class _HomeShellState extends State<HomeShell> {
         title: s.title,
         composerLeading: widget.composerLeading,
         initialDraft: initialDraft,
+        sendInitialDraft: sendInitialDraft,
+        cwd: s.cwd,
         // 工作台要这两个才有入口：bridge 决定「能不能开终端」，sessionId 决定
         // 终端 cwd 落在哪个工作区。漏传过一次，表现是手机上终端按钮永远不出现。
         bridge: bridge,
@@ -1144,14 +1164,20 @@ class _HomeShellState extends State<HomeShell> {
                 sidebar: _rail ? 0 : DshTokens.sidebarWidth,
               );
 
+        final pending = _takePendingInjection();
         final Widget conversation = selected == null
-            ? const _BlankConversation()
+            ? _BlankConversation(
+                // 空白页（无选中会话）就是新会话页：发送时建一个会话并把用户
+                // 输入带过去自动发出。
+                onSend: (text) => _newChat(draft: text, sendInitialDraft: true),
+              )
             : _Conversation(
                 key: ValueKey(selected.id),
                 session: selected,
                 bridge: _bridge,
                 composerLeading: widget.composerLeading,
-                initialDraft: _takePendingDraft(),
+                initialDraft: pending.draft,
+                sendInitialDraft: pending.send,
                 slots: _shellSlots,
                 onSlotEvent: widget.onSlotEvent,
                 // 右栏由本层负责时，聊天页顶部不再给"打开面板"的按钮
@@ -1308,25 +1334,68 @@ class _HomeShellState extends State<HomeShell> {
   }
 }
 
-/// 宽屏但没有选中会话时的中栏。原版这里是一个「新会话」的空页面（大标题 +
-/// 输入框）；我们还没有"从空白页直接开一个会话"的接口，所以给一句实话。
-class _BlankConversation extends StatelessWidget {
-  const _BlankConversation();
+/// 宽屏但没有选中会话时的中栏 —— 就是桌面端那个「新会话」空页。
+///
+/// 之前这里只给一句「选一个会话，或新建一个」是因为没有从空白页直接建会话的
+/// 接口；现在发送回调走 `_newChat(draft: text, sendInitialDraft: true)`，视觉与
+/// 交互都和 [ChatScreen] 的 hero 完全一致（共用 [NewSessionView]）。
+class _BlankConversation extends StatefulWidget {
+  /// 用户在输入框点发送时回调（text 已 trim，非空）。
+  final Future<void> Function(String text) onSend;
+
+  const _BlankConversation({required this.onSend});
+
+  @override
+  State<_BlankConversation> createState() => _BlankConversationState();
+}
+
+class _BlankConversationState extends State<_BlankConversation> {
+  final _input = TextEditingController();
+  final _focus = FocusNode();
+  final _client = MockDshClient();
+  String? _model;
+  bool _sending = false;
+
+  @override
+  void dispose() {
+    _input.dispose();
+    _focus.dispose();
+    _client.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    final text = _input.text.trim();
+    if (text.isEmpty || _sending) return;
+    setState(() => _sending = true);
+    try {
+      await widget.onSend(text);
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    final t = DshTokens.of(context);
-    return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(Icons.forum_outlined, size: 26, color: t.labelTertiary),
-          const SizedBox(height: 10),
-          Text('选一个会话，或新建一个', style: TextStyle(fontSize: DshTokens.fontSecondary, color: t.labelTertiary)),
-        ],
-      ),
+    return NewSessionView(
+      controller: _input,
+      focus: _focus,
+      cwd: null,
+      busy: _sending,
+      onSend: _submit,
+      models: _client.models,
+      model: _model,
+      onModelChange: (v) => setState(() => _model = v),
     );
   }
+}
+
+/// 宽屏路径里「草稿 + 是否自动发送」的临时携带物（见 [_MainState._pendingInjection]）。
+class _PendingComposition {
+  final String? draft;
+  final bool send;
+
+  const _PendingComposition(this.draft, this.send);
 }
 
 /// 一个已经在对话区里的会话。client/store 跟着这一栏活着：换会话时
@@ -1338,6 +1407,9 @@ class _Conversation extends StatefulWidget {
 
   /// 建好后预填进输入框的草稿（见 ChatScreen.initialDraft）。
   final String? initialDraft;
+
+  /// 预填草稿后是否自动发送（见 ChatScreen.sendInitialDraft）。
+  final bool sendInitialDraft;
 
   /// 插件 UI 那一份：右栏从它取 `sidebar.right.pane.tab`。
   final SlotBundle? slots;
@@ -1362,6 +1434,7 @@ class _Conversation extends StatefulWidget {
     this.bridge,
     this.composerLeading,
     this.initialDraft,
+    this.sendInitialDraft = false,
     this.slots,
     this.onSlotEvent,
     this.rightPanelInShell = false,
@@ -1398,6 +1471,8 @@ class _ConversationState extends State<_Conversation> {
       title: widget.session.title,
       composerLeading: widget.composerLeading,
       initialDraft: widget.initialDraft,
+      sendInitialDraft: widget.sendInitialDraft,
+      cwd: widget.session.cwd,
       bridge: widget.bridge,
       sessionId: widget.session.id,
       slots: widget.slots,

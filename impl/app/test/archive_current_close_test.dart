@@ -194,8 +194,9 @@ void main() {
 
       expect(archive.isArchived('b1'), isTrue);
       expect(find.byType(ChatScreen), findsNothing);
-      expect(find.byKey(const Key('composer-input')), findsNothing);
-      expect(find.text('选一个会话，或新建一个'), findsOneWidget, reason: '中栏回到 _BlankConversation');
+      // 空白页现在就是新会话 hero，自带同一张输入卡。
+      expect(find.byKey(const Key('composer-input')), findsOneWidget);
+      expect(find.text('探索未至之境'), findsOneWidget, reason: '中栏回到 _BlankConversation 的新会话 hero');
       expect(find.byKey(const Key('right-column')), findsNothing, reason: '没有选中会话，右栏随 _selected == null 消失');
       expect(find.byKey(const Key('session-b1')), findsNothing, reason: '默认「仅未归档」把该行藏起来');
     });
@@ -220,8 +221,8 @@ void main() {
 
       expect(archive.isArchived('b1'), isTrue);
       expect(find.byType(ChatScreen), findsNothing);
-      expect(find.byKey(const Key('composer-input')), findsNothing);
-      expect(find.text('选一个会话，或新建一个'), findsOneWidget);
+      expect(find.byKey(const Key('composer-input')), findsOneWidget);
+      expect(find.text('探索未至之境'), findsOneWidget);
       expect(find.byKey(const Key('session-b1')), findsNothing);
     });
 
@@ -247,7 +248,7 @@ void main() {
       expect(find.byKey(const Key('session-s2')), findsNothing);
       expect(find.byType(ChatScreen), findsOneWidget, reason: '归档的不是当前会话，中栏不动');
       expect(find.byKey(const Key('composer-input')), findsOneWidget);
-      expect(find.text('选一个会话，或新建一个'), findsNothing);
+      expect(find.text('探索未至之境'), findsOneWidget);
     });
 
     testWidgets('归档失败：当前对话仍在，错误提示出现', (tester) async {
@@ -275,7 +276,7 @@ void main() {
       expect(find.byType(ChatScreen), findsOneWidget, reason: '归档失败不能清中栏');
       expect(find.byKey(const Key('composer-input')), findsOneWidget);
       expect(find.textContaining('归档失败'), findsOneWidget);
-      expect(find.text('选一个会话，或新建一个'), findsNothing);
+      expect(find.text('探索未至之境'), findsOneWidget);
     });
   });
 

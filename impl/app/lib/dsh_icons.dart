@@ -99,6 +99,20 @@ class DshGlyphs {
   /// 更多（`IconAppsAddOutlineRegular`）。
   static const appsAdd = DshGlyph('apps-add-outline');
 
+  /// 工作区（已选/默认）打开文件夹（`IconFolderOpenOutlineRegular`）。
+  ///
+  /// 上游 `HeroShell` 的 `WorkspaceChip`：有工作区名用 `IconFolderOpenRegular`，
+  /// 没有工作区名（`label === undefined`）用 `IconFolderCloseRegular`
+  /// （dsh-client-ui-conversation/lib/client.js:20470）。
+  static const folderOpen = DshGlyph('folder-open-outline');
+
+  /// 折叠文件夹（`IconFolderCloseRegular`，`ICON_ARTWORK` 里的键是
+  /// `folder-close` —— 不是 `folder-close-outline`，上游没有那个键）。
+  static const folderClose = DshGlyph('folder-close');
+
+  /// 发送箭头（`InputBar` 主按钮的 16×16 实心 path，见 client.js:22200）。
+  static const arrowUp = DshGlyph('arrow-up');
+
   /// 工作区头 / 搜索框里的放大镜（`IconSearchOutlineRegular`）。
   static const search = DshGlyph('search-outline');
 
@@ -327,6 +341,26 @@ const Map<String, DshGlyphArtwork> _dshArtwork = <String, DshGlyphArtwork>{
       DshPart('M11.4 5C11.4 5.800813 10.750813 6.45 9.95 6.45C9.149187 6.45 8.5 5.800813 8.5 5C8.5 4.199187 9.149187 3.55 9.95 3.55C10.750813 3.55 11.4 4.199187 11.4 5Z'),
       DshPart('M2.3 11h1.65M7.85 11h5.85'),
       DshPart('M7.2 11C7.2 11.800813 6.550813 12.45 5.75 12.45C4.949187 12.45 4.3 11.800813 4.3 11C4.3 10.199187 4.949187 9.55 5.75 9.55C6.550813 9.55 7.2 10.199187 7.2 11Z'),
+    ],
+  ),
+  'folder-open-outline': const DshGlyphArtwork(
+    size: 16,
+    parts: <DshPart>[
+      DshPart('M12.3994 13.5986H2.04956C1.49728 13.5986 1.04956 13.1509 1.04956 12.5986V3.40137C1.04956 2.84908 1.49728 2.40137 2.04956 2.40137H4.76632C5.01016 2.40137 5.24561 2.49046 5.42836 2.6519L6.94088 3.98799C7.12364 4.14943 7.35908 4.23852 7.60293 4.23852H12.3994C12.9517 4.23852 13.3994 4.68624 13.3994 5.23852V7.16991'),
+      DshPart('M2.55911 7.93683C2.67584 7.49906 3.07229 7.19446 3.52536 7.19446H13.6491C14.3061 7.19446 14.7846 7.81725 14.6153 8.45209L13.4411 12.856C13.3244 13.2938 12.9279 13.5984 12.4748 13.5984H2.35113C1.69411 13.5984 1.21562 12.9756 1.38489 12.3407L2.55911 7.93683Z'),
+    ],
+  ),
+  'folder-close': const DshGlyphArtwork(
+    size: 16,
+    parts: <DshPart>[
+      DshPart('M1.50439 3.11059C1.50439 2.55831 1.95211 2.1106 2.50439 2.1106H5.43389C5.67773 2.1106 5.91318 2.19969 6.09593 2.36113L7.71649 3.79265C7.89924 3.95409 8.1347 4.04319 8.3785 4.04319H13.4958C14.0481 4.04319 14.4958 4.4909 14.4958 5.04319V12.8894C14.4958 13.4417 14.0481 13.8894 13.4958 13.8894H2.50439C1.95211 13.8894 1.50439 13.4417 1.50439 12.8894V4.04319V3.11059Z'),
+      DshPart('M3.63501 7.66614H12.3647'),
+    ],
+  ),
+  'arrow-up': const DshGlyphArtwork(
+    size: 16,
+    parts: <DshPart>[
+      DshPart('M8.3125 0.980183C8.66767 1.0531 8.97902 1.20418 9.2627 1.43233C9.48724 1.61297 9.73029 1.85793 9.97949 2.10714L14.707 6.83468L13.293 8.24874L9 3.95577V15.0417H7V3.95577L2.70703 8.24874L1.29297 6.83468L6.02051 2.10714C6.26971 1.85793 6.51277 1.61297 6.7373 1.43233C6.97662 1.23986 7.28445 1.04402 7.6875 0.980183C7.8973 0.947006 8.1031 0.95516 8.3125 0.980183Z', fill: true),
     ],
   ),
   'project-add-outline': const DshGlyphArtwork(
