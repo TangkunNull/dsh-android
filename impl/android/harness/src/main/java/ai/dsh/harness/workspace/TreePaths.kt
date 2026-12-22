@@ -15,11 +15,14 @@ package ai.dsh.harness.workspace
  * 官方 API，能做的只有：把 treeId 里的卷标识换成挂载点，再用 `canRead/canWrite`
  * 证明这个猜测是对的。
  *
- * ## 为什么不做 `MANAGE_EXTERNAL_STORAGE`
+ * ## 权限前提（`MANAGE_EXTERNAL_STORAGE`）
  *
- * 那个权限在 Google Play 上要过审（金融/文件管理类才批），为了一个「选目录」
- * 的入口不值得把整个 App 的发布渠道赌上去；`READ_EXTERNAL_STORAGE` 更不行 ——
- * 它只给读，而工作区是要写的。
+ * Android 10 起 scoped storage 下这个映射有前提：用户必须授予全盘文件访问权限
+ * （API 30+ 是 `MANAGE_EXTERNAL_STORAGE`，API 28/29 是 WRITE_EXTERNAL_STORAGE
+ * 运行时权限 + `requestLegacyExternalStorage=true`）。没有它，映射出来的路径
+ * `canRead/canWrite` 不过，调用方会报 `path-unresolvable`。开启入口在宿主
+ * （`ai.dsh/host` 的 `allFilesAccess` / `requestAllFilesAccess`）与工作区页面；
+ * 本文件仍然是纯函数，只负责把 treeId 换算成路径。
  *
  * ## 这个文件是**纯函数**
  *

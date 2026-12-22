@@ -50,7 +50,7 @@ const List<_ShotOption> _shotOptions = <_ShotOption>[
   _ShotOption(
     'a11y',
     '无障碍截图（无需每次授权）',
-    'Android 11 及以上可用；打开无障碍后直接截，不再弹窗。Android 10 及以下不支持。',
+    'Android 11 及以上直接截，不再弹窗；Android 10 及以下首次会自动请求一次录屏授权并保持，之后不再弹窗（要撤销授权，切到「保持录屏授权直到关闭」后点下方的停止按钮）。',
   ),
   _ShotOption(
     'projection-each',

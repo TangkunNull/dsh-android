@@ -7,6 +7,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'client.dart';
+import 'dsh_icons.dart';
 import 'dsh_tokens.dart';
 import 'harness_client.dart';
 import 'question_sheet.dart';
@@ -15,6 +16,15 @@ import 'right_sidebar.dart';
 import 'session.dart';
 import 'slots.dart';
 import 'workspace_panel.dart';
+
+/// 工作台列能停靠在右侧的最小宽度（dp）。
+///
+/// 低于它（手机竖屏）一列 340 宽会把会话压得只剩一条缝 —— 那时走底部抽屉
+/// （`showWorkspaceSheet`）。
+const double workspaceBreakpoint = 720;
+
+/// 工作台列宽（终端 + 状态两页）。
+const double workspaceColumnWidth = 340;
 
 class ChatScreen extends StatefulWidget {
   final SessionStore store;
@@ -134,6 +144,14 @@ class _ChatScreenState extends State<ChatScreen> {
   /// 恢复之后当场翻转，用户不用返回列表再进来才看到文案变了。
   late bool _archived = widget.isArchived;
 
+  /// 宽屏（≥720）右边的工作台列此刻是否展开。
+  ///
+  /// **默认收起**：新对话一进来就是一列干净的会话，右边不该先占掉 340 宽的
+  /// 工作台（终端那列绝大多数时候用不上，而且新会话时它连 cwd 都还没定）。
+  /// 每个 [ChatScreen] 实例都从收起开始（外壳换会话时 `ValueKey` 变了会重建；
+  /// 同实例内切 sessionId 也会被 [didUpdateWidget] 复位）。
+  bool _workspaceOpen = false;
+
   @override
   void initState() {
     super.initState();
@@ -158,6 +176,11 @@ class _ChatScreenState extends State<ChatScreen> {
     // 父级换了（例如侧栏里归档 / 恢复了同一个会话）：以父级传来的真值为准。
     if (oldWidget.isArchived != widget.isArchived) {
       _archived = widget.isArchived;
+    }
+    // 切换会话：工作台收起（新对话默认收起，切过去也不该把上一个会话开着的工作台
+    // 带过来 —— 那列里的终端属于上一个会话的 cwd）。
+    if (oldWidget.sessionId != widget.sessionId) {
+      _workspaceOpen = false;
     }
   }
 
@@ -248,7 +271,8 @@ class _ChatScreenState extends State<ChatScreen> {
   Widget _moreMenu() {
     return PopupMenuButton<String>(
       key: const Key('chat-more'),
-      icon: const Icon(Icons.more_vert, size: 18),
+      // 上游三点菜单用的就是 `ellipsis-outline`（IconEllipsisOutlineRegular）。
+      icon: DshIcon(DshGlyphs.ellipsis, size: 18, color: DshTokens.of(context).labelPrimary),
       tooltip: '更多',
       padding: EdgeInsets.zero,
       itemBuilder: (context) => <PopupMenuEntry<String>>[
@@ -459,120 +483,154 @@ class _ChatScreenState extends State<ChatScreen> {
       animation: widget.store,
       builder: (context, _) {
         final msgs = widget.store.messages;
-        return Scaffold(
-          drawer: widget.sidebarDrawer,
-          appBar: AppBar(
-            leading: hasSidebarDrawer
-                // Builder 是必须的：`Scaffold.of` 要拿到 AppBar 下面那一层
-                // Scaffold，直接用 build 的 context 会找不到。
-                ? Builder(
-                    builder: (ctx) => IconButton(
-                      key: const Key('open-sidebar'),
-                      // 与侧栏的收起键（`Icons.keyboard_double_arrow_left`，
-                      // `session_list.dart` 的 `onCollapse`）同一族、反方向：
-                      // 这是一颗「展开侧边栏」键，不是「菜单」。
-                      icon: const Icon(Icons.keyboard_double_arrow_right, size: 18),
-                      tooltip: '展开侧边栏',
-                      onPressed: () => Scaffold.of(ctx).openDrawer(),
-                    ),
-                  )
-                : null,
-            title: Text(
-              widget.title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w500, letterSpacing: 0),
-            ),
-            actions: [
-              if (widget.client.models.length > 1)
-                DropdownButton<String>(
-                  key: const Key('model-picker'),
-                  value: widget.store.model,
-                  hint: const Text('模型'),
-                  underline: const SizedBox(),
-                  isDense: true,
-                  icon: const Icon(Icons.expand_more, size: 14),
-                  style: TextStyle(
-                    fontSize: DshTokens.fontCaption,
-                    color: DshTokens.of(context).labelTertiary,
-                  ),
-                  items: widget.client.models
-                      .map((m) => DropdownMenuItem(
-                            value: m,
-                            child: Text(m, style: TextStyle(fontSize: DshTokens.fontCaption, color: DshTokens.of(context).labelSecondary)),
-                          ))
-                      .toList(),
-                  onChanged: (v) => widget.store.model = v,
-                ),
-              // 右栏入口（窄屏形态）。图标取上游"打开右侧边栏"那枚按钮的同族
-              // 图形：`dsw-icon-panel-left-outline-regular` + `scaleX(-1)`
-              // （dsh-client-ui-sidebar-right/lib/client.js:1530），Material 里最近
-              // 的是 view_sidebar（右侧一列的图案）。
-              //
-              // 没有 tab 时**禁用**并说明原因：点了没反应比按不动更让人困惑。
-              if (!widget.rightPanelInShell)
-                IconButton(
-                  key: const Key('open-right-panel'),
-                  icon: const Icon(Icons.view_sidebar_outlined, size: 18),
-                  tooltip: hasRightTabs ? '右侧面板' : RightPanelTabs.emptyHint,
-                  onPressed: hasRightTabs ? () => _openRightPanel() : null,
-                ),
-              if (widget.bridge != null)
-                IconButton(
-                  key: const Key('open-workspace'),
-                  icon: const Icon(Icons.terminal, size: 18),
-                  tooltip: '工作台',
-                  onPressed: () => showWorkspaceSheet(context, widget.bridge, widget.sessionId),
-                ),
-              _moreMenu(),
-              const SizedBox(width: 4),
-            ],
-          ),
-          body: LayoutBuilder(builder: (context, constraints) {
-            final chat = Column(
-              children: [
-                Expanded(
-                  child: msgs.isEmpty
-                      ? const _Empty()
-                      : _Centered(
-                          child: MessageListView(
-                            key: const Key('message-list'),
-                            messages: msgs,
-                            controller: _scroll,
-                            padding: const EdgeInsets.only(top: 16, bottom: 8),
-                            itemBuilder: (c, m, i) => _MessageTile(message: m),
-                          ),
+        // 工作台列能不能停靠在右侧，看的是 **Scaffold 这一层的宽度**（与 body 的
+        // 宽度一致）。一定要在 AppBar 外面算：AppBar 上那颗「工作台」键和 body
+        // 必须用同一个判断 —— 用 MediaQuery 的宽度算，在三栏布局里会比中栏实际
+        // 宽出一截，点了把状态置 true 却看不见列，就是用户说的"右边打不开"。
+        return LayoutBuilder(builder: (context, constraints) {
+          final canDockWorkspace =
+              widget.bridge != null && constraints.maxWidth >= workspaceBreakpoint;
+          final workspaceDocked = canDockWorkspace && _workspaceOpen;
+          return Scaffold(
+            drawer: widget.sidebarDrawer,
+            appBar: AppBar(
+              leading: hasSidebarDrawer
+                  // Builder 是必须的：`Scaffold.of` 要拿到 AppBar 下面那一层
+                  // Scaffold，直接用 build 的 context 会找不到。
+                  ? Builder(
+                      builder: (ctx) => IconButton(
+                        key: const Key('open-sidebar'),
+                        // 与侧栏的收起键同一枚图形（`panel-left-outline`）的水平镜像；
+                        // 上游的「展开侧边栏」键就是它 + `scaleX(-1)`
+                        // （dsh-client-ui-sidebar-right/lib/client.js:1530）。
+                        // 这是一颗「展开侧边栏」键，不是「菜单」。
+                        icon: DshIcon(
+                          DshGlyphs.panelLeft,
+                          size: 16,
+                          mirrored: true,
+                          color: DshTokens.of(ctx).labelPrimary,
                         ),
-                ),
-                // 输入框和消息列同宽：两者边缘对齐，视线才不会在底部拐一下。
-                _Centered(
-                  child: _Composer(
-                    controller: _input,
-                    focus: _focus,
-                    busy: widget.store.busy,
-                    onSend: _send,
-                    leading: widget.composerLeading,
+                        tooltip: '展开侧边栏',
+                        onPressed: () => Scaffold.of(ctx).openDrawer(),
+                      ),
+                    )
+                  : null,
+              title: Text(
+                widget.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w500, letterSpacing: 0),
+              ),
+              actions: [
+                if (widget.client.models.length > 1)
+                  DropdownButton<String>(
+                    key: const Key('model-picker'),
+                    value: widget.store.model,
+                    hint: const Text('模型'),
+                    underline: const SizedBox(),
+                    isDense: true,
+                    icon: const Icon(Icons.expand_more, size: 14),
+                    style: TextStyle(
+                      fontSize: DshTokens.fontCaption,
+                      color: DshTokens.of(context).labelTertiary,
+                    ),
+                    items: widget.client.models
+                        .map((m) => DropdownMenuItem(
+                              value: m,
+                              child: Text(m, style: TextStyle(fontSize: DshTokens.fontCaption, color: DshTokens.of(context).labelSecondary)),
+                            ))
+                        .toList(),
+                    onChanged: (v) => widget.store.model = v,
                   ),
-                ),
-              ],
-            );
-            // 平板/横屏：工作台固定一列，聊天这边窄一些但不用来回切。
-            // 手机上放不下一列 320 宽的面板 —— 那时走底部抽屉（AppBar 的图标）。
-            if (constraints.maxWidth < 720 || widget.bridge == null) return chat;
-            return Row(
-              children: [
-                Expanded(child: chat),
-                Container(
-                  width: 340,
-                  decoration: BoxDecoration(
-                    border: Border(left: BorderSide(color: DshTokens.of(context).borderL1, width: DshTokens.hairline)),
+                // 右栏入口（窄屏形态）。图标是上游 `panel-left-outline` 的水平镜像
+                // （dsh-client-ui-sidebar-right/lib/client.js:1530 的 `scaleX(-1)`）。
+                //
+                // 没有 tab 时**禁用**并说明原因：点了没反应比按不动更让人困惑。
+                if (!widget.rightPanelInShell)
+                  IconButton(
+                    key: const Key('open-right-panel'),
+                    icon: DshIcon(
+                      DshGlyphs.panelLeft,
+                      size: 16,
+                      mirrored: true,
+                      color: DshTokens.of(context).labelPrimary,
+                    ),
+                    tooltip: hasRightTabs ? '右侧面板' : RightPanelTabs.emptyHint,
+                    onPressed: hasRightTabs ? () => _openRightPanel() : null,
                   ),
-                  child: WorkspacePanel(bridge: widget.bridge, sessionId: widget.sessionId),
-                ),
+                if (widget.bridge != null)
+                  // 工作台那颗键：宽屏（放得下一列）开关右侧那一列，窄屏走底部抽屉。
+                  // 列开着时给一层选中底（`navActive`）—— 这个 Flutter 版本的
+                  // IconButton 没有 `isSelected`，只能用底色表达「再点一次是收起」。
+                  Container(
+                    key: const Key('open-workspace-toggle'),
+                    decoration: workspaceDocked
+                        ? BoxDecoration(
+                            color: DshTokens.of(context).navActive,
+                            borderRadius: BorderRadius.circular(DshTokens.radiusSm),
+                          )
+                        : null,
+                    child: IconButton(
+                      key: const Key('open-workspace'),
+                      icon: const Icon(Icons.terminal, size: 18),
+                      tooltip: '工作台',
+                      onPressed: canDockWorkspace
+                          ? () => setState(() => _workspaceOpen = !_workspaceOpen)
+                          : () => showWorkspaceSheet(context, widget.bridge, widget.sessionId),
+                    ),
+                  ),
+                _moreMenu(),
+                const SizedBox(width: 4),
               ],
-            );
-          }),
-        );
+            ),
+            body: Builder(builder: (context) {
+              final chat = Column(
+                children: [
+                  Expanded(
+                    child: msgs.isEmpty
+                        ? const _Empty()
+                        : _Centered(
+                            child: MessageListView(
+                              key: const Key('message-list'),
+                              messages: msgs,
+                              controller: _scroll,
+                              padding: const EdgeInsets.only(top: 16, bottom: 8),
+                              itemBuilder: (c, m, i) => _MessageTile(message: m),
+                            ),
+                          ),
+                  ),
+                  // 输入框和消息列同宽：两者边缘对齐，视线才不会在底部拐一下。
+                  _Centered(
+                    child: _Composer(
+                      controller: _input,
+                      focus: _focus,
+                      busy: widget.store.busy,
+                      onSend: _send,
+                      leading: widget.composerLeading,
+                    ),
+                  ),
+                ],
+              );
+              // 工作台列**默认收起**（`_workspaceOpen = false`）：新对话一进来不该
+              // 先被占掉 340 宽。手机上放不下一列 340 宽的面板 —— 那里走底部抽屉
+              // （AppBar 上那颗键）。
+              if (!workspaceDocked) return chat;
+              return Row(
+                children: [
+                  Expanded(child: chat),
+                  Container(
+                    key: const Key('workspace-column'),
+                    width: workspaceColumnWidth,
+                    decoration: BoxDecoration(
+                      border: Border(left: BorderSide(color: DshTokens.of(context).borderL1, width: DshTokens.hairline)),
+                    ),
+                    child: WorkspacePanel(bridge: widget.bridge, sessionId: widget.sessionId),
+                  ),
+                ],
+              );
+            }),
+          );
+        });
       },
     );
   }

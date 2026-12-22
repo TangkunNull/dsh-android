@@ -9,18 +9,23 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show rootBundle;
 
 import 'archive_store.dart';
+import 'account_menu.dart';
+import 'account_store.dart';
 import 'boot_screen.dart';
 import 'brand_mark.dart';
 import 'chat_screen.dart';
 import 'client.dart';
+import 'dsh_icons.dart';
 import 'dsh_tokens.dart';
 import 'harness_client.dart';
 import 'host_boot.dart';
 import 'host_clipboard.dart';
 import 'ir.dart';
 import 'onboarding_permissions.dart';
+import 'plugin_center.dart';
 import 'plugin_manager.dart';
 import 'right_sidebar.dart';
+import 'schedule_page.dart';
 import 'session.dart';
 import 'session_list.dart';
 import 'session_repository.dart';
@@ -557,6 +562,19 @@ class _HomeShellState extends State<HomeShell> {
   /// 列表本身没有归档字段，靠这份集合交叉判断。bridge 换了就重建。
   ArchiveStore? _archive;
 
+  /// 账号状态（侧栏左下角的头像 / 菜单读它）。bridge 换了就重建。
+  AccountStore? _account;
+
+  /// 宽屏时右侧主内容区打开的面板。null = 对话区（中栏）。
+  ///
+  /// 原版的面板（插件 / 自动化任务）是**主区域切换**，不是压栈：侧栏保持可见，
+  /// 右边那一块换成面板页（`dsh-client-ui-layout` 的 `selectPanel`）。窄屏仍然
+  /// 由 `SessionListScreen` 自己 `Navigator.push` 整页。
+  SessionPanel? _panel;
+
+  /// 面板页是不是要落在「发现/市场」（「更多 → 浏览更多插件」那条路）。
+  bool _panelDiscover = false;
+
   /// 宽屏时当前打开的会话。窄屏不用它 —— 那里的导航是压栈。
   SessionSummary? _selected;
 
@@ -601,9 +619,16 @@ class _HomeShellState extends State<HomeShell> {
   void dispose() {
     widget.host.removeListener(_onHostChanged);
     _archive?.removeListener(_onArchiveChanged);
+    _account?.removeListener(_onAccountChanged);
     // 注入进来的那份归调用方（测试）所有，别在这里 dispose 掉。
     if (!identical(_archive, widget.archiveStore)) _archive?.dispose();
+    _account?.dispose();
     super.dispose();
+  }
+
+  /// 账号状态变了（侧栏菜单里退出登录 / 读到了资料）：重建，头像与名字跟着换。
+  void _onAccountChanged() {
+    if (mounted) setState(() {});
   }
 
   /// 归档集合变了（基线到了 / 列表里归档 / 对话页三点菜单归档）：重建一次，
@@ -647,6 +672,12 @@ class _HomeShellState extends State<HomeShell> {
     // 本层也听一份：对话页三点菜单的「归档 / 恢复」文案取决于归档集合，
     // 而侧栏里归档同一个会话时本层不会自己重建。
     _archive?.addListener(_onArchiveChanged);
+    // 账号状态同上：bridge 换了就换一份，并异步读一次（失败不影响主界面 ——
+    // 侧栏回落成省略号 + 「更多」）。
+    _account?.removeListener(_onAccountChanged);
+    _account = _bridge == null ? null : AccountStore(_bridge);
+    _account?.addListener(_onAccountChanged);
+    unawaited(_account?.load());
     unawaited(_load());
   }
 
@@ -898,11 +929,13 @@ class _HomeShellState extends State<HomeShell> {
           onCreateWithDraft: _newChatWithDraft,
           onCreateInDirectory: _newChatInDirectory,
           onOpenSettings: _openSettings,
+          onOpenAccount: _openAccountSettings,
           bridge: _bridge,
           registry: widget.boot.plugins,
           slotInfo: widget.slotInfo,
           store: _store,
           archive: _archive,
+          account: _account,
           embedded: true,
           activeId: current.id,
           onActiveArchived: onActiveArchived,
@@ -927,7 +960,12 @@ class _HomeShellState extends State<HomeShell> {
     // 新会话，等于返回键没用。
     _autoEntered = true;
     if (_wide) {
-      setState(() => _selected = s);
+      setState(() {
+        _selected = s;
+        // 点会话行 = 回对话区：主区域上的面板让位（原版 `selectPanel(null)`）。
+        _panel = null;
+        _panelDiscover = false;
+      });
       // 宽屏的中栏由 [_Conversation] 建 ChatScreen，草稿要绕一层传下去。
       _pendingDraft = initialDraft;
       return;
@@ -997,7 +1035,7 @@ class _HomeShellState extends State<HomeShell> {
     }));
   }
 
-  void _openSettings() {
+  void _openSettings({String? section}) {
     Navigator.of(context).push(MaterialPageRoute(
       builder: (_) => SettingsScreen(
         registry: widget.boot.plugins,
@@ -1015,8 +1053,25 @@ class _HomeShellState extends State<HomeShell> {
         slotInfo: widget.slotInfo,
         // 与侧栏共用一份偏好存储（见 _store 的注释）。
         store: _store,
+        // 侧栏账号菜单的「登录 DeepSeek 账号」直接落到账号分区；其余入口照旧
+        // 从「通用设置」开始。
+        initialSection: section,
       ),
-    ));
+    )).then((_) {
+      // 设置页里可能登录 / 退出了账号：回来后把侧栏左下角那一份刷新一下。
+      if (mounted) unawaited(_account?.load());
+    });
+  }
+
+  /// 「登录 DeepSeek 账号」：打开设置页并直接落在账号分区。
+  void _openAccountSettings() => _openSettings(section: 'account');
+
+  /// 宽屏主区域切到某个全局面板（不压栈 —— 侧栏保持可见）。
+  void _openPanel(SessionPanel panel, {bool focusDiscover = false}) {
+    setState(() {
+      _panel = panel;
+      _panelDiscover = panel == SessionPanel.plugins && focusDiscover;
+    });
   }
 
   @override
@@ -1074,9 +1129,13 @@ class _HomeShellState extends State<HomeShell> {
         //   * 得有选中会话 —— 上游右栏是"会话绑定"的（`rightbar.session`）；
         //   * 得真的有 tab —— 上游没有 tab 时 `cols.rightbar` 也是 0
         //     （client.js:359 的 `data-rightbar-collapsed`），整列消失而不是留空。
+        //
+        // 面板（插件 / 自动化任务）占着主区域时右栏也藏起来：那时中间那一块是
+        // 整页内容，再挤一列 576 宽的右栏会把它压得没法用。
+        final panel = _panel;
         final rightTabs = RightPanelTabs.of(_shellSlots);
         final selected = _selected;
-        final rightWidth = selected == null || rightTabs.isEmpty
+        final rightWidth = panel != null || selected == null || rightTabs.isEmpty
             ? 0.0
             // 收起成 rail 时左栏只占 56（上游 `computeColumns` 的 collapsedWidth），
             // 传 0 让它自己取这个值 —— 传 56 会被夹到 264，右栏白少 200 宽。
@@ -1108,6 +1167,25 @@ class _HomeShellState extends State<HomeShell> {
                 onOpenSettings: _openSettings,
               );
 
+        // 主区域：有面板就换成面板页，没有就是对话区。
+        //
+        // 对话区**不卸载**（`Offstage` + `TickerMode`）：ChatScreen 里挂着这一轮
+        // 已渲染的消息和输入框里的草稿，直接换掉会让用户从插件页回来发现"对话
+        // 空了"（历史没回读的接口，`SessionStore` 是空的）。`_selected` 不动，
+        // 所以关掉面板回到的就是原来那条会话。
+        final Widget center = panel == null
+            ? conversation
+            : Stack(
+                fit: StackFit.expand,
+                children: [
+                  Offstage(
+                    offstage: true,
+                    child: TickerMode(enabled: false, child: conversation),
+                  ),
+                  _panelPage(panel),
+                ],
+              );
+
         // 第三列本体：底色 bg-base + 左侧 0.5 描边，照上游
         // `.pI_x6G_rightbarCol{background:bg-base}` 与
         // `._tabHost{border-left:.5px solid border-l4}`。
@@ -1129,7 +1207,7 @@ class _HomeShellState extends State<HomeShell> {
             ),
         ];
 
-        // 三栏：侧栏 / 竖线 / 对话 / 右栏。
+        // 三栏：侧栏 / 竖线 / 中栏（对话或面板） / 右栏。
         if (_rail) {
           return Scaffold(
             body: Row(
@@ -1138,9 +1216,11 @@ class _HomeShellState extends State<HomeShell> {
                   onExpand: () => setState(() => _rail = false),
                   onCreate: _newChat,
                   onSettings: _openSettings,
+                  onOpenAccount: _openAccountSettings,
+                  account: _account,
                 ),
                 VerticalDivider(width: DshTokens.hairline, thickness: DshTokens.hairline, color: t.borderL1),
-                Expanded(child: conversation),
+                Expanded(child: center),
                 ...right,
               ],
             ),
@@ -1162,12 +1242,18 @@ class _HomeShellState extends State<HomeShell> {
                   onCreateWithDraft: _newChatWithDraft,
                   onCreateInDirectory: _newChatInDirectory,
                   onOpenSettings: _openSettings,
+                  onOpenAccount: _openAccountSettings,
+                  // 宽屏接管面板切换：点「插件 / 自动化任务」不压栈，右侧主区域
+                  // 换页、侧栏保持可见（原版行为）。窄屏不传，走压栈。
+                  onOpenPanel: _openPanel,
+                  activePanel: _panel,
                   bridge: _bridge,
                   registry: widget.boot.plugins,
                   slotInfo: widget.slotInfo,
                   // 窄屏侧栏也拿同一份：顺序在宽窄两种形态之间是同一个。
                   store: _store,
                   archive: _archive,
+                  account: _account,
                   embedded: true,
                   activeId: _selected?.id,
                   onCollapse: () => setState(() => _rail = true),
@@ -1184,13 +1270,41 @@ class _HomeShellState extends State<HomeShell> {
                 ),
               ),
               VerticalDivider(width: DshTokens.hairline, thickness: DshTokens.hairline, color: t.borderL1),
-              Expanded(child: conversation),
+              Expanded(child: center),
               ...right,
             ],
           ),
         );
       }),
     );
+  }
+
+  /// 主区域上的面板页（插件 / 自动化任务）。
+  ///
+  /// key 带面板名与「是否落发现页」：从「更多 → 浏览更多插件」进来时换一个 key，
+  /// [PluginCenterScreen] 才会按 `focusDiscover: true` 重建并直接打开市场页。
+  Widget _panelPage(SessionPanel panel) {
+    switch (panel) {
+      case SessionPanel.plugins:
+        return PluginCenterScreen(
+          key: ValueKey('main-panel-plugins-${_panelDiscover ? 'discover' : 'default'}'),
+          bridge: _bridge,
+          registry: widget.boot.plugins,
+          slotInfo: widget.slotInfo,
+          focusDiscover: _panelDiscover,
+          // 同一份偏好存储：插件页的「网页视图」开关写 settings.json，自造实例
+          // 会用旧快照盖掉这里刚写的手动排序。
+          settingsStore: _store,
+        );
+      case SessionPanel.schedules:
+        return SchedulesPage(
+          key: const ValueKey('main-panel-schedules'),
+          bridge: _bridge,
+          // 主区域里的这一页不是一个路由：没有栈可退，返回箭头会把整个主界面
+          // 弹掉。离开面板的方式是点侧栏的会话行或另一个面板。
+          showBack: false,
+        );
+    }
   }
 }
 
@@ -1322,8 +1436,16 @@ class _Rail extends StatelessWidget {
   final VoidCallback onExpand;
   final Future<void> Function()? onCreate;
   final VoidCallback? onSettings;
+  final VoidCallback? onOpenAccount;
+  final AccountStore? account;
 
-  const _Rail({required this.onExpand, this.onCreate, this.onSettings});
+  const _Rail({
+    required this.onExpand,
+    this.onCreate,
+    this.onSettings,
+    this.onOpenAccount,
+    this.account,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -1350,14 +1472,21 @@ class _Rail extends StatelessWidget {
             key: const Key('rail-new'),
             tooltip: '新建会话',
             onTap: onCreate == null ? null : () => unawaited(onCreate!()),
-            child: Icon(Icons.add, size: 18, color: t.labelPrimary),
+            // 收起态侧栏的新会话键是 `IconNewChatOutlineRegular size:18`
+            // （dsh-client-ui-sidebar/lib/client.js:495 的非 wide 分支）。
+            child: DshIcon(DshGlyphs.newChat, size: 18, color: t.labelPrimary),
           ),
           const Spacer(),
-          _RailButton(
-            key: const Key('rail-settings'),
-            tooltip: '设置',
-            onTap: onSettings,
-            child: Icon(Icons.settings_outlined, size: 17, color: t.labelPrimary),
+          // 底部的「设置」在收起态也是账号启动器：已登录是头像，未登录是省略号
+          // （原版 `AccountMenu` 的 `data-collapsed=true` 形态）。
+          KeyedSubtree(
+            key: const Key('rail-account'),
+            child: AccountLauncher(
+              expanded: false,
+              account: account,
+              onOpenSettings: onSettings,
+              onOpenAccount: onOpenAccount,
+            ),
           ),
         ],
       ),

@@ -24,6 +24,7 @@ import 'plugin_api.dart';
 import 'plugin_center.dart' show BuiltinConfigItem;
 import 'settings_draft.dart';
 import 'settings_form.dart';
+import 'settings_i18n.dart';
 import 'settings_schema.dart';
 import 'unix_bridge.dart' show HarnessCommandError;
 
@@ -503,8 +504,9 @@ class _BuiltinConfigEditorPageState extends State<BuiltinConfigEditorPage> {
     if (ns == null) {
       children.add(_Notice(
         key: const Key('builtin-detail-missing'),
-        text: '这个部署没有提供 ${widget.item.namespaces.join(' / ')} 命名空间'
-            '（插件未加载，或这个版本还没有这个配置项），因此没有可改的字段。',
+        text: '这个部署没有提供 '
+            '${widget.item.namespaces.map(settingsNamespaceLabelWithId).join(' / ')} '
+            '命名空间（插件未加载，或这个版本还没有这个配置项），因此没有可改的字段。',
         tone: t.labelTertiary,
       ));
       return children;
@@ -513,7 +515,7 @@ class _BuiltinConfigEditorPageState extends State<BuiltinConfigEditorPage> {
     if (_schema == null) {
       children.add(_Notice(
         key: const Key('builtin-config-schema-unknown'),
-        text: '命名空间 ${ns.ns} 的 schema 读不懂，无法生成表单。',
+        text: '命名空间「${settingsNamespaceLabel(ns.ns)}」的配置结构读不懂，无法生成表单。',
         tone: t.stateError,
       ));
       return children;
@@ -521,7 +523,8 @@ class _BuiltinConfigEditorPageState extends State<BuiltinConfigEditorPage> {
     if (_schema!.kind != SettingsFieldKind.object) {
       children.add(_Notice(
         key: const Key('builtin-config-schema-unknown'),
-        text: '命名空间 ${ns.ns} 的 schema 根节点不是 object（是 ${_schema!.kindLabel}），无法生成表单。',
+        text: '命名空间「${settingsNamespaceLabel(ns.ns)}」的配置结构根节点不是对象'
+            '（是 ${_schema!.kindLabel}），无法生成表单。',
         tone: t.stateError,
       ));
       return children;
@@ -529,7 +532,7 @@ class _BuiltinConfigEditorPageState extends State<BuiltinConfigEditorPage> {
     if (_schema!.fields.isEmpty) {
       children.add(_Notice(
         key: const Key('builtin-config-empty'),
-        text: '命名空间 ${ns.ns} 的 schema 里没有可编辑字段。',
+        text: '命名空间「${settingsNamespaceLabel(ns.ns)}」的配置结构里没有可编辑字段。',
         tone: t.labelTertiary,
       ));
       return children;
@@ -551,7 +554,7 @@ class _BuiltinConfigEditorPageState extends State<BuiltinConfigEditorPage> {
     if (_saved) {
       children.add(_Notice(
         key: const Key('builtin-config-saved'),
-        text: '$kTConfigSaved（revision ${ns.revision}）',
+        text: '$kTConfigSaved（修订 ${ns.revision}）',
         tone: t.stateSuccess,
       ));
     }
@@ -683,7 +686,11 @@ class _NamespaceSwitcher extends StatelessWidget {
           for (final ns in namespaces)
             ChoiceChip(
               key: Key('builtin-config-ns-${ns.ns}'),
-              label: Text(ns.ns, style: const TextStyle(fontSize: 11.5)),
+              // 中文名做主标签，原始 id 留在 tooltip 里方便对照文档。
+              label: Tooltip(
+                message: ns.ns,
+                child: Text(settingsNamespaceLabel(ns.ns), style: const TextStyle(fontSize: 11.5)),
+              ),
               selected: ns.ns == selected,
               onSelected: (_) => onSelected(ns.ns),
               selectedColor: t.markdownTag,
@@ -718,8 +725,11 @@ class _MetaRow extends StatelessWidget {
         spacing: 8,
         runSpacing: 4,
         children: [
-          _Pill(text: ns.ns, tone: t.labelSecondary),
-          _Pill(text: 'revision ${ns.revision}', tone: t.labelTertiary),
+          Tooltip(
+            message: ns.ns,
+            child: _Pill(text: settingsNamespaceLabel(ns.ns), tone: t.labelSecondary),
+          ),
+          _Pill(text: '修订 ${ns.revision}', tone: t.labelTertiary),
           _Pill(text: '${schema.fields.length} 个字段', tone: t.labelTertiary),
           if (secrets.isNotEmpty) _Pill(text: '密钥 ${secrets.length} 个（只写）', tone: t.stateWarn),
         ],
@@ -778,7 +788,13 @@ class _OtherPlatforms extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Text(ns.ns, style: TextStyle(fontSize: 11.5, color: t.labelSecondary)),
+                  Tooltip(
+                    message: ns.ns,
+                    child: Text(
+                      settingsNamespaceLabel(ns.ns),
+                      style: TextStyle(fontSize: 11.5, color: t.labelSecondary),
+                    ),
+                  ),
                   const SizedBox(height: 6),
                   if (ns.value == null || ns.value!.isEmpty)
                     Text('未设置（全部使用默认值）', style: TextStyle(fontSize: 11, color: t.labelTertiary))
@@ -800,7 +816,7 @@ class _OtherPlatforms extends StatelessWidget {
   }
 
   static String _renderValue(Object? value) {
-    if (value == null) return 'null';
+    if (value == null) return '（未设置）';
     if (value is String) return value.isEmpty ? '（空）' : value;
     if (value is num || value is bool) return '$value';
     if (value is List) return value.isEmpty ? '（空列表）' : value.map(_renderValue).join('、');

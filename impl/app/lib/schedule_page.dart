@@ -75,10 +75,18 @@ class SchedulesPage extends StatefulWidget {
   /// 测试注入 [FakeTimezoneSource] 就能覆盖「有时区 / 没时区」两条分支。
   final TimezoneSource timezoneSource;
 
+  /// 左上角给不给返回箭头。
+  ///
+  /// 压栈进来（窄屏）要给：那是离开这一页的出口。宽屏主区域里这一页**不是**一个
+  /// 路由 —— 没有栈可退，`Navigator.pop()` 会把整个主界面弹掉，所以那时传 false
+  /// （侧栏点会话行 / 点另一个面板就是离开的方式）。
+  final bool showBack;
+
   const SchedulesPage({
     super.key,
     this.bridge,
     this.timezoneSource = const HostTimezoneSource(),
+    this.showBack = true,
   });
 
   @override
@@ -294,12 +302,15 @@ class _SchedulesPageState extends State<SchedulesPage> {
     return Scaffold(
       backgroundColor: t.bgBase,
       appBar: AppBar(
-        leading: IconButton(
-          key: const Key('schedules-back'),
-          icon: const Icon(Icons.arrow_back, size: 18),
-          tooltip: '返回',
-          onPressed: () => Navigator.of(context).pop(),
-        ),
+        automaticallyImplyLeading: widget.showBack,
+        leading: widget.showBack
+            ? IconButton(
+                key: const Key('schedules-back'),
+                icon: const Icon(Icons.arrow_back, size: 18),
+                tooltip: '返回',
+                onPressed: () => Navigator.of(context).pop(),
+              )
+            : null,
         title: Text(
           kSchedulesTitle,
           style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: t.labelPrimary),

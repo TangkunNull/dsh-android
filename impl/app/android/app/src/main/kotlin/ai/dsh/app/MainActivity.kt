@@ -114,6 +114,24 @@ class MainActivity : FlutterActivity() {
     }
 
     /**
+     * 运行时权限结果（目前只有 `requestAllFilesAccess` 在 API < 30 会用到）。
+     *
+     * 只拦自己那个请求码，其余原样交给 `super` —— FlutterActivity 要把它转发给
+     * 插件（通知、位置等）。拦住不回的话插件会永远等不到结果。
+     */
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        if (requestCode == ALL_FILES_REQUEST) {
+            hostChannel?.onAllFilesPermissionResult(grantResults)
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
+    /**
      * 返回键的第一站。
      *
      * 网页里的"上一页"和应用里的"上一个页面"是两件事：用户在网页里点了几层链接
@@ -243,6 +261,14 @@ class MainActivity : FlutterActivity() {
          * 只拦这一个码，其余原样转发给插件。
          */
         const val DIRECTORY_PICK_REQUEST = 1003
+
+        /**
+         * 「所有文件访问权限」的运行时请求码（API < 30 请求 WRITE_EXTERNAL_STORAGE）。
+         *
+         * 结果回到 `onRequestPermissionsResult`，由 HostChannel 交给挂起的
+         * `requestAllFilesAccess` 调用。与上面两个码同样互不冲突。
+         */
+        const val ALL_FILES_REQUEST = 1004
 
         /** PlatformView 的 viewType，与 Dart 侧 `AndroidView(viewType: ...)` 必须一致。 */
         const val VIRTUAL_VIEW_TYPE = "ai.dsh/virtual_screen"
@@ -1053,6 +1079,22 @@ class HostChannel(private val context: Context) : MethodChannel.MethodCallHandle
                 ),
             )
 
+            // ── 所有文件访问权限（工作区真实路径访问的前提）───────────────
+            //
+            // 两条实现，按系统版本分：
+            //   API 30+：MANAGE_EXTERNAL_STORAGE（系统设置页手动授权）
+            //   API < 30：WRITE_EXTERNAL_STORAGE 运行时权限 + manifest 的
+            //             requestLegacyExternalStorage（Android 10 走 legacy 存储）
+            // 结果形状固定为 {granted, mode, api}；Dart 侧只按 granted 判断，
+            // mode 用于文案（去系统设置页 vs 弹权限框）。
+            "allFilesAccess" -> result.success(allFilesAccessStatus())
+
+            // 发起授权。API 30+ 拉起系统设置页并立刻回 true（是否成功拉起），
+            // 授权结果由 Dart 在 resumed 后再查 allFilesAccess；API < 30 弹运行时
+            // 权限框，结果在 onRequestPermissionsResult 里回给这里挂起的 result
+            // （返回值 = 是否真的授予）。
+            "requestAllFilesAccess" -> requestAllFilesAccess(result)
+
             // ── 工作区目录选择（SAF → 真实路径）─────────────────────────────
             //
             // 回包是一张 map 而不是 error：**取消不是错误**，失败也要把 treeId 带
@@ -1067,6 +1109,114 @@ class HostChannel(private val context: Context) : MethodChannel.MethodCallHandle
 
     /** 进行中的选择（同一时刻只允许一个：系统选择器本身也是单实例）。 */
     private var pendingPick: MethodChannel.Result? = null
+
+    // ── 所有文件访问权限 ─────────────────────────────────────────────────
+
+    /** API < 30 的运行时权限请求挂起在这里，等 onRequestPermissionsResult 回包。 */
+    private var pendingAllFiles: MethodChannel.Result? = null
+
+    /**
+     * 当前的全盘文件访问状态。
+     *
+     * * API ≥ 30：真值是 `Environment.isExternalStorageManager()`（系统设置页的
+     *   「所有文件访问权限」开关）；mode=`manager`。
+     * * API < 30：真值是 WRITE_EXTERNAL_STORAGE 是否已授予（API 23+ 运行时权限）；
+     *   mode=`runtime`。配合 manifest 的 `requestLegacyExternalStorage=true`，
+     *   Android 10 上这就是 legacy 存储模型的开关。
+     */
+    private fun allFilesAccessStatus(): Map<String, Any> {
+        val api = Build.VERSION.SDK_INT
+        if (api >= Build.VERSION_CODES.R) {
+            return linkedMapOf(
+                "granted" to Environment.isExternalStorageManager(),
+                "mode" to "manager",
+                "api" to api,
+            )
+        }
+        val granted = context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED
+        return linkedMapOf(
+            "granted" to granted,
+            "mode" to "runtime",
+            "api" to api,
+        )
+    }
+
+    /**
+     * 发起授权。
+     *
+     * API ≥ 30 先拉应用的「所有文件访问权限」设置页
+     * （`ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION` + `package:`），少数 ROM
+     * 没有这一页时回退到全局列表页。返回 true 只表示「设置页拉起来了」，用户点没点
+     * 允许要等它回来后再查 [allFilesAccessStatus]（Dart 侧在 resumed 后查）。
+     *
+     * API < 30 走 `requestPermissions`，结果异步回到
+     * [onAllFilesPermissionResult]，由它 `result.success(是否授予)`。
+     */
+    private fun requestAllFilesAccess(result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val appIntent = Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:${context.packageName}"),
+            )
+            val sent = startSettingsPage(appIntent) ||
+                startSettingsPage(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+            result.success(sent)
+            return
+        }
+        val activity = MainActivity.current()
+        if (activity == null) {
+            // requestPermissions 是 Activity 的方法；进程里没有 Activity 就发不出去。
+            result.success(false)
+            return
+        }
+        if (activity.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            result.success(true)
+            return
+        }
+        if (pendingAllFiles != null) {
+            result.error("permission-busy", "上一次「所有文件访问权限」请求还没有结束", null)
+            return
+        }
+        pendingAllFiles = result
+        try {
+            activity.requestPermissions(
+                arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                MainActivity.ALL_FILES_REQUEST,
+            )
+        } catch (e: Exception) {
+            pendingAllFiles = null
+            Log.w("HostChannel", "requestPermissions(WRITE_EXTERNAL_STORAGE) failed", e)
+            result.success(false)
+        }
+    }
+
+    /** 打开一个系统设置页；拉不起来（ActivityNotFoundException 等）返回 false。 */
+    private fun startSettingsPage(intent: Intent): Boolean {
+        val activity = MainActivity.current()
+        return try {
+            if (activity != null) {
+                activity.startActivity(intent)
+            } else {
+                context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+            true
+        } catch (e: Exception) {
+            Log.w("HostChannel", "cannot open ${intent.action}", e)
+            false
+        }
+    }
+
+    /** `onRequestPermissionsResult` 的转发点（MainActivity 只转 ALL_FILES_REQUEST）。 */
+    fun onAllFilesPermissionResult(grantResults: IntArray) {
+        val pending = pendingAllFiles ?: return
+        pendingAllFiles = null
+        val granted = grantResults.isNotEmpty() &&
+            grantResults[0] == PackageManager.PERMISSION_GRANTED
+        main.post { pending.success(granted) }
+    }
 
     /**
      * 打开系统的目录选择器（`ACTION_OPEN_DOCUMENT_TREE`）。

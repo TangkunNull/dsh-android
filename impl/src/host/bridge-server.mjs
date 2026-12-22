@@ -102,8 +102,11 @@ function loadPty() {
 }
 
 function ptyErrorText() {
-  const base = ptyLoadError?.message || 'node-pty unavailable';
-  return `${base}（Android 上需要 DSH_PTY_NATIVE 指向 nativeLibraryDir/libdsh_pty.so）`;
+  // 用户看到的第一句是中文结论，括号里保留原始错误详情（排障要看它：
+  // dlopen 的哪个符号 / 哪个路径）。不要只给英文原文 —— 终端面板直接把这条
+  // message 显示给用户。
+  const detail = ptyLoadError?.message || 'node-pty unavailable';
+  return `终端无法启动：PTY 组件加载失败（${detail}）`;
 }
 
 function clampInt(value, min, max, fallback) {

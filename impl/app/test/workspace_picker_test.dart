@@ -3,7 +3,8 @@
 /// 真机才能验的部分（系统选择器长什么样、用户能不能选到 SD 卡）不在这里；
 /// 这里钉的是**回包形状**与**失败文案**：
 ///
-///   * `path-unresolvable` → 「该位置无法被应用直接访问，请选择内部存储下的目录」
+///   * `path-unresolvable` → 「该位置无法被应用直接访问，请选择内部存储下的目录，
+///     或授予「所有文件访问权限」」
 ///     （Android 10+ 的 scoped storage 让真实路径访问共享存储必然失败，所以这句
 ///     话是常态而不是异常）；
 ///   * `unknown-volume` → 指向网络盘 / 云盘 / 拔掉的卡；
@@ -68,7 +69,7 @@ void main() {
     });
     expect(
       result.failureText,
-      '该位置无法被应用直接访问，请选择内部存储下的目录',
+      '该位置无法被应用直接访问，请选择内部存储下的目录，或授予「所有文件访问权限」',
     );
     // 原生侧给了更具体的原因时用原生的（里面已经包含同一句话的引导）。
     final withDetail = WorkspacePickResult.fromMap(<String, dynamic>{
@@ -147,6 +148,101 @@ void main() {
     expect(result.failureText, '这台设备没有文件管理器');
   });
 
+  // ── 全盘文件访问权限（`allFilesAccess` / `requestAllFilesAccess`）───────
+
+  group('所有文件访问权限', () {
+    test('回包解析：API≥30 看 manager，API<30 看 runtime', () {
+      final manager = AllFilesAccess.fromMap(<String, dynamic>{
+        'granted': true,
+        'mode': 'manager',
+        'api': 33,
+      });
+      expect(manager.granted, isTrue);
+      expect(manager.mode, 'manager');
+      expect(manager.api, 33);
+
+      final runtime = AllFilesAccess.fromMap(<String, dynamic>{
+        'granted': false,
+        'mode': 'runtime',
+        'api': 29,
+      });
+      expect(runtime.granted, isFalse);
+      expect(runtime.mode, 'runtime');
+      expect(runtime.api, 29);
+    });
+
+    test('通道不在（null）当成已授予：桌面/测试不该被权限弹框挡住', () {
+      expect(AllFilesAccess.fromMap(null).granted, isTrue);
+      expect(AllFilesAccess.fromMap(null).mode, 'unknown');
+    });
+
+    test('isAccessBlocked：只有「路径读写不了」和「本机卷没有挂载点」才算', () {
+      WorkspacePickResult make(String reason, String treeId) => WorkspacePickResult(
+            ok: false,
+            cancelled: false,
+            path: null,
+            treeId: treeId,
+            reason: reason,
+            message: '',
+          );
+      expect(make(WorkspacePickReason.unresolvable, 'primary:Documents/foo').isAccessBlocked, isTrue);
+      // 本机卷（primary / home）解析不出挂载点 → scoped storage 的另一种表现。
+      expect(make(WorkspacePickReason.unknownVolume, 'primary:foo').isAccessBlocked, isTrue);
+      expect(make(WorkspacePickReason.unknownVolume, 'HOME:foo').isAccessBlocked, isTrue);
+      // 网络盘 / 云盘 / 拔掉的卡：授了全盘权限也读不到，不算。
+      expect(make(WorkspacePickReason.unknownVolume, 'drive:abc').isAccessBlocked, isFalse);
+      expect(make(WorkspacePickReason.unknownVolume, '1A2B-3C4D:foo').isAccessBlocked, isFalse);
+      expect(make(WorkspacePickReason.invalidPath, 'nocolon').isAccessBlocked, isFalse);
+      // 成功 / 取消都不是「被权限挡住」。
+      expect(WorkspacePickResult.cancelledResult.isAccessBlocked, isFalse);
+      expect(
+        WorkspacePickResult.fromMap(<String, dynamic>{
+          'ok': true,
+          'cancelled': false,
+          'path': '/storage/emulated/0/foo',
+          'treeId': 'primary:foo',
+        }).isAccessBlocked,
+        isFalse,
+      );
+    });
+
+    test('allFilesAccess()：把回包翻成状态', () async {
+      mockPick((call) async {
+        expect(call.method, 'allFilesAccess');
+        return <String, dynamic>{'granted': false, 'mode': 'manager', 'api': 34};
+      });
+      final access = await const WorkspacePicker().allFilesAccess();
+      expect(access.granted, isFalse);
+      expect(access.mode, 'manager');
+    });
+
+    test('allFilesAccess()：没有通道（桌面 / 测试）返回 granted=true', () async {
+      mockPick((call) async => throw MissingPluginException('no host'));
+      expect((await const WorkspacePicker().allFilesAccess()).granted, isTrue);
+    });
+
+    test('allFilesAccess()：原生侧报错时不卡住流程（当成已授予）', () async {
+      mockPick((call) async => throw PlatformException(code: 'boom'));
+      expect((await const WorkspacePicker().allFilesAccess()).granted, isTrue);
+    });
+
+    test('requestAllFilesAccess()：把回包翻成 bool', () async {
+      mockPick((call) async {
+        expect(call.method, 'requestAllFilesAccess');
+        return true;
+      });
+      expect(await const WorkspacePicker().requestAllFilesAccess(), isTrue);
+
+      mockPick((call) async => false);
+      expect(await const WorkspacePicker().requestAllFilesAccess(), isFalse);
+    });
+
+    test('requestAllFilesAccess()：没有通道返回 false（不假装拉起了系统页）', () async {
+      mockPick((call) async => throw MissingPluginException('no host'));
+      expect(await const WorkspacePicker().requestAllFilesAccess(), isFalse);
+    });
+  });
+
   // ── 提示行 widget ─────────────────────────────────────────────────────
 
   testWidgets('失败提示行：显示可读原因，点「重新选择」回调一次', (tester) async {
@@ -168,7 +264,7 @@ void main() {
     );
     expect(find.byKey(const Key('workspace-pick-failure')), findsOneWidget);
     expect(
-      find.text('该位置无法被应用直接访问，请选择内部存储下的目录'),
+      find.text('该位置无法被应用直接访问，请选择内部存储下的目录，或授予「所有文件访问权限」'),
       findsOneWidget,
     );
     await tester.tap(find.byKey(const Key('workspace-pick-retry')));

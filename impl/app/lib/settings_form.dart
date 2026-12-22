@@ -26,6 +26,7 @@ import 'package:flutter/services.dart';
 
 import 'dsh_tokens.dart';
 import 'settings_draft.dart';
+import 'settings_i18n.dart';
 import 'settings_schema.dart';
 
 /// 表单里所有编辑动作的出口。
@@ -161,7 +162,8 @@ class SettingsFieldTile extends StatelessWidget {
           SettingsValueControl(
             field: field,
             path: path,
-            label: field.name,
+            // 界面提示也用中文名；路径 / 草稿键名仍是原始 key。
+            label: settingsFieldLabel(field.name),
             draft: draft,
             errors: errors,
             generation: generation,
@@ -175,17 +177,38 @@ class SettingsFieldTile extends StatelessWidget {
   }
 
   Widget _header(DshTokens t) {
+    final label = settingsFieldLabel(field.name);
+    final translated = label != field.name;
+    final pathKey = path.join('.');
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Row(
           children: [
             Flexible(
-              child: Text(
-                field.name,
-                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: t.labelPrimary),
+              // 中文名为主；原始 key 放小字 + tooltip，方便对照文档 / 报错。
+              child: Tooltip(
+                message: field.name,
+                child: Text(
+                  label,
+                  key: Key('settings-label-$pathKey'),
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: t.labelPrimary),
+                ),
               ),
             ),
+            if (translated)
+              Padding(
+                padding: const EdgeInsets.only(left: 6),
+                child: Text(
+                  field.name,
+                  key: Key('settings-label-key-$pathKey'),
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontFamily: 'monospace',
+                    color: t.labelTertiary,
+                  ),
+                ),
+              ),
             if (field.required)
               Padding(
                 padding: const EdgeInsets.only(left: 3),
@@ -459,14 +482,7 @@ class SettingsValueControl extends StatelessWidget {
     );
   }
 
-  String? _rangeHint() {
-    if (field.min == null && field.max == null) {
-      return field.step != null && field.step! > 1 ? '步长 ${field.step}' : null;
-    }
-    if (field.min != null && field.max != null) return '范围 ${field.min} – ${field.max}';
-    if (field.min != null) return '不小于 ${field.min}';
-    return '不大于 ${field.max}';
-  }
+  String? _rangeHint() => settingsRangeHint(min: field.min, max: field.max, step: field.step);
 
   // ---- 开关 / 下拉 -------------------------------------------------------------
 
@@ -661,12 +677,7 @@ class SettingsValueControl extends StatelessWidget {
     );
   }
 
-  String? _listRangeHint(SettingsField item) {
-    if (item.min == null && item.max == null) return null;
-    if (item.min != null && item.max != null) return '每项在 ${item.min} – ${item.max} 之间';
-    if (item.min != null) return '每项不小于 ${item.min}';
-    return '每项不大于 ${item.max}';
-  }
+  String? _listRangeHint(SettingsField item) => settingsItemRangeHint(item.min, item.max);
 
   /// 单项校验，返回 null = 通过。
   String? _validateListItem(SettingsField item, String text) {
@@ -903,7 +914,7 @@ class SettingsValueControl extends StatelessWidget {
               Padding(
                 padding: const EdgeInsets.only(top: 4),
                 child: Text(
-                  'schema 声明 additionalProperties: false —— 不允许添加未声明的键',
+                  '配置结构不允许添加未声明的键',
                   style: TextStyle(fontSize: 10, color: t.labelTertiary),
                 ),
               ),

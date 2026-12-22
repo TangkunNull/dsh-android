@@ -7,6 +7,7 @@
 
 | 制品 | 体积 | versionCode | libnode | 下载 |
 |---|---|---|---|---|
+| `dsh-android-0.1.51-release.apk` | 80 MB | 47 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.50-release.apk` | 80 MB | 46 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.49-release.apk` | 80 MB | 45 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.48-release.apk` | 80 MB | 44 | full（small-icu） | 本地待测（未发布） |
@@ -38,7 +39,7 @@
 探针版（`ai.dsh.probe`）：点「生成报告」，导出环境与启动日志，用于没有 adb 时定位问题。
 
 产物命名：主应用 `dsh-android-<版本>-release.apk`，探针 `dsh-probe-<版本>-release.apk`。
-两者 versionName / versionCode 始终对齐（0.1.50 / 46），避免"哪个包对应哪次修复"说不清。
+两者 versionName / versionCode 始终对齐（0.1.51 / 47），避免"哪个包对应哪次修复"说不清。
 0.1.18 起只重打主应用：改动在 Flutter / Kotlin 壳层与 host 桥，探针包无需重出。
 运行时的 buildId 是 `4043708568b4420d`（18331 文件）——**这一版动了 `impl/src/`**
 （导航回传、几何回流），覆盖安装后首次启动会重解包一次（30~40 秒，属预期）。
@@ -48,6 +49,7 @@ minSdk 28（Android 9+），arm64-v8a。
 
 | 文件 | 体积 | SHA-256 | versionCode | 运行时 buildId |
 |---|---|---|---|---|
+| `dsh-android-0.1.51-release.apk` | 80 MB | `d4529a2cc313b7df0f6e3731d3410601628631596762962a86f7b204a2427f0a` | 47 | `703ae2e03cf51167` |
 | `dsh-android-0.1.50-release.apk` | 80 MB | `c9fa40df1dcc79e2be16c5ff90c769449528f6ab2f455e713c7d4594b485eac2` | 46 | `8e35020d45bfccae`（未变） |
 | `dsh-android-0.1.49-release.apk` | 80 MB | `9a55d1e078c9521e58623d9d363ac822b2b3844e23697ad0f1d74b0abbd742cc` | 45 | `8e35020d45bfccae`（未变） |
 | `dsh-android-0.1.48-release.apk` | 80 MB | `60e91de86ca20ee65f89d1e8a86fd7b9f453caf51de57e3ca70a2c1e52ef1da8` | 44 | `8e35020d45bfccae` |
@@ -82,6 +84,20 @@ minSdk 28（Android 9+），arm64-v8a。
 | `dsh-android-0.1.18-release.apk` | 63 MB | `a9a710a5b938662a1771bff9528937c429604e5284e3629a0ca14af059381d3c` | 14 | `8100fb8ec3fc5af7`（16433 文件） |
 | `dsh-android-0.1.17-release.apk` | 63 MB | `c4069ec7ff8e77460d072d9aee95cdc3077601542308c235c4858457bf8ae9f0` | 13 | `8100fb8ec3fc5af7`（16433 文件） |
 | `dsh-probe-0.1.17-release.apk` | 54 MB | `1a966f74bca0fc70426f171ee50a612ab5c7a7ec763f930079a775c7f12c3cec` | 13 | `8100fb8ec3fc5af7`（16433 文件） |
+
+### 0.1.51 改了什么
+
+| 项 | 内容 |
+|---|---|
+| PTY 修复 | `build_pty.sh` 把 `libnode.so` 加为 NEEDED（复用进程内已加载的 libnode，解决 `napi_create_function` 找不到导致终端打不开）；错误文案改中文；已用 readelf 验证 NEEDED |
+| 右侧工作台 | 默认收起；宽屏点 `open-workspace` 切换 340 宽列（之前宽屏是 no-op），切会话也收起 |
+| 侧栏面板切换 | 宽屏下点「插件 / 自动化任务」在主区域换页（对话页 Offstage 保留），侧栏不动；窄屏仍压栈整页；面板打开时右栏隐藏 |
+| 左下角账号 | 换成原版 AccountMenu：已登录显示圆形头像 + 名字，未登录省略号 + 「更多」；菜单含设置 / 登录或退出登录（二次确认） |
+| 图标 | 新增 `dsh_icons.dart`：从上游 primitives 的 ICON_ARTWORK 逐字提取 path，侧栏面板/工作区头/设置/新建会话/收起展开/三点等换成原版图标 |
+| 配置页中文化 | `settings_i18n.dart`：字段中文名 + 原 key 小字（apiKey→API 密钥等）、命名空间中文名、`修订 N`、超大上限显示 `≥ 0`；RPC/ops 仍用原 key |
+| 截屏低版本 | `ScreenshotPlanner`：API < 30 的 a11y 模式自动回退 MediaProjection 会话（首次弹一次授权并保持）；API≥30 无障碍失败也回退；设置文案更新 |
+| 全盘文件权限 | manifest 加 MANAGE_EXTERNAL_STORAGE / READ / WRITE（maxSdk）+ `requestLegacyExternalStorage`；`allFilesAccess` / `requestAllFilesAccess` 通道；选目录 `path-unresolvable` 时弹框引导授权，授权后自动重选 |
+| 运行时 | 含 host 桥 pty 文案与 phone 工具描述更新，buildId `703ae2e03cf51167`（覆盖安装会重解包） |
 
 ### 0.1.50 改了什么
 

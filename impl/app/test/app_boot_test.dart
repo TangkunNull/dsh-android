@@ -343,7 +343,9 @@ void main() {
       // 的 Container 是自创的。
       await collapseSidebar(tester);
 
-      for (final id in ['rail-expand', 'rail-new', 'rail-settings']) {
+      // 底部那一颗现在是账号启动器（原版 `settings.launcher` 的 AccountMenu）：
+      // 未登录是省略号 glyph，已登录是头像 —— key 也从 rail-settings 换成 rail-account。
+      for (final id in ['rail-expand', 'rail-new', 'rail-account']) {
         final button = find.byKey(Key(id));
         expect(button, findsOneWidget, reason: id);
 

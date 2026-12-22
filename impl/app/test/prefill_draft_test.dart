@@ -83,7 +83,11 @@ void main() {
     final source = RecordingSource();
     await pumpToSidebarList(tester, source);
 
-    await tester.tap(find.byKey(const Key('open-settings')));
+    // 侧栏左下角现在是账号启动器（原版 `settings.launcher` 位置的 AccountMenu）：
+    // 先点开那一行，再从菜单里点「设置」。以前这里是一行直接的「设置」。
+    await tester.tap(find.byKey(const Key('account-launcher')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('account-menu-settings')));
     await tester.pumpAndSettle();
     expect(find.byType(SettingsScreen), findsOneWidget);
 

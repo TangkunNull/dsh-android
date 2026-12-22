@@ -150,7 +150,7 @@ void main() {
     expect(find.byKey(const Key('settings-field-maxDepth')), findsOneWidget);
     expect(find.byKey(const Key('settings-field-maxActiveSubagents')), findsOneWidget);
     expect(find.text('默认 1'), findsOneWidget);
-    expect(find.textContaining('revision 4'), findsOneWidget);
+    expect(find.textContaining('修订 4'), findsOneWidget);
   });
 
   testWidgets('改一个字段 → 只有该字段进 ops，path 正确、值归一成 int', (tester) async {
@@ -189,7 +189,7 @@ void main() {
 
     // 保存成功用返回的新 view 刷新 + 明确说「重启后生效」。
     expect(find.textContaining(kTConfigSaved), findsWidgets);
-    expect(find.textContaining('revision 5'), findsWidgets);
+    expect(find.textContaining('修订 5'), findsWidgets);
   });
 
   testWidgets('未改动：不发 mutate，只提示「没有改动」', (tester) async {
@@ -255,7 +255,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('builtin-config-conflict')), findsNothing);
-    expect(find.textContaining('revision 9'), findsOneWidget);
+    expect(find.textContaining('修订 9'), findsOneWidget);
     expect(find.text('7'), findsWidgets, reason: '输入框换成服务端的新值');
   });
 
@@ -428,7 +428,7 @@ void main() {
     await pumpEditor(tester, itemById('subagent'), bridge);
 
     expect(find.byKey(const Key('builtin-config-schema-unknown')), findsOneWidget);
-    expect(find.textContaining('schema 读不懂'), findsOneWidget);
+    expect(find.textContaining('配置结构读不懂'), findsOneWidget);
   });
 
   testWidgets('枚举渲染成下拉，切换后 ops 里是新值', (tester) async {
@@ -1372,6 +1372,89 @@ void main() {
     expect((bridge.last('rpc/settings.mutate')!['args'] as Map)['ops'], [
       {'op': 'set', 'path': ['transport'], 'value': 'http'},
       {'op': 'set', 'path': ['url'], 'value': 'https://x'},
+    ]);
+  });
+
+  testWidgets('中文化：字段名显示中文标签 + 原 key 小字，命名空间按钮显示中文名', (tester) async {
+    final payload = fixture();
+    await pumpEditor(tester, itemById('web-search'), FakeBridge({'rpc/settings.describe': describeReply(payload)}));
+
+    // 字段标签：中文为主，原 key 仍作为小字留着（方便对照文档/报错）。
+    expect(find.text('API 密钥'), findsOneWidget);
+    expect(find.byKey(const Key('settings-label-key-apiKey')), findsOneWidget);
+    expect(find.text('接口地址（Base URL）'), findsOneWidget);
+    expect(find.text('API 密钥环境变量'), findsOneWidget);
+    expect(find.text('模型'), findsOneWidget);
+    expect(find.text('API 版本'), findsOneWidget);
+    expect(find.text('单次请求最多搜索次数'), findsOneWidget);
+
+    // 值是值：模型名 / 日期 / 环境变量名不是标签，原样保留。
+    expect(
+      tester.widget<TextField>(find.byKey(const Key('settings-field-model'))).controller!.text,
+      'deepseek-v4-flash',
+    );
+    expect(
+      tester.widget<TextField>(find.byKey(const Key('settings-field-apiVersion'))).controller!.text,
+      '2023-06-01',
+    );
+    expect(
+      tester.widget<TextField>(find.byKey(const Key('settings-field-apiKeyEnv'))).controller!.text,
+      'DEEPSEEK_API_KEY',
+    );
+
+    // 命名空间切换器：中文名（原 id 在 key / tooltip 里）。
+    expect(find.text('网页搜索（DeepSeek）'), findsWidgets);
+    expect(find.text('网页搜索 API（DeepSeek）'), findsOneWidget);
+    expect(find.byKey(const Key('builtin-config-ns-web-search-deepseek')), findsOneWidget);
+  });
+
+  testWidgets('元信息用「修订」，JS 安全整数上限只显示 ≥ 下限', (tester) async {
+    final payload = fixture();
+    final row = Map<String, dynamic>.from((payload['namespaces'] as List)[0] as Map);
+    row['revision'] = 0;
+    final only = <String, dynamic>{
+      'writable': true,
+      'namespaces': [row],
+    };
+    await pumpEditor(tester, itemById('subagent'), FakeBridge({'rpc/settings.describe': describeReply(only)}));
+
+    expect(find.text('修订 0'), findsOneWidget);
+    expect(find.text('最大递归深度'), findsOneWidget);
+    expect(find.text('最大并发子智能体数'), findsOneWidget);
+    // maxDepth: min 0, max 2^53-1 → 只说「≥ 0」；maxActiveSubagents: min 1 → 「≥ 1」。
+    expect(find.text('≥ 0'), findsOneWidget);
+    expect(find.text('≥ 1'), findsOneWidget);
+    expect(find.textContaining('9007199254740991'), findsNothing);
+  });
+
+  testWidgets('中文化只改展示层：保存 payload 的 ns 与 ops.path 仍是原始 key', (tester) async {
+    final payload = fixture();
+    final row = (payload['namespaces'] as List)[1] as Map;
+    final bridge = FakeBridge({
+      'rpc/settings.describe': describeReply(payload),
+      'rpc/settings.mutate': mutateReply({
+        'ns': 'web-search-deepseek',
+        'schema': row['schema'],
+        'value': row['value'],
+        'revision': 12,
+        'secrets': [
+          {'path': ['apiKey'], 'set': true}
+        ],
+      }),
+    });
+    await pumpEditor(tester, itemById('web-search'), bridge);
+    expect(find.text('API 密钥'), findsOneWidget);
+
+    await tester.enterText(find.byKey(const Key('settings-field-apiKey')), 'sk-zh');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('builtin-config-save')));
+    await tester.pumpAndSettle();
+
+    final args = bridge.last('rpc/settings.mutate')!['args'] as Map;
+    expect(args['ns'], 'web-search-deepseek');
+    expect(args['expectedRevision'], 11);
+    expect(args['ops'], [
+      {'op': 'set', 'path': ['apiKey'], 'value': 'sk-zh'}
     ]);
   });
 }

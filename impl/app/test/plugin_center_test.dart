@@ -213,7 +213,7 @@ void main() {
 
     await tester.tap(find.byKey(const Key('builtin-subagent')));
     await tester.pumpAndSettle();
-    expect(find.text('subagent'), findsWidgets);
+    expect(find.text('子智能体'), findsWidgets);
     // 真实 schema 里的两个字段都变成了输入控件，且能保存。
     expect(find.byKey(const Key('settings-field-maxDepth')), findsOneWidget);
     expect(find.byKey(const Key('settings-field-maxActiveSubagents')), findsOneWidget);
@@ -224,7 +224,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('builtin-shell')));
     await tester.pumpAndSettle();
-    expect(find.text('bash-sandbox'), findsOneWidget);
+    expect(find.text('终端（Bash）'), findsOneWidget);
     expect(find.byKey(const Key('settings-field-timeoutMs')), findsOneWidget);
     expect(find.text('120000'), findsOneWidget);
   });

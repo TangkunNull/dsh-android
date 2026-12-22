@@ -6,7 +6,7 @@
 ///   1. 选到目录 ⇒ 把**路径**（不是 URI）交给 `onCreateInDirectory`；
 ///   2. 用户取消 ⇒ 静默返回，**不**弹提示、**不**建会话；
 ///   3. 解析不出来 ⇒ 一句可读原因（`path-unresolvable` 的文案是写死的：
-///      「该位置无法被应用直接访问，请选择内部存储下的目录」）。
+///      「该位置无法被应用直接访问，请选择内部存储下的目录，或授予「所有文件访问权限」」）。
 ///
 /// 另外钉住 `SessionSource.createIn` 真的把 `cwd` 放进 `session/create` 的
 /// `request` 里 —— 这条如果漏了，界面一切正常，会话却落在运行时自己的工作目录，
@@ -124,7 +124,7 @@ void main() {
     final created = await tapAddWorkspace(tester);
     expect(created, isEmpty);
     expect(
-      find.text('该位置无法被应用直接访问，请选择内部存储下的目录'),
+      find.text('该位置无法被应用直接访问，请选择内部存储下的目录，或授予「所有文件访问权限」'),
       findsOneWidget,
     );
   });
@@ -156,7 +156,187 @@ void main() {
     expect(picks, isNot(contains('pickDirectory')));
   });
 
-  // ── SessionSource.createIn：cwd 真的进了 session/create ────────────────
+  // ── 全盘文件访问权限：选目录失败 → 引导去开启 → 回来自动重试 ───────────
+
+  group('所有文件访问权限', () {
+    late List<String> calls;
+    late bool granted;
+    late Object? pick;
+
+    /// 一个会记账的 `ai.dsh/host`：`granted` 是「现在有没有全盘权限」，调过
+    /// `requestAllFilesAccess` 之后模拟用户在系统页里把它打开了。
+    void mockHostWithAccess({required bool initialGranted}) {
+      calls = <String>[];
+      granted = initialGranted;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        switch (call.method) {
+          case 'pickDirectory':
+            return pick;
+          case 'allFilesAccess':
+            return <String, dynamic>{'granted': granted, 'mode': 'manager', 'api': 34};
+          case 'requestAllFilesAccess':
+            // 真机上这里只是拉起系统页；「用户按了开关」发生在下一页，
+            // 由测试在 resume 之前把 granted 翻过去。
+            return true;
+          default:
+            return null;
+        }
+      });
+    }
+
+    Future<List<String>> tapAdd(WidgetTester tester) async {
+      final created = <String>[];
+      await tester.pumpWidget(MaterialApp(
+        home: SessionListScreen(
+          sessions: const <SessionSummary>[],
+          onCreateInDirectory: (cwd) async => created.add(cwd),
+        ),
+      ));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('workspace-add')));
+      await tester.pumpAndSettle();
+      return created;
+    }
+
+    testWidgets('已经授予：不弹权限框，直接说清这个目录为什么不行', (tester) async {
+      mockHostWithAccess(initialGranted: true);
+      pick = <String, dynamic>{
+        'ok': false,
+        'cancelled': false,
+        'treeId': 'primary:Documents/foo',
+        'reason': 'path-unresolvable',
+        'message': '',
+      };
+      final created = await tapAdd(tester);
+      expect(created, isEmpty);
+      expect(find.byKey(const Key('all-files-access-dialog')), findsNothing);
+      expect(calls, contains('allFilesAccess'));
+      expect(calls, isNot(contains('requestAllFilesAccess')));
+      expect(
+        find.text('该位置无法被应用直接访问，请选择内部存储下的目录，或授予「所有文件访问权限」'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('未授予 + 路径读不了：弹「需要所有文件访问权限」，取消不重试', (tester) async {
+      mockHostWithAccess(initialGranted: false);
+      pick = <String, dynamic>{
+        'ok': false,
+        'cancelled': false,
+        'treeId': 'primary:Documents/foo',
+        'reason': 'path-unresolvable',
+        'message': '',
+      };
+      final created = await tapAdd(tester);
+
+      expect(find.byKey(const Key('all-files-access-dialog')), findsOneWidget);
+      expect(find.text('需要所有文件访问权限'), findsOneWidget);
+      expect(
+        find.text('Android 10 及以上默认只允许访问应用自己的目录。授予「所有文件访问权限」后即可选择存储里的任意文件夹作为工作区。'),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.byKey(const Key('all-files-access-cancel')));
+      await tester.pumpAndSettle();
+
+      expect(created, isEmpty);
+      expect(calls, isNot(contains('requestAllFilesAccess')), reason: '取消不该去拉系统页');
+      expect(calls.where((c) => c == 'pickDirectory').length, 1, reason: '取消不重试选目录');
+      // 取消之后也没有把「读不了」这句甩给用户 —— 他刚刚选了「不去开权限」。
+      expect(find.byType(SnackBar), findsNothing);
+    });
+
+    testWidgets('点「去开启」→ 拉起系统页 → 回来已授权 → 自动重试并建会话', (tester) async {
+      calls = <String>[];
+      granted = false;
+      var picks = 0;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        switch (call.method) {
+          case 'pickDirectory':
+            picks++;
+            if (picks == 1) {
+              return <String, dynamic>{
+                'ok': false,
+                'cancelled': false,
+                'treeId': 'primary:Documents/foo',
+                'reason': 'path-unresolvable',
+                'message': '',
+              };
+            }
+            return <String, dynamic>{
+              'ok': true,
+              'cancelled': false,
+              'path': '/storage/emulated/0/Documents/foo',
+              'treeId': 'primary:Documents/foo',
+            };
+          case 'allFilesAccess':
+            return <String, dynamic>{'granted': granted, 'mode': 'manager', 'api': 34};
+          case 'requestAllFilesAccess':
+            return true;
+          default:
+            return null;
+        }
+      });
+
+      final created = <String>[];
+      await tester.pumpWidget(MaterialApp(
+        home: SessionListScreen(
+          sessions: const <SessionSummary>[],
+          onCreateInDirectory: (cwd) async => created.add(cwd),
+        ),
+      ));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('workspace-add')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('all-files-access-dialog')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('all-files-access-go')));
+      await tester.pump();
+      expect(calls, contains('requestAllFilesAccess'));
+
+      // 用户在系统页里把开关打开了，然后按返回回到 App。
+      granted = true;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+
+      expect(picks, 2, reason: '授权后自动把刚才那次选择重试一遍');
+      expect(created, <String>['/storage/emulated/0/Documents/foo']);
+    });
+
+    testWidgets('点「去开启」但没真的授权：不重试，但把原因说清楚', (tester) async {
+      mockHostWithAccess(initialGranted: false);
+      pick = <String, dynamic>{
+        'ok': false,
+        'cancelled': false,
+        'treeId': 'primary:Documents/foo',
+        'reason': 'path-unresolvable',
+        'message': '',
+      };
+      final created = await tapAdd(tester);
+
+      await tester.tap(find.byKey(const Key('all-files-access-go')));
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+
+      // granted 还是 false：回来只是把状态又查了一遍，重试没有发生。
+      expect(created, isEmpty);
+      expect(find.byKey(const Key('all-files-access-dialog')), findsNothing);
+      expect(calls.where((c) => c == 'pickDirectory').length, 1);
+      expect(calls.where((c) => c == 'allFilesAccess').length, 2, reason: '一次在弹框前，一次在回来之后');
+      expect(
+        find.text('该位置无法被应用直接访问，请选择内部存储下的目录，或授予「所有文件访问权限」'),
+        findsOneWidget,
+        reason: '去过系统页但没授上，原因还得留在屏幕上',
+      );
+    });
+  });
+
+
 
   group('createIn', () {
     test('把 cwd 放进 request，并带回到摘要行', () async {

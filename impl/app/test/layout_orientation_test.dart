@@ -9,6 +9,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:dsh_native/archive_store.dart';
 import 'package:dsh_native/chat_screen.dart';
 import 'package:dsh_native/client.dart';
+import 'package:dsh_native/dsh_icons.dart';
 import 'package:dsh_native/harness_client.dart';
 import 'package:dsh_native/main.dart';
 import 'package:dsh_native/plugin_manager.dart';
@@ -195,10 +196,11 @@ void main() {
       expect(open, findsOneWidget);
       expect(find.byKey(const Key('chat-more')), findsOneWidget);
 
-      // 按钮是「展开侧边栏」（与侧栏收起键同族、反方向），不是「菜单」。
+      // 按钮是「展开侧边栏」（与侧栏收起键同一枚 glyph、水平镜像），不是「菜单」。
       final button = tester.widget<IconButton>(open);
-      expect((button.icon as Icon).icon, Icons.keyboard_double_arrow_right);
-      expect(button.icon, isNot(isA<Icon>().having((i) => i.icon, 'icon', Icons.menu)));
+      final icon = button.icon as DshIcon;
+      expect(icon.glyph.name, DshGlyphs.panelLeft.name);
+      expect(icon.mirrored, isTrue);
       expect(button.tooltip, '展开侧边栏');
 
       await tester.tap(open);

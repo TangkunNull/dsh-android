@@ -4,6 +4,7 @@
 package ai.dsh.harness.phone
 
 import android.content.Context
+import android.os.Build
 import android.os.Process
 import android.util.Log
 import java.io.BufferedInputStream
@@ -398,6 +399,12 @@ object PhoneToolServer {
             // ime-unavailable / ime-switch-failed / ime-commit-timeout 都是可行动的：
             // 归并成 phone-unavailable 会让用户以为「运行时坏了」，实际只是没启用输入法。
             fail(tool, e.code, e.message ?: "输入法提交失败")
+        } catch (e: ScreenCaptureException) {
+            // projection-denied / projection-timeout / projection-failed … 原样透传：
+            // 这些码决定模型下一步（停下来问用户 / 提示重试 / 换档位）。之前落到
+            // 泛化 catch 里变成 phone-unavailable，用户看到的是一句无从下手的
+            // 「执行 screenshot 时出错」。
+            fail(tool, e.code, e.message)
         } catch (e: ShellUnavailableException) {
             fail(tool, e.code, e.message ?: "没有可用的 shell 通道")
         } catch (e: Exception) {
@@ -472,24 +479,32 @@ object PhoneToolServer {
             }
         }
         "key" -> requireService().key(args.optString("key", ""))
-        "screenshot" -> when (settings.screenshotMode) {
+        "screenshot" -> when (ScreenshotPlanner.resolve(settings.screenshotMode, Build.VERSION.SDK_INT)) {
             // 无障碍截图：API 30+ 不需要任何弹窗，这也是默认档位。
-            PhoneSettings.SHOT_A11Y -> requireService().screenshotPngBase64()
+            // ROM 裁掉 takeScreenshot 时（API≥30 也会发生）回退到会话投影。
+            ScreenshotPlanner.Target.A11Y -> screenshotA11yOrFallback(context)
+
+            // API<30 的 a11y 档位会落到这里：自动发起/复用 MediaProjection 会话。
+            // 第一次弹一次系统录屏授权，允许后保持到用户停止。
+            ScreenshotPlanner.Target.PROJECTION_SESSION ->
+                if (settings.screenshotMode == PhoneSettings.SHOT_PROJECTION_SESSION) {
+                    // 授权一次保持到用户停止。没授权过时给 projection-session-inactive，
+                    // 消息里带「去哪里点授权」—— 模型据此提示用户，而不是反复重试。
+                    captureFrameJson(
+                        ScreenCaptureManager.captureSessionFrame(),
+                        settings.screenshotMode,
+                    )
+                } else {
+                    screenshotViaProjectionSession(context)
+                }
 
             // 每次都要一次系统录屏授权：授权 → 前台服务 → projection → 抓一帧 → 释放。
-            PhoneSettings.SHOT_PROJECTION_EACH -> captureFrameJson(
+            ScreenshotPlanner.Target.PROJECTION_EACH -> captureFrameJson(
                 ScreenCaptureManager.captureOnce(context),
                 settings.screenshotMode,
             )
 
-            // 授权一次保持到用户停止。没授权过时给 projection-session-inactive，
-            // 消息里带「去哪里点授权」—— 模型据此提示用户，而不是反复重试。
-            PhoneSettings.SHOT_PROJECTION_SESSION -> captureFrameJson(
-                ScreenCaptureManager.captureSessionFrame(),
-                settings.screenshotMode,
-            )
-
-            else -> throw PhoneActionException(
+            null -> throw PhoneActionException(
                 "phone-screenshot-mode-unknown",
                 "未知的截图方式（${settings.screenshotMode}）：到「设置 → 手机助手 → 截图方式」重选一次",
             )
@@ -634,6 +649,45 @@ object PhoneToolServer {
             "未知工具 $tool：支持 screen / tap / swipe / text / key / screenshot / open_app / apps / foreground，"
                 + "以及虚拟屏的 virtual_open / virtual_close / virtual_screen / virtual_tap / virtual_swipe / virtual_text / virtual_key",
         )
+    }
+
+    /**
+     * 无障碍截图；旧系统 / 没有 takeScreenshot 的 ROM 自动回退到会话投影。
+     *
+     * 只有 `phone-screenshot-unsupported` 才回退：拒绝 / 超时 / 解码失败说明
+     * 无障碍是有能力的、只是这次没成，换成投影会把真正的原因藏起来。
+     */
+    private fun screenshotA11yOrFallback(context: Context): JSONObject {
+        return try {
+            requireService().screenshotPngBase64()
+        } catch (e: PhoneActionException) {
+            if (!ScreenshotPlanner.shouldFallbackToProjection(e.code)) throw e
+            screenshotViaProjectionSession(context)
+        }
+    }
+
+    /**
+     * 自动走「保持录屏授权」的会话链路：没有活跃会话就先发起一次授权。
+     *
+     * 第一次调用会弹一次系统录屏授权（[ScreenCaptureManager.requestConsent] 用
+     * Application 上下文 + `FLAG_ACTIVITY_NEW_TASK` 拉起透明的
+     * `ScreenCaptureActivity`，所以从工具服务——不是 Activity——也能弹），用户允许后
+     * 会话保持到「停止授权」或进程结束；之后的 screenshot 直接抓帧，不再弹窗。
+     *
+     * 用户拒绝 / 超时由 [ScreenCaptureManager] 抛结构化错误（projection-denied /
+     * projection-timeout），这里不吞。
+     */
+    private fun screenshotViaProjectionSession(context: Context): JSONObject {
+        if (!ScreenCaptureManager.isSessionActive()) {
+            // 授权等待预算 12s：Node 侧 phone_screenshot 单次调用超时是 25s，原生还要
+            // 留出前台服务启动（≤5s）与首帧预热（≤8s）的余量。给 60s 的话调用方早已
+            // 超时断开，模型看到的是「调用手机助手超时」而不是结构化的 projection-timeout。
+            ScreenCaptureManager.startSession(context, timeoutMs = 12_000L)
+        }
+        return captureFrameJson(
+            ScreenCaptureManager.captureSessionFrame(),
+            PhoneSettings.SHOT_PROJECTION_SESSION,
+        ).put("fallbackFrom", PhoneSettings.SHOT_A11Y)
     }
 
     /**

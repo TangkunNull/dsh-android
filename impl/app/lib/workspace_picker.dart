@@ -13,8 +13,14 @@
 /// `cwd`、终端 `cd`、fs 工具、ripgrep 全按路径工作。原生侧把 treeId 换算成
 /// `/storage/emulated/0/…` 之后**当场用 `canRead/canWrite` 验证**。Android 10 起
 /// 应用沙箱（scoped storage）不允许用真实路径访问共享存储，所以「选了外部目录却
-/// 回 `path-unresolvable`」是**预期结果**，不是 bug —— 界面该显示可读原因，而不是
-/// 弹一个「未知错误」。
+/// 回 `path-unresolvable`」是**常态**而不是 bug —— 但它**不是死路**：授予
+/// 「所有文件访问权限」（API 30+ `MANAGE_EXTERNAL_STORAGE`，API 28/29
+/// `WRITE_EXTERNAL_STORAGE` + `requestLegacyExternalStorage=true`）之后，同一个
+/// 目录就能读写。所以失败文案要给「授予权限」这条路，而不只是「换个目录」；
+/// 开启入口在原生侧 `ai.dsh/host` 的 `allFilesAccess` / `requestAllFilesAccess`
+/// （封装见下方 [WorkspacePicker.allFilesAccess] /
+/// [WorkspacePicker.requestAllFilesAccess]，流程在 `session_list.dart` 的
+/// `_addWorkspace`）。
 library workspace_picker;
 
 import 'package:flutter/material.dart';
@@ -84,11 +90,33 @@ class WorkspacePickResult {
     );
   }
 
+  /// 能不能把「所有文件访问权限」当成失败的解释。
+  ///
+  /// 两条：
+  ///   * `path-unresolvable` —— 路径映射出来了，但真实路径读不了 / 写不了。
+  ///     这就是 scoped storage 拦住的形态（`canRead/canWrite` 不过），授了全盘
+  ///     权限就通了；
+  ///   * `unknown-volume` 且卷是**本机卷**（`primary:` / `home:`，见原生
+  ///     `TreePaths`）—— 内部存储卷在 `StorageManager` 里没挂载点。网络盘 / 云盘
+  ///     / 拔掉的卡不算：那种情况授什么权限都读不到。
+  bool get isAccessBlocked {
+    if (ok || cancelled) return false;
+    if (reason == WorkspacePickReason.unresolvable) return true;
+    if (reason == WorkspacePickReason.unknownVolume) {
+      final colon = treeId.indexOf(':');
+      if (colon <= 0) return false;
+      final volume = treeId.substring(0, colon).toLowerCase();
+      return volume == 'primary' || volume == 'home';
+    }
+    return false;
+  }
+
   /// 给用户看的一句话。**成功与取消都返回 null**（这两种情况不该有红线）。
   ///
   /// 三档文案的取舍：
-  /// * `path-unresolvable` —— 说清「应用读不了」并指向唯一可行的落点。这是
-  ///   Android 10+ 的常态（scoped storage），所以它必须是最不吓人的一句；
+  /// * `path-unresolvable` —— 说清「应用读不了」并给出两条出路：换到内部存储
+  ///   的目录，或者授予「所有文件访问权限」（Android 10+ 的常态，所以它必须
+  ///   是最不吓人的一句）；
   /// * `unknown-volume` —— 用户选到了网络盘/云盘/已拔出的卡，能自己换一个位置；
   /// * `invalid-path` —— 系统给了个解析不了的东西，重新选一次通常就好了，
   ///   把 treeId 一起说出来（用户截图时能带给我们）。
@@ -98,7 +126,7 @@ class WorkspacePickResult {
       case WorkspacePickReason.unresolvable:
         return message.isNotEmpty
             ? message
-            : '该位置无法被应用直接访问，请选择内部存储下的目录';
+            : '该位置无法被应用直接访问，请选择内部存储下的目录，或授予「所有文件访问权限」';
       case WorkspacePickReason.unknownVolume:
         return message.isNotEmpty
             ? message
@@ -112,6 +140,45 @@ class WorkspacePickResult {
         return '选择目录失败${treeId.isEmpty ? '' : '（$treeId）'}';
     }
   }
+}
+
+/// 「所有文件访问权限」的当前状态（`ai.dsh/host` 的 `allFilesAccess` 回包）。
+///
+/// 原生侧回 `{granted, mode, api}`：
+///
+///   * `mode: 'manager'` —— API ≥ 30，看 `Environment.isExternalStorageManager()`；
+///   * `mode: 'runtime'` —— API < 30，看运行时存储权限是否已授予；
+///   * `mode: 'unknown'` / `api == 0` —— 没有这条通道（桌面 / 测试 / 旧版原生壳）。
+///
+/// 没有通道时 [granted] 是 **true**：那条路本来就没有 scoped storage 这回事，
+/// 桌面与 widget 测试也不该被一道权限弹框挡住。
+class AllFilesAccess {
+  final bool granted;
+
+  /// `manager`（API ≥ 30）/ `runtime`（API < 30）/ `unknown`（通道不在）。
+  final String mode;
+
+  /// 设备 API 级别（0 = 不知道）。
+  final int api;
+
+  const AllFilesAccess({required this.granted, this.mode = 'unknown', this.api = 0});
+
+  /// 通道不在时的默认值：当成已授权，不阻塞流程。
+  static const AllFilesAccess notApplicable = AllFilesAccess(granted: true);
+
+  factory AllFilesAccess.fromMap(Map<String, dynamic>? map) {
+    if (map == null) return notApplicable;
+    final mode = map['mode'];
+    final api = map['api'];
+    return AllFilesAccess(
+      granted: map['granted'] == true,
+      mode: mode is String && mode.isNotEmpty ? mode : 'unknown',
+      api: api is num ? api.toInt() : 0,
+    );
+  }
+
+  @override
+  String toString() => 'AllFilesAccess(granted=$granted, mode=$mode, api=$api)';
 }
 
 /// `ai.dsh/host` 上的 `pickDirectory`。
@@ -152,6 +219,40 @@ class WorkspacePicker {
         reason: e.code,
         message: e.message ?? '打不开目录选择器',
       );
+    }
+  }
+
+  /// 查「所有文件访问权限」授没授。
+  ///
+  /// 通道不在（`MissingPluginException`）或回 null 都当**已授予**：桌面与测试
+  /// 没有 scoped storage 这回事，不该被一道权限弹框挡住；旧版原生壳同样不该
+  /// 因为不认识这个方法就卡死选目录流程。
+  Future<AllFilesAccess> allFilesAccess() async {
+    try {
+      final map = await channel.invokeMapMethod<String, dynamic>('allFilesAccess');
+      return AllFilesAccess.fromMap(map);
+    } on MissingPluginException {
+      return AllFilesAccess.notApplicable;
+    } on PlatformException {
+      // 原生侧读不到状态（极少见）时不要卡住用户：当成已授权，让他去选。
+      return AllFilesAccess.notApplicable;
+    }
+  }
+
+  /// 拉起「所有文件访问权限」的授予入口。
+  ///
+  /// 原生侧：API ≥ 30 打开 `ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION`，
+  /// API < 30 弹运行时权限申请。返回值是**是否成功拉起**（API < 30 时是授权
+  /// 结果本身）—— `true` 之后仍要等 App 回到前台再查一次 [allFilesAccess]，
+  /// 因为系统页里的授权结果不会从这里回包。
+  Future<bool> requestAllFilesAccess() async {
+    try {
+      final ok = await channel.invokeMethod<bool>('requestAllFilesAccess');
+      return ok == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
     }
   }
 }

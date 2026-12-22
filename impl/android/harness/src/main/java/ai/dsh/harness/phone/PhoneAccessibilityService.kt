@@ -410,7 +410,7 @@ class PhoneAccessibilityService : AccessibilityService() {
             method.invoke(this, Display.DEFAULT_DISPLAY, mainExecutor, callback) as? Boolean
         } catch (e: NoSuchMethodException) {
             throw PhoneActionException(
-                "phone-screenshot-unsupported",
+                CODE_A11Y_UNSUPPORTED,
                 "这个 ROM 的 AccessibilityService 没有 takeScreenshot 方法（API ${Build.VERSION.SDK_INT}）：只能走 MediaProjection",
             )
         } catch (e: ReflectiveOperationException) {
@@ -441,9 +441,9 @@ class PhoneAccessibilityService : AccessibilityService() {
     fun screenshotPngBase64(): JSONObject {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             throw PhoneActionException(
-                "phone-screenshot-unsupported",
+                CODE_A11Y_UNSUPPORTED,
                 "此系统版本不支持无障碍截图（需要 Android 11 / API 30 及以上；当前 API ${Build.VERSION.SDK_INT}）。"
-                    + "把「设置 → 手机助手 → 截图方式」改成「每次录屏授权」或「保持录屏授权直到关闭」后重试",
+                    + "截屏工具会自动改用 MediaProjection 会话（首次弹一次录屏授权）",
             )
         }
         val latch = CountDownLatch(1)

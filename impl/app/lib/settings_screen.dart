@@ -278,6 +278,12 @@ class SettingsScreen extends StatefulWidget {
   /// 面板与窗口边缘的间距（上游那条 `100vh - 2*gap` 里的 gap）。
   static const double panelGap = 24;
 
+  /// 首次打开时落在哪个分区（`kSettingsSections` 里的 id）。null = 「通用设置」。
+  ///
+  /// 侧栏账号菜单的「登录 DeepSeek 账号」靠它直接落到 `account` 分区 ——
+  /// 用户点的就是「登录」，再让他在设置里找一遍「账号与余额」是多余的一步。
+  final String? initialSection;
+
   const SettingsScreen({
     super.key,
     required this.registry,
@@ -294,6 +300,7 @@ class SettingsScreen extends StatefulWidget {
     this.permissionsClient,
     this.accountTimings = AccountFlowTimings.production,
     this.onCreateSessionWithDraft,
+    this.initialSection,
   });
 
   @override
@@ -348,7 +355,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// 当前分区。默认打开「通用设置」—— 上游那里是设置面板的默认落点
   /// （order 表只给了顺序，没给默认选中项；账号分区虽然现在有「登录」这个
   /// 主动作，但它不是每次进设置都要做的事，落在通用设置上更直接）。
-  String _activeId = 'general';
+  /// 显式指定了 [SettingsScreen.initialSection] 时以它为准。
+  late String _activeId = widget.initialSection ?? 'general';
 
   /// The host channel is the only place that knows the app's filesDir, so the
   /// endpoint config is read and written there. Key material never crosses this

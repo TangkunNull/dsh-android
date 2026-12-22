@@ -4,7 +4,8 @@
 /// 但手机上放不下一列固定侧栏，所以同一份内容两种落法：
 ///
 /// * 窄屏 —— 底部全高抽屉，从聊天页的终端按钮拉起；
-/// * 宽屏（≥ 720dp）—— 右侧固定一列，聊天与终端并排。
+/// * 宽屏（≥ 720dp）—— 右侧一列，聊天与终端并排（**默认收起**，由聊天页
+///   AppBar 上那颗键开关，见 `chat_screen.dart` 的 `_workspaceOpen`）。
 ///
 /// 两种落法共用 [WorkspacePanel]，因为里面装什么与怎么摆是两件事：后者是
 /// 布局问题，前者是能力问题。
@@ -236,7 +237,10 @@ class _Notice extends StatelessWidget {
   }
 }
 
-/// 拉出工作台。窄屏走底部全高抽屉，宽屏什么都不做（那一边是固定列）。
+/// 拉出工作台（**窄屏**那条路）。
+///
+/// 宽屏（≥720）不走这里 —— 那里的工作台是右侧可开关的一列（`chat_screen.dart`
+/// 的 `_workspaceOpen`，默认收起）。只有放不下一列 340 的窄屏才从底部拉抽屉。
 Future<void> showWorkspaceSheet(BuildContext context, HarnessBridge? bridge, String? sessionId) {
   return showModalBottomSheet<void>(
     context: context,

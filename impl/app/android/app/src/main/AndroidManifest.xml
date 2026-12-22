@@ -1,4 +1,5 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <!--
@@ -23,11 +24,33 @@
       但主 APK 的权限清单是用户装包前唯一能看到的那一份，让它自己写清楚。
     -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!--
+      工作区目录选择器需要按「真实路径」读写用户选中的目录（会话 cwd / 终端 cd /
+      fs 工具 / ripgrep 都用真实路径，SAF 的 content:// 满足不了）。
+
+      * API 30+：MANAGE_EXTERNAL_STORAGE（「所有文件访问权限」），由用户在系统
+        设置页里手动授予；`tools:ignore="ScopedStorage"` 是因为这里就是**有意**
+        绕开 scoped storage，Lint 的提示不适用于本场景。
+      * API 28/29：传统的 READ/WRITE_EXTERNAL_STORAGE 运行时权限 + 下面的
+        `requestLegacyExternalStorage="true"`（让 Android 10 走 legacy 存储模型，
+        /storage/emulated/0 下的目录 canRead/canWrite 才为真）。
+        WRITE 只声明到 API 29；READ 到 API 32（33+ 改用媒体权限，这里不需要）。
+    -->
+    <uses-permission
+        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="29" />
 
     <application
         android:label="DSH Android"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
+        android:requestLegacyExternalStorage="true"
         android:usesCleartextTraffic="true"
         android:theme="@style/LaunchTheme">
         <!--

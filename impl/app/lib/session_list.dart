@@ -25,7 +25,10 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'archive_store.dart';
+import 'account_menu.dart';
+import 'account_store.dart';
 import 'brand_mark.dart';
+import 'dsh_icons.dart';
 import 'dsh_tokens.dart';
 import 'harness_client.dart';
 import 'plugin_center.dart';
@@ -265,9 +268,12 @@ enum _OrderBy { updated, manual }
 /// [all]。
 enum _ArchiveFilter { all, unarchived, archived }
 
-/// 当前打开的面板（决定哪一行有选中底色）。页面是压栈的，所以这个值在
-/// `push` 之前置上、返回时清掉。
-enum _Panel { plugins, schedules }
+/// 侧栏面板列表里的两个全局面板。
+///
+/// 宽屏时**不压栈** —— 主区域切换（原版就是"侧栏保持可见、右侧主内容区换成
+/// 插件/自动化任务页"，见 `dsh-client-ui-layout` 的 `selectPanel`）；窄屏（手机
+/// 竖屏抽屉）仍是一整页压栈。谁负责压栈由 [SessionListScreen.onOpenPanel] 决定。
+enum SessionPanel { plugins, schedules }
 
 class SessionListScreen extends StatefulWidget {
   final List<SessionSummary> sessions;
@@ -336,6 +342,26 @@ class SessionListScreen extends StatefulWidget {
   /// 列表行为与未归档时一致，不假装能归档。
   final ArchiveStore? archive;
 
+  /// 账号状态（侧栏左下角的头像 / 菜单读它）。
+  ///
+  /// null = 没有账号数据源（桌面 / 某些测试）：显示省略号 + 「更多」。
+  final AccountStore? account;
+
+  /// 菜单里的「登录 DeepSeek 账号」：落到设置页的账号分区。
+  final VoidCallback? onOpenAccount;
+
+  /// 面板行的接管者（**只有宽屏主壳会传**）。
+  ///
+  /// 非 null 时点「插件 / 自动化任务」不压栈，而是回调给外壳 —— 外壳把右侧主
+  /// 内容区换成那一页，侧栏保持可见（原版行为）。[focusDiscover] 只在
+  /// 「更多 → 浏览更多插件」时为 true（插件页直接落在市场/发现页）。
+  final void Function(SessionPanel panel, {bool focusDiscover})? onOpenPanel;
+
+  /// 当前激活的面板（宽屏由主壳的 `_panel` 驱动选中高亮）。null = 对话区。
+  ///
+  /// 窄屏压栈时值为 null，选中态退回本页自己的 `_pushedPanel`。
+  final SessionPanel? activePanel;
+
   const SessionListScreen({
     super.key,
     required this.sessions,
@@ -357,13 +383,17 @@ class SessionListScreen extends StatefulWidget {
     this.slotInfo,
     this.store,
     this.archive,
+    this.account,
+    this.onOpenAccount,
+    this.onOpenPanel,
+    this.activePanel,
   });
 
   @override
   State<SessionListScreen> createState() => _SessionListScreenState();
 }
 
-class _SessionListScreenState extends State<SessionListScreen> {
+class _SessionListScreenState extends State<SessionListScreen> with WidgetsBindingObserver {
   String _query = '';
 
   /// 搜索框是否展开。上游是「点放大镜才把输入框撑开」，常驻一个输入框会占掉
@@ -393,12 +423,25 @@ class _SessionListScreenState extends State<SessionListScreen> {
 
   bool _orderLoaded = false;
 
-  _Panel? _activePanel;
+  /// 窄屏压栈形态下「当前面板是哪一行」。宽屏由主壳的 [SessionListScreen.activePanel]
+  /// 驱动，这个值不参与。
+  SessionPanel? _pushedPanel;
+
+  /// 等 App 回到前台的一次等待（「去开启」全盘权限之后重新查授权）。
+  ///
+  /// 系统授权页的**授权结果不会从 `requestAllFilesAccess` 回包**，只能等 App
+  /// resumed 之后再查一次 `allFilesAccess`。同一时刻只可能有一次等待。
+  Completer<void>? _resumeWaiter;
+
+  /// 上面那次等待的兜底定时器。
+  Timer? _resumeTimer;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     widget.archive?.addListener(_onArchiveChanged);
+    widget.account?.addListener(_onAccountChanged);
     unawaited(_loadLocalState());
   }
 
@@ -407,12 +450,29 @@ class _SessionListScreenState extends State<SessionListScreen> {
     if (mounted) setState(() {});
   }
 
+  /// 账号状态变了（设置页里登录 / 退出、侧栏里退出成功）就重绘启动器。
+  void _onAccountChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) return;
+    final waiter = _resumeWaiter;
+    _resumeWaiter = null;
+    if (waiter != null && !waiter.isCompleted) waiter.complete();
+  }
+
   @override
   void didUpdateWidget(covariant SessionListScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.archive != widget.archive) {
       oldWidget.archive?.removeListener(_onArchiveChanged);
       widget.archive?.addListener(_onArchiveChanged);
+    }
+    if (oldWidget.account != widget.account) {
+      oldWidget.account?.removeListener(_onAccountChanged);
+      widget.account?.addListener(_onAccountChanged);
     }
     // 列表变了（新建 / 刷新 / 后端推了新会话）且当前就在手动排序：把新成员
     // 收进顺序里。放在 didUpdateWidget 而不是 build 里，是因为它会写盘 ——
@@ -424,6 +484,12 @@ class _SessionListScreenState extends State<SessionListScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _resumeTimer?.cancel();
+    _resumeTimer = null;
+    if (_resumeWaiter != null && !_resumeWaiter!.isCompleted) _resumeWaiter!.complete();
+    _resumeWaiter = null;
+    widget.account?.removeListener(_onAccountChanged);
     widget.archive?.removeListener(_onArchiveChanged);
     _search.dispose();
     _searchFocus.dispose();
@@ -574,7 +640,7 @@ class _SessionListScreenState extends State<SessionListScreen> {
           Expanded(child: _body(items, t)),
           if (widget.embedded) ...[
             Divider(height: 1, thickness: DshTokens.hairline, color: t.borderL1),
-            _settingsRow(context, t),
+            _settingsRow(),
           ],
         ],
       ),
@@ -609,7 +675,7 @@ class _SessionListScreenState extends State<SessionListScreen> {
           if (!widget.embedded && widget.onOpenSettings != null)
             IconButton(
               key: const Key('open-settings'),
-              icon: Icon(Icons.settings_outlined, size: 18, color: t.labelTertiary),
+              icon: DshIcon(DshGlyphs.settings, size: 18, color: t.labelTertiary),
               onPressed: widget.onOpenSettings,
               tooltip: '设置',
               visualDensity: VisualDensity.compact,
@@ -617,7 +683,9 @@ class _SessionListScreenState extends State<SessionListScreen> {
           if (widget.onCollapse != null)
             IconButton(
               key: const Key('sidebar-collapse'),
-              icon: Icon(Icons.keyboard_double_arrow_left, size: 16, color: t.labelTertiary),
+              // 上游收起键是 `IconPanelLeftOutlineRegular size:16`
+              // （dsh-client-ui-sidebar/lib/client.js:396）。
+              icon: DshIcon(DshGlyphs.panelLeft, size: 16, color: t.labelTertiary),
               onPressed: widget.onCollapse,
               tooltip: '收起侧栏',
               visualDensity: VisualDensity.compact,
@@ -650,7 +718,9 @@ class _SessionListScreenState extends State<SessionListScreen> {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(Icons.add, size: 16, color: t.labelPrimary),
+                // 上游展开态侧栏的新会话按钮用 `IconNewChatOutlineMedium size:14`
+                // （`dsh-client-ui-sidebar/lib/client.js:495`）。
+                DshIcon(DshGlyphs.newChat, size: 14, stroke: kDshStrokeMedium, color: t.labelPrimary),
                 const SizedBox(width: 6),
                 Text(
                   '新建会话',
@@ -684,17 +754,17 @@ class _SessionListScreenState extends State<SessionListScreen> {
         children: [
           _PanelRow(
             key: const Key('panel-plugins'),
-            icon: Icons.widgets_outlined,
+            icon: DshGlyphs.pluginPinwheel,
             label: '插件',
-            active: _activePanel == _Panel.plugins,
+            active: _panelActive(SessionPanel.plugins),
             onTap: () => unawaited(_openPlugins()),
           ),
           const SizedBox(height: 2), // `.panelList{gap:2px}`
           _PanelRow(
             key: const Key('panel-schedules'),
-            icon: Icons.schedule,
+            icon: DshGlyphs.clock,
             label: '自动化任务',
-            active: _activePanel == _Panel.schedules,
+            active: _panelActive(SessionPanel.schedules),
             onTap: () => unawaited(_openSchedules()),
           ),
           const SizedBox(height: 2),
@@ -705,11 +775,11 @@ class _SessionListScreenState extends State<SessionListScreen> {
             key: _moreRowKey,
             child: _PanelRow(
               key: const Key('panel-more'),
-              icon: Icons.apps,
+              icon: DshGlyphs.appsAdd,
               label: '更多',
               active: false,
               // 「更多」不是一个页面，是列表末尾的弹出菜单（上游 `.moreMenu{width:288px}`）。
-              trailing: Icon(Icons.expand_more, size: 14, color: t.labelTertiary),
+              trailing: DshIcon(DshGlyphs.chevronDown, size: 14, color: t.labelTertiary),
               onTap: () => unawaited(_showMoreMenu()),
             ),
           ),
@@ -717,6 +787,10 @@ class _SessionListScreenState extends State<SessionListScreen> {
       ),
     );
   }
+
+  /// 这一行当前是否高亮。宽屏由外壳的 `_panel` 说了算（面板在主区域里，选中态
+  /// 得跟着主区域走）；窄屏压栈时退回本页自己的 `_pushedPanel`。
+  bool _panelActive(SessionPanel panel) => (widget.activePanel ?? _pushedPanel) == panel;
 
   /// 「更多」菜单：两项，没有第三个。
   ///
@@ -744,7 +818,7 @@ class _SessionListScreenState extends State<SessionListScreen> {
           child: SizedBox(
             width: 256, // 上游 `.moreMenu{width:288px}` 减去两侧 16 的内边距
             child: Row(children: [
-              Icon(Icons.widgets_outlined, size: 16, color: DshTokens.of(context).labelSecondary),
+              DshIcon(DshGlyphs.pluginPinwheel, size: 16, color: DshTokens.of(context).labelSecondary),
               const SizedBox(width: 8),
               Text('浏览更多插件', style: TextStyle(fontSize: 13.5, color: DshTokens.of(context).labelPrimary)),
             ]),
@@ -756,7 +830,7 @@ class _SessionListScreenState extends State<SessionListScreen> {
           child: SizedBox(
             width: 256,
             child: Row(children: [
-              Icon(Icons.add, size: 16, color: DshTokens.of(context).labelSecondary),
+              DshIcon(DshGlyphs.plus, size: 16, color: DshTokens.of(context).labelSecondary),
               const SizedBox(width: 8),
               Text('创建你的插件', style: TextStyle(fontSize: 13.5, color: DshTokens.of(context).labelPrimary)),
             ]),
@@ -784,8 +858,14 @@ class _SessionListScreenState extends State<SessionListScreen> {
   final GlobalKey _moreRowKey = GlobalKey();
 
   Future<void> _openPlugins({bool focusDiscover = false}) async {
+    final takeover = widget.onOpenPanel;
+    if (takeover != null) {
+      // 宽屏：主区域切换（侧栏保持可见），不压栈 —— 见 [SessionListScreen.onOpenPanel]。
+      takeover(SessionPanel.plugins, focusDiscover: focusDiscover);
+      return;
+    }
     await _pushPanel(
-      _Panel.plugins,
+      SessionPanel.plugins,
       PluginCenterScreen(
         bridge: widget.bridge,
         registry: widget.registry,
@@ -799,17 +879,22 @@ class _SessionListScreenState extends State<SessionListScreen> {
   }
 
   Future<void> _openSchedules() async {
-    await _pushPanel(_Panel.schedules, SchedulesPage(bridge: widget.bridge));
+    final takeover = widget.onOpenPanel;
+    if (takeover != null) {
+      takeover(SessionPanel.schedules);
+      return;
+    }
+    await _pushPanel(SessionPanel.schedules, SchedulesPage(bridge: widget.bridge));
   }
 
   /// 压栈并维护面板的选中态。选中态在返回时清掉：返回之后用户站在侧栏上，
   /// 没有「当前面板」可言，留着底色会让人以为还停在那页。
-  Future<void> _pushPanel(_Panel panel, Widget page) async {
-    setState(() => _activePanel = panel);
+  Future<void> _pushPanel(SessionPanel panel, Widget page) async {
+    setState(() => _pushedPanel = panel);
     try {
       await Navigator.of(context).push<void>(MaterialPageRoute(builder: (_) => page));
     } finally {
-      if (mounted) setState(() => _activePanel = null);
+      if (mounted) setState(() => _pushedPanel = null);
     }
   }
 
@@ -923,7 +1008,7 @@ class _SessionListScreenState extends State<SessionListScreen> {
           const Spacer(),
           _HeaderAction(
             key: const Key('workspace-search'),
-            icon: Icons.search,
+            glyph: DshGlyphs.search,
             size: 14,
             tooltip: '搜索会话',
             onTap: () => setState(() => _searchOpen = true),
@@ -933,18 +1018,18 @@ class _SessionListScreenState extends State<SessionListScreen> {
             key: _viewOptionsKey,
             child: _HeaderAction(
               key: const Key('workspace-view-options'),
-              icon: Icons.tune,
-              size: 17,
+              glyph: DshGlyphs.slidersTwo,
+              size: 16,
               tooltip: '视图选项',
               onTap: () => unawaited(_showViewOptions()),
             ),
           ),
           const SizedBox(width: 4),
-          // 上游是 `IconProjectAddOutlineRegular`（项目+加号），Material 里最接近的
-          // 是「新建文件夹」。
+          // 上游是 `IconProjectAddOutlineRegular`（项目+加号），尺寸 wide ? 16 : 18
+          // —— 展开的侧栏就是 wide，取 16（dsh-client-ui-workspace/lib/client.js:4039）。
           _HeaderAction(
             key: const Key('workspace-add'),
-            icon: Icons.create_new_folder_outlined,
+            glyph: DshGlyphs.projectAdd,
             size: 16,
             tooltip: '添加工作区',
             onTap: () => unawaited(_addWorkspace()),
@@ -968,7 +1053,7 @@ class _SessionListScreenState extends State<SessionListScreen> {
           SizedBox(
             width: 28,
             height: 32,
-            child: Icon(Icons.search, size: 11, color: t.labelCaption),
+            child: Center(child: DshIcon(DshGlyphs.search, size: 11, color: t.labelCaption)),
           ),
           Expanded(
             child: TextField(
@@ -1001,7 +1086,7 @@ class _SessionListScreenState extends State<SessionListScreen> {
                   _searchOpen = false;
                 });
               },
-              child: Icon(Icons.close, size: 13, color: t.labelSecondary),
+              child: Center(child: DshIcon(DshGlyphs.close, size: 13, color: t.labelSecondary)),
             ),
           ),
         ],
@@ -1177,43 +1262,137 @@ class _SessionListScreenState extends State<SessionListScreen> {
   /// * 选到目录 → 把路径交给 [SessionListScreen.onCreateInDirectory]（实现方用
   ///   `session/create` 的 `cwd` 建会话并进入对话）；
   /// * 用户取消 → **静默返回**。取消是一次正常操作，报错只会让人以为点错了；
-  /// * 选不了（`path-unresolvable` 等）→ 一句可读原因。Android 10 起应用沙箱
-  ///   不允许用真实路径访问共享存储，这是**预期结果**而不是 bug，所以文案要说清
-  ///   「换个位置」而不是「出错了」。
+  /// * 选不了（`path-unresolvable` / 本机卷 `unknown-volume`）→ 两句之一：
+  ///   - 「所有文件访问权限」没授 → 弹框引导去开启（这是 Android 10+ scoped
+  ///     storage 的常态，**授了就能选**，不该让用户以为这台设备不支持）；
+  ///   - 已经授过了 → 一句可读原因（这时才真是这个目录不行）。
   Future<void> _addWorkspace() async {
     final create = widget.onCreateInDirectory;
     if (create == null) {
       _toast('这个界面没有新建工作区的入口');
       return;
     }
-    final result = await const WorkspacePicker().pick();
+    await _pickWorkspaceInto(create, const WorkspacePicker());
+  }
+
+  /// 选目录的完整流程（[retried] = 已经为「授予权限」重试过一次）。
+  ///
+  /// 递归只可能深一层：`retried` 之后同一个失败不会再弹框，直接给原因 —— 否则
+  /// 用户点了「去开启」但没真的授，回来会被同一个弹框困住。
+  Future<void> _pickWorkspaceInto(
+    Future<void> Function(String cwd) create,
+    WorkspacePicker picker, {
+    bool retried = false,
+  }) async {
+    final result = await picker.pick();
     if (!mounted) return;
     if (result.cancelled) return;
     final path = result.path;
-    if (path == null) {
-      final reason = result.failureText;
-      if (reason != null) _toast(reason);
+    if (path != null) {
+      await create(path);
       return;
     }
-    await create(path);
+    if (!retried && result.isAccessBlocked) {
+      final access = await picker.allFilesAccess();
+      if (!mounted) return;
+      if (!access.granted) {
+        final granted = await _guideAllFilesAccess(picker);
+        if (!mounted) return;
+        if (granted == true) {
+          // 授权成功：自动把刚才那次选择重试一遍（用户刚才选的就是想要的目录）。
+          await _pickWorkspaceInto(create, picker, retried: true);
+          return;
+        }
+        // null = 用户点了「取消」，不去开权限 —— 不再把原因甩给他；
+        // false = 去了但没真的授上，落到下面把原因说清楚（保持提示）。
+        if (granted == null) return;
+      }
+    }
+    final reason = result.failureText;
+    if (reason != null) _toast(reason);
   }
 
-  Widget _settingsRow(BuildContext context, DshTokens t) {
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        key: const Key('open-settings'),
-        onTap: widget.onOpenSettings,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 11, 16, 12),
-          child: Row(
-            children: [
-              Icon(Icons.settings_outlined, size: 16, color: t.labelSecondary),
-              const SizedBox(width: 9),
-              Text('设置', style: TextStyle(fontSize: DshTokens.fontSecondary, color: t.labelSecondary)),
-            ],
-          ),
+  /// 弹「需要所有文件访问权限」并引导去开启。
+  ///
+  /// 返回三态：`true` = 已授予；`false` = 去过系统页但没授上；`null` = 用户点了
+  /// 「取消」（或者没拉起系统页）—— 调用方据此决定是重试、提示还是什么都不说。
+  ///
+  /// 系统授权页的授权结果不会从 `requestAllFilesAccess` 回包（API ≥ 30 只是拉起
+  /// 设置页），所以这里要等 App resumed（[WidgetsBindingObserver]）之后再查一次
+  /// `allFilesAccess`。
+  Future<bool?> _guideAllFilesAccess(WorkspacePicker picker) async {
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        key: const Key('all-files-access-dialog'),
+        title: const Text('需要所有文件访问权限'),
+        content: const Text(
+          'Android 10 及以上默认只允许访问应用自己的目录。授予「所有文件访问权限」后即可选择存储里的任意文件夹作为工作区。',
         ),
+        actions: [
+          TextButton(
+            key: const Key('all-files-access-cancel'),
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            key: const Key('all-files-access-go'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('去开启'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || go != true) return null;
+    // 等待必须在**拉起系统页之前**挂上：拉起本身是异步的，有些设备把授权页做成
+    // 半透明 Activity，主 Activity 根本不 pause，resumed 事件会在 `await` 期间
+    // 就过去 —— 先挂上才不会漏掉它。
+    final waiter = _beginResumeWait();
+    try {
+      final started = await picker.requestAllFilesAccess();
+      if (!mounted) return null;
+      if (!started) return false;
+      await waiter;
+    } finally {
+      _endResumeWait();
+    }
+    if (!mounted) return null;
+    final access = await picker.allFilesAccess();
+    return access.granted;
+  }
+
+  /// 开始等 App 回到前台。超时只是兜底（永远收不到 resumed 的 ROM），
+  /// 定时器在 [_endResumeWait] 里 cancel —— `flutter_test` 对测试结束时还挂着的
+  /// Timer 会直接报错，留一个 30 秒的定时器会把无关的用例拖下水。
+  Future<void> _beginResumeWait() {
+    final waiter = Completer<void>();
+    _resumeWaiter = waiter;
+    _resumeTimer?.cancel();
+    _resumeTimer = Timer(const Duration(seconds: 30), () {
+      if (!waiter.isCompleted) waiter.complete();
+    });
+    return waiter.future;
+  }
+
+  void _endResumeWait() {
+    _resumeTimer?.cancel();
+    _resumeTimer = null;
+    _resumeWaiter = null;
+  }
+
+  /// 侧栏左下角：原版 `settings.launcher` 位置的账号入口（`AccountMenu`）。
+  ///
+  /// 之前这里是一行「设置」（齿轮 + 文字，点了直接进设置页）。原版那个位置是
+  /// **账号头像**：已登录显示圆形头像 + 名字，未登录显示省略号 + 「更多」，点开
+  /// 才是菜单（设置 / 登录 DeepSeek 账号 或 退出登录）。见 `account_menu.dart`。
+  Widget _settingsRow() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(8, 4, 8, 6),
+      child: AccountLauncher(
+        triggerKey: const Key('account-launcher'),
+        account: widget.account,
+        onOpenSettings: widget.onOpenSettings,
+        onOpenAccount: widget.onOpenAccount,
       ),
     );
   }
@@ -1383,7 +1562,9 @@ class _SessionListScreenState extends State<SessionListScreen> {
 /// 取自 [DshTokens.interactiveHover]），**选中与 hover 同色** —— 上游就是这么定的，
 /// 不要再给选中态另配一个更重的颜色。
 class _PanelRow extends StatefulWidget {
-  final IconData icon;
+  /// 上游 glyph（`ICON_ARTWORK` 里的名字）。展开的侧栏这一列是 16px
+  /// （`dsh-client-ui-sidebar/lib/client.js:223` 的 `size: wide ? 16 : 18`）。
+  final DshGlyph icon;
   final String label;
   final bool active;
   final VoidCallback? onTap;
@@ -1424,7 +1605,7 @@ class _PanelRowState extends State<_PanelRow> {
             padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
             child: Row(
               children: [
-                Icon(widget.icon, size: 18, color: t.labelPrimary),
+                DshIcon(widget.icon, size: 16, color: t.labelPrimary),
                 const SizedBox(width: 6), // `gap:6px`
                 Expanded(
                   child: Text(
@@ -1447,12 +1628,12 @@ class _PanelRowState extends State<_PanelRow> {
 /// 工作区头上一颗 28×28 的图标按钮（上游 `.iconButton{width:28px;height:28px}`，
 /// 圆角 8、静息无底色、hover 上 `interactive-bg-hover`）。
 class _HeaderAction extends StatelessWidget {
-  final IconData icon;
+  final DshGlyph glyph;
   final double size;
   final String tooltip;
   final VoidCallback? onTap;
 
-  const _HeaderAction({super.key, required this.icon, required this.size, required this.tooltip, this.onTap});
+  const _HeaderAction({super.key, required this.glyph, required this.size, required this.tooltip, this.onTap});
 
   @override
   Widget build(BuildContext context) {
@@ -1466,7 +1647,7 @@ class _HeaderAction extends StatelessWidget {
         child: SizedBox(
           width: 28,
           height: 28,
-          child: Center(child: Icon(icon, size: size, color: t.labelSecondary)),
+          child: Center(child: DshIcon(glyph, size: size, color: t.labelSecondary)),
         ),
       ),
     );
@@ -1479,8 +1660,8 @@ class _HeaderAction extends StatelessWidget {
 ///                padding:0 12px;font-size:13px;line-height:20px;color:label-tertiary}`
 ///   `.emptyState>svg{color:label-caption;margin-bottom:4px}`（图标 24）
 ///
-/// 图标用 `IconQueueOutlineRegular` 的 Material 对应物：上游是一个「三行列表」
-/// 轮廓图标，Material 里最接近的是 `Icons.subject`。
+/// 图标用上游 `IconQueueOutlineRegular`（`queue-outline`，size 24）—— 就是图标集
+/// 里那个「三行轮廓」字形，不再是 Material 的 `subject`。
 ///
 /// 外面套 ListView 而不是裸 Column：那 80px 的 margin-top 在横屏的矮窗口里会
 /// 撑破可用高度（侧栏自己已经吃掉 200 多 px），滚动容器让它在任何高度都不溢出。
@@ -1497,7 +1678,7 @@ class _EmptyState extends StatelessWidget {
         Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.subject, size: 24, color: t.labelCaption),
+            DshIcon(DshGlyphs.queue, size: 24, color: t.labelCaption),
             const SizedBox(height: 12), // svg 的 margin-bottom 4 + flex gap 8
             Text(
               text,
@@ -1550,8 +1731,8 @@ class _GroupHeaderRow extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 8),
           child: Row(
             children: [
-              Icon(
-                header.expanded ? Icons.expand_more : Icons.chevron_right,
+              DshIcon(
+                header.expanded ? DshGlyphs.chevronDown : DshGlyphs.chevronRight,
                 size: 14,
                 color: t.labelTertiary,
               ),

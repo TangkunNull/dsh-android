@@ -413,7 +413,9 @@ function apply(ctx) {
     name: 'phone_screenshot',
     description:
       '截取当前屏幕。成功时返回图片（或图片文件路径）；失败会说明原因：'
-      + 'Android 10 及以下没有无障碍截图，MediaProjection 模式需要系统录屏授权（下一轮接入）。'
+      + 'Android 11 及以上默认走无障碍截图，直接截、不弹窗；Android 10 及以下首次会自动'
+      + '弹一次系统录屏授权并保持（用户拒绝或超时返回 projection-denied / projection-timeout，'
+      + '可再问用户是否允许录屏）。'
       + '禁止在密码、验证码、支付、系统设置界面截图 —— 这些界面交还用户。'
       + RULES,
     parameters: {},

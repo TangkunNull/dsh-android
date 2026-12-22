@@ -2,6 +2,13 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!--
+      前台服务基础权限（API 28+ 必须有；API 29 的 mediaProjection 类型也依赖它）。
+      app / probe 的清单里也声明了；库模块自己写一份，单独编库时（或别的壳集成）
+      才不会因为合并结果取决于宿主而缺这一条。
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+
+    <!--
       录屏（MediaProjection）用的前台服务类型权限。
 
       targetSdk 34+ 时，`startForeground(type=mediaProjection)` 没有这条声明会直接

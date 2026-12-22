@@ -157,7 +157,13 @@ object ScreenCaptureManager {
         // 预热：等第一帧，让「已授权」这个状态是**真的能截**，而不是「授权的
         // 对象建好了但 VirtualDisplay 还没出画面」。失败不致命：有些 ROM 首帧要
         // 一两秒，而用户点完授权就想看到状态变化。
-        runCatching { created.grab(FIRST_FRAME_TIMEOUT_MS) }
+        //
+        // 用 warmUp 而不是 grab：grab 会把这一帧取走并回收，紧接着的
+        // captureSessionFrame（Android 10 及以下 a11y 档位自动回退时，
+        // startSession 成功之后立刻就要抓帧）如果画面是静止的，ImageReader 不会
+        // 再产出新帧，就会白白等满 SESSION_FRAME_TIMEOUT_MS 然后报 projection-timeout。
+        // warmUp 等到有帧就返回、把帧留在 latest 里给下一次 grab。
+        runCatching { created.warmUp(FIRST_FRAME_TIMEOUT_MS) }
         return true
     }
 
@@ -370,6 +376,26 @@ object ScreenCaptureManager {
         private var closed = false
 
         fun isAlive(): Boolean = !closed
+
+        /**
+         * 等到「至少有一帧可用」就返回，**不**取走那一帧（帧留在 `latest` 里）。
+         *
+         * 只用于 [startSession] 的预热：紧接着第一次 [grab] 能立刻拿到这一帧。
+         * 超时 / 已关闭都不抛 —— 预热是 best-effort。
+         */
+        fun warmUp(timeoutMs: Long) {
+            val deadline = SystemClock.uptimeMillis() + timeoutMs
+            while (true) {
+                val latch: CountDownLatch
+                synchronized(lock) {
+                    if (closed || latest != null) return
+                    latch = signal
+                }
+                val remain = deadline - SystemClock.uptimeMillis()
+                if (remain <= 0) return
+                latch.await(minOf(remain, 250L), TimeUnit.MILLISECONDS)
+            }
+        }
 
         fun grab(timeoutMs: Long): CapturedFrame {
             val deadline = SystemClock.uptimeMillis() + timeoutMs
