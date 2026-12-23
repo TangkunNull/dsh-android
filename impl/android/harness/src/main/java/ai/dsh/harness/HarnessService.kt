@@ -212,8 +212,9 @@ class HarnessService : Service() {
         log.writeText("")
 
         // The probe has to run BEFORE libnode starts, because the profile decides
-        // its composition from these env vars (ADR-0001 §3.3): `bash-sandbox` and
-        // `permission-presets` are mounted only when `DSH_SANDBOX_ANDROID=landlock`.
+        // its composition from these env vars (ADR-0001 §3.3): `bash-sandbox` is
+        // mounted only when `DSH_SANDBOX_ANDROID=landlock`; otherwise `shell-mode`
+        // provides ctx.shell and permission-presets stays mounted in both rows.
         // Probing inside confine() would be too late — the presets would already be
         // up and every command would fail with SANDBOX_UNAVAILABLE.
         //
@@ -466,12 +467,12 @@ class HarnessService : Service() {
         goForeground("starting")
 
         // Symlink failure is not fatal (see BashShim): the tool reports it, the
-        // harness keeps running. 沙箱未装时垫片自己退回 /system/bin/sh，所以指向
-        // 垫片（而不是 sh）以后，装/删沙箱不需要重启 harness。
+        // harness keeps running. `bash` 只指向 Linux 沙箱启动垫片；垫片缺失时
+        // BashShim 返回 null，不再回退 Android shell。
         val nativeLibraryDir = applicationInfo.nativeLibraryDir ?: ""
         val sandboxShell = File(nativeLibraryDir, "libdsh-sandbox-shell.so")
         if (BashShim.ensure(File(runtimeDir, BIN_DIR_NAME), sandboxShell) == null) {
-            append(true, "[bash] 不可用：bash 工具会报缺少解释器，其余功能不受影响")
+            append(true, "[bash] 不可用：缺少 Linux 沙箱启动器 libdsh-sandbox-shell.so，其余功能不受影响")
         }
 
         try {
@@ -560,8 +561,8 @@ class HarnessService : Service() {
                 // 运行时用内嵌的 en+root。见 icuEnv() 的注释。
                 *icuEnv(),
                 // Linux 沙箱（可选下载的 Debian rootfs + PRoot）。全部给绝对路径，
-                // 不依赖 DSH_HOME/推算链：终端与 bash 工具走 libdsh-sandbox-shell.so，
-                // 未装（无 .dsh-ready）时垫片回退 /system/bin/sh。
+                // 不依赖 DSH_HOME/推算链：终端与 bash 工具只走 libdsh-sandbox-shell.so，
+                // 未装/未就绪/禁用时垫片报错并以 127 退出，不再回退 Android shell。
                 "DSH_SANDBOX_ROOT=${SandboxManager.rootfsDir(this).absolutePath}",
                 "DSH_SANDBOX_PROOT=${File(nativeLibraryDir, "libdsh-proot.so").absolutePath}",
                 "DSH_SANDBOX_LOADER=${File(nativeLibraryDir, "libdsh-proot-loader.so").absolutePath}",
@@ -569,9 +570,9 @@ class HarnessService : Service() {
                 "DSH_SANDBOX_SHELL=${File(nativeLibraryDir, "libdsh-sandbox-shell.so").absolutePath}",
                 // 垫片读的极简 KEY=VALUE 配置（ENABLED / DEFAULT_CWD）。
                 "DSH_SANDBOX_CONFIG=${SandboxConfig.envFile(this).absolutePath}",
-                // Android's default PATH varies by ROM; make it explicit so a
-                // spawn from inside node still finds /system/bin/sh.
-                "PATH=/system/bin:/system/xbin:${File(runtimeDir, BIN_DIR_NAME).absolutePath}",
+                // 只把 runtime/bin（bash 垫片）放进 PATH：不再暴露 /system/bin，
+                // 避免 Node 侧任何 spawn("sh") 悄悄回退到 Android shell。
+                "PATH=${File(runtimeDir, BIN_DIR_NAME).absolutePath}",
             ) + sandboxEnv + llmEnv,
             callback = object : NodeRuntime.Callback {
                 override fun onOutput(line: String, isStderr: Boolean) {

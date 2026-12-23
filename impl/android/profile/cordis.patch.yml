@@ -30,8 +30,12 @@
 # would fail with SANDBOX_UNAVAILABLE.
 #
 #   landlock: our provider + bash-sandbox + fs-sandbox + permission presets
-#   none    : no provider + bash-local + fs-sandbox (still fences writes)
+#   none    : no provider + shell-mode + fs-sandbox (still fences writes)
 #
+# `shell-mode` 是 `LocalBashExecutor` 的子类，只多一个 `sandboxMode` getter
+# （取 `ctx.sandboxPolicy.defaultMode`），让常驻挂载的 permission-presets 构造
+# 检查通过。注意：none 组合下 bash 跑在 PRoot Debian 里，**没有内核 Landlock
+# 围栏**（现状如此）；这里的 sandboxMode 只是权限模式的配置投影，不是隔离声明。
 # fs-sandbox is mounted in BOTH rows. On `none` it is the net gain over the
 # previous state: its fence is canonicalize-then-contain in trusted JS over the
 # model-supplied path, zero kernel dependency, so it keeps working when
@@ -95,12 +99,14 @@
     mode: !!js "process.env.DSH_PERMISSION_MODE ?? 'workspace-write'"
     workspaceRoot: !!js "process.env.DSH_WORKSPACE_ROOT ?? ((process.env.DSH_WORK_DIR ?? process.cwd()) + '/workspace')"
 
-# permission-presets hard-throws unless the mounted executor reports a
-# sandboxMode (dsh-permission-presets/lib/index.js:180) — i.e. only while
-# ctx.shell is bash-sandbox. It lives and dies with the `landlock` row.
+# permission-presets 构造时要求已挂载的 executor 报告 `sandboxMode`
+# （dsh-permission-presets/lib/index.js:180）。两种组合都由 bash 侧执行器满足：
+#   * landlock: `bash-sandbox` 的 `mode = ctx.sandboxPolicy.defaultMode`
+#   * none    : `shell-mode` 的 getter 返回 `ctx.sandboxPolicy.defaultMode`
+# 所以这一行**始终挂载**：设置页的权限预设、`settings/describe` 的 permission
+# 命名空间与会话权限投影都靠它。
 - id: permission
   name: '@deepseek-ai/dsh-permission-presets'
-  disabled: !!js "process.env.DSH_SANDBOX_ANDROID !== 'landlock'"
 
 - id: approval
   name: '@deepseek-ai/dsh-user-approval'
@@ -113,13 +119,14 @@
 # Every dependent row (working-directory, tool-fs, skills, subagents) waits on
 # `ctx.fs`.
 #
-# bash-local is the fallback executor when there is no runner: LocalBashExecutor
-# spawns `bash -c <command>` through ctx.subprocess, no kernel features. The app
-# ships a `bash` on PATH (see impl/android/profile/README.md for why it is a shim
-# first and a real bash later); without one, every command would ENOENT.
+# non-landlock: `shell-mode` = LocalBashExecutor + `sandboxMode` getter
+# （`ctx.sandboxPolicy.defaultMode`），供常驻的 permission-presets 通过构造检查。
+# Linux 沙箱就绪时命令跑在 PRoot Debian 里；**没有内核 Landlock 围栏**（现状），
+# 文件写入保护仍由 fs-sandbox 的路径围栏提供。landlock 分支由 bash-sandbox 提供
+# shell，所以这条 disabled。
 - insert:
-    - id: bash-local
-      name: '@deepseek-ai/dsh-bash-local'
+    - id: shell-mode
+      name: '@dsh-android/shell-mode'
       disabled: !!js "process.env.DSH_SANDBOX_ANDROID === 'landlock'"
       config:
         timeoutMs: 60000

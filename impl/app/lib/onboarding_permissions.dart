@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /// 首启权限引导：通知、无障碍（手机助手）、忽略电池优化，外加一条「后台运行」说明。
 ///
+/// Linux 沙箱下载安装与系统能力检测已经移到**首次启动界面**
+/// （`boot_screen.dart`：能力检测 + 沙箱安装 + 解包清单一体）；这一页只负责
+/// 这三项系统授权与「后台运行」说明，不再处理沙箱，也不写沙箱相关标记。
+///
 /// 为什么要有这一页：这三项授权缺任何一项，App 的行为都会变得**看起来像坏了** ——
 /// 通知不开，解包三分钟里屏幕上没有任何「它在干活」的信号；无障碍不开，模型能看见
 /// 手机助手工具但每次调用都返回 `phone-a11y-disabled`；电池优化不管，「划掉」「息屏
@@ -37,7 +41,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'dsh_tokens.dart';
-import 'sandbox_client.dart';
 import 'settings_prefs.dart';
 
 /// 一次读取的系统授权状态。
@@ -209,9 +212,6 @@ class PermissionOnboardingGate extends StatefulWidget {
   /// 注入点：测试里传一个假 client，就能断言「点了哪一行发了哪个通道调用」。
   final PermissionsClient? client;
 
-  /// 注入点：Linux 沙箱的通道封装。测试传个假实现，就能断言首启自动安装。
-  final SandboxClient sandboxClient;
-
   /// 是否自动检查并弹出。桌面 / widget 测试传 false：那里没有这些系统授权，
   /// 弹出来只会让每一个无关测试都多出一页。
   final bool autoShow;
@@ -221,7 +221,6 @@ class PermissionOnboardingGate extends StatefulWidget {
     required this.child,
     this.store,
     this.client,
-    this.sandboxClient = const SandboxClient(),
     this.autoShow = true,
   });
 
@@ -250,9 +249,8 @@ class _PermissionOnboardingGateState extends State<PermissionOnboardingGate> {
     _checked = true;
     final store = widget.store ?? SettingsStore();
     if (!await needsPermissionOnboarding(store)) {
-      // 老用户（引导已经过）升级后的首次启动：不再弹引导页，但沙箱仍然要自动
-      // 装一次。fire-and-forget —— 它不阻塞主界面展示，任何异常也不影响启动。
-      unawaited(_maybeAutoInstallSandbox(store));
+      // 老用户（引导已经过）升级后不再弹引导页；沙箱安装归首次启动界面
+      // （`boot_screen.dart`）处理，这一页不再触发任何沙箱动作。
       return;
     }
     if (!mounted) return;
@@ -270,36 +268,8 @@ class _PermissionOnboardingGateState extends State<PermissionOnboardingGate> {
       builder: (_) => OnboardingPermissionsScreen(
         store: store,
         client: client,
-        sandboxClient: widget.sandboxClient,
       ),
     ));
-  }
-
-  /// 老用户升级后的「首启自动装一次 Linux 沙箱」。
-  ///
-  /// 只在 [SettingsKeys.sandboxFirstRunHandled] 还没写过时跑一次：先写标记，
-  /// 再去问状态。写标记在询问之前是刻意的 —— 即使没有通道（桌面 / 测试）或
-  /// 读取失败，也标记成「处理过」，避免以后每次启动都反复尝试。
-  ///
-  /// 条件 `available && !ready && !busy`：已经装好、正在装、或这台设备不支持
-  /// 都不该再发一次安装请求；失败后不自动重试，用户可在 设置 → 通用设置 →
-  /// Linux 沙箱 里手动重试。
-  Future<void> _maybeAutoInstallSandbox(SettingsStore store) async {
-    if (store.boolOf(SettingsKeys.sandboxFirstRunHandled)) return;
-    store.putBool(SettingsKeys.sandboxFirstRunHandled, true);
-    // 立刻等落盘：进程在这一刻被强杀时，内存里的标记还没写进文件，下次启动
-    // 又会当成「没处理过」重跑一遍。测试用内存 store，flush 是空实现。
-    await store.flush();
-    try {
-      final status = await widget.sandboxClient.status();
-      if (status.available && !status.ready && !status.busy) {
-        unawaited(
-          widget.sandboxClient.install().catchError((_) => SandboxStatus.unavailable),
-        );
-      }
-    } catch (_) {
-      // 没有通道（桌面 / 测试）或平台异常：静默跳过，不影响正常启动。
-    }
   }
 
   @override
@@ -321,9 +291,6 @@ class OnboardingPermissionsScreen extends StatefulWidget {
   final PermissionsClient? client;
   final SettingsStore? store;
 
-  /// 注入点：Linux 沙箱的通道封装（测试传假实现）。
-  final SandboxClient sandboxClient;
-
   /// 结束回调（两个按钮都会调）。测试靠它断言「点了确实收尾了」。
   final VoidCallback? onFinished;
 
@@ -331,7 +298,6 @@ class OnboardingPermissionsScreen extends StatefulWidget {
     super.key,
     this.client,
     this.store,
-    this.sandboxClient = const SandboxClient(),
     this.onFinished,
   });
 
@@ -345,18 +311,6 @@ class _OnboardingPermissionsScreenState extends State<OnboardingPermissionsScree
   late final SettingsStore _store = widget.store ?? SettingsStore();
 
   PermissionSnapshot _status = PermissionSnapshot.unavailable;
-  SandboxStatus _sandbox = SandboxStatus.unavailable;
-
-  /// 沙箱状态是否已经读到过一次（成功或异常都算读过）。
-  ///
-  /// 没有这一个标志位的话，[_sandbox] 的初值 `unavailable` 与「真的不支持」长得
-  /// 一模一样：用户在 [_refreshSandbox] 返回之前就点了「完成 / 稍后再说 / 关闭」，
-  /// [_triggerSandboxInstall] 会看到 `available == false` 而跳过安装，而 handled
-  /// 标记此时已经写下去了 —— 默认下载就这么漏掉了，之后再也不会自动补。
-  bool _sandboxLoaded = false;
-
-  /// 引导页上的 Linux 沙箱开关。默认 **打开**：新装用户完成引导即开始下载安装。
-  bool _sandboxEnabled = true;
 
   bool _loading = true;
   bool _busy = false;
@@ -367,8 +321,6 @@ class _OnboardingPermissionsScreenState extends State<OnboardingPermissionsScree
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _refresh();
-    // 沙箱状态单独读、不挡页面：读不到 / 通道抛异常时按 unavailable 处理。
-    unawaited(_refreshSandbox());
   }
 
   @override
@@ -380,10 +332,7 @@ class _OnboardingPermissionsScreenState extends State<OnboardingPermissionsScree
   /// 从系统设置 / 系统授权框回来时重查三项状态。
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      unawaited(_refresh());
-      unawaited(_refreshSandbox());
-    }
+    if (state == AppLifecycleState.resumed) unawaited(_refresh());
   }
 
   Future<void> _refresh() async {
@@ -393,21 +342,6 @@ class _OnboardingPermissionsScreenState extends State<OnboardingPermissionsScree
       _status = status;
       _loading = false;
     });
-  }
-
-  /// 顺带读一次沙箱状态。任何异常（无通道 / 平台错误 / 回包不对）都按
-  /// [SandboxStatus.unavailable] 处理：引导页不能因为沙箱读不到而白屏。
-  Future<void> _refreshSandbox() async {
-    SandboxStatus sandbox;
-    try {
-      sandbox = await widget.sandboxClient.status();
-    } catch (_) {
-      sandbox = SandboxStatus.unavailable;
-    }
-    // 无论读到的是状态还是异常，这一次读取都算「有结果了」。
-    _sandboxLoaded = true;
-    if (!mounted) return;
-    setState(() => _sandbox = sandbox);
   }
 
   /// 执行一次跳转，失败就把原生给的原因显示出来（页面顶部一行，不是 SnackBar：
@@ -462,34 +396,11 @@ class _OnboardingPermissionsScreenState extends State<OnboardingPermissionsScree
     if (_busy) return;
     setState(() => _busy = true);
     _store.putBool(SettingsKeys.onboardingPermissionsDone, true);
-    // 沙箱首启标记与权限引导标记一起写：写完就不再自动处理（删掉后保持删除）。
-    _store.putBool(SettingsKeys.sandboxFirstRunHandled, true);
     // 等落盘：用户点了「完成」之后可能立刻在最近任务里划掉应用。
     await _store.flush();
-    // 用户没关掉沙箱开关、且当前既没装好也没在跑 → 立刻开始后台安装。
-    // fire-and-forget：不阻塞 pop，异常吞掉（失败可由设置页重试）。
-    if (_sandboxEnabled) _triggerSandboxInstall();
     if (!mounted) return;
     widget.onFinished?.call();
     Navigator.of(context).maybePop();
-  }
-
-  /// 该不该在收尾时开始安装：设备支持、尚未就绪、当前没有在跑。
-  ///
-  /// 状态还没读回来（[_sandboxLoaded] 为 false）时**不看 status**，直接按开关发一次：
-  /// 此刻 [_sandbox] 还是初值 `unavailable`，按它判断会把新装用户的默认下载漏掉。
-  /// 多发一次是安全的 —— `install` 是幂等的（已就绪 / 已在跑时原生侧直接返回），
-  /// 异常也已在下面吞掉。
-  void _triggerSandboxInstall() {
-    if (_sandboxLoaded) {
-      final s = _sandbox;
-      if (!s.available || s.ready || s.busy) return;
-    }
-    try {
-      unawaited(widget.sandboxClient.install().catchError((_) => SandboxStatus.unavailable));
-    } catch (_) {
-      // 同步抛出的假实现 / 通道异常同样忽略：收尾不能被它挡住。
-    }
   }
 
   @override
@@ -574,7 +485,6 @@ class _OnboardingPermissionsScreenState extends State<OnboardingPermissionsScree
                 key: const Key('onboarding-unsupported'),
                 text: '当前平台没有这些系统授权（只有 Android 构建需要通知、无障碍与电池优化）。',
               ),
-            _sandboxCard(t),
             if (_error != null)
               Padding(
                 padding: const EdgeInsets.only(top: 10),
@@ -731,118 +641,6 @@ class _OnboardingPermissionsScreenState extends State<OnboardingPermissionsScree
               color: enabled ? t.labelPrimary : t.labelTertiary,
             ),
           ),
-        ),
-      ),
-    );
-  }
-
-  /// Linux 沙箱卡片：与上面几张权限卡同一套白底 / 细边框 token。
-  ///
-  /// 三种形态：
-  ///   * `ready`：显示「已安装」+ 勾，没有开关；
-  ///   * `downloading / extracting / installing`：只读显示阶段 / 进度，没有开关
-  ///     （正在跑的时候让用户点「关」只会得到一句「无法取消」）；
-  ///   * `idle / failed / unavailable`：显示开关（默认 ON），用户不想要可以关掉。
-  Widget _sandboxCard(DshTokens t) {
-    final s = _sandbox;
-    final String? statusLabel;
-    if (s.ready) {
-      statusLabel = '已安装';
-    } else if (s.phase == 'downloading') {
-      statusLabel = s.progress > 0 ? '正在下载 ${s.progress}%' : '正在连接';
-    } else if (s.phase == 'extracting') {
-      statusLabel = '正在解压…';
-    } else if (s.phase == 'installing') {
-      statusLabel = '正在安装 git / Python…';
-    } else {
-      statusLabel = null;
-    }
-
-    final Widget trailing;
-    if (s.ready) {
-      trailing = Padding(
-        padding: const EdgeInsets.only(top: 2),
-        child: Icon(
-          Icons.check_circle_outline,
-          key: const Key('onboarding-sandbox-check'),
-          size: 18,
-          color: t.stateSuccess,
-        ),
-      );
-    } else if (s.busy) {
-      trailing = const SizedBox.shrink();
-    } else {
-      trailing = Switch(
-        key: const Key('onboarding-sandbox-toggle'),
-        value: _sandboxEnabled,
-        onChanged: _busy ? null : (v) => setState(() => _sandboxEnabled = v),
-      );
-    }
-
-    return Padding(
-      padding: const EdgeInsets.only(top: 8, bottom: 8),
-      child: Container(
-        key: const Key('onboarding-sandbox'),
-        padding: const EdgeInsets.fromLTRB(12, 11, 12, 11),
-        decoration: BoxDecoration(
-          color: t.bgLayer2,
-          borderRadius: BorderRadius.circular(DshTokens.radiusMd),
-          border: Border.all(color: t.borderL2, width: DshTokens.hairline),
-        ),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Padding(
-              padding: const EdgeInsets.only(top: 1),
-              child: Icon(
-                Icons.terminal,
-                size: 18,
-                color: s.ready ? t.stateSuccess : t.labelSecondary,
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Flexible(
-                        child: Text(
-                          'Linux 沙箱',
-                          style: TextStyle(
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w500,
-                            color: t.labelPrimary,
-                          ),
-                        ),
-                      ),
-                      if (statusLabel != null) ...[
-                        const SizedBox(width: 6),
-                        Text(
-                          statusLabel,
-                          key: const Key('onboarding-sandbox-status'),
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: s.ready ? t.stateSuccess : t.labelSecondary,
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    '首次启动会自动下载约 27 MB 的 Debian 基础环境，并安装 git / Python；'
-                    '终端和 AI 命令在 Linux 沙箱中运行，不想要可关闭，之后可在 '
-                    '设置 → 通用设置 → Linux 沙箱 安装。',
-                    style: TextStyle(fontSize: 11.5, height: 1.6, color: t.labelTertiary),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 8),
-            trailing,
-          ],
         ),
       ),
     );

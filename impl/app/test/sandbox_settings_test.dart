@@ -154,7 +154,9 @@ void main() {
     // 还没确认：不能已经发删除。
     expect(calls.map((c) => c.method), isNot(contains('sandboxRemove')));
     expect(find.byKey(const Key('settings-sandbox-remove-confirm')), findsOneWidget);
-    expect(find.textContaining('回到系统 shell'), findsOneWidget);
+    // 删除后不再回系统 shell：终端与 AI 命令直接不可用，直到重新安装。
+    expect(find.textContaining('终端与 AI 命令将不可用'), findsOneWidget);
+    expect(find.textContaining('系统 shell'), findsNothing);
 
     await tester.tap(find.byKey(const Key('settings-sandbox-remove-confirm')));
     await tester.pumpAndSettle();
@@ -317,7 +319,7 @@ void main() {
     List<MethodCall> setConfigCalls() =>
         calls.where((c) => c.method == 'sandboxSetConfig').toList();
 
-    testWidgets('进入分区：状态卡 + 五个配置项 + 侧栏入口 + 打开沙箱文件都在', (tester) async {
+    testWidgets('进入分区：状态卡 + 配置项 + 侧栏入口 + 打开沙箱文件都在，没有启用开关', (tester) async {
       mockSectionHost();
       await pumpSection(tester);
 
@@ -326,10 +328,14 @@ void main() {
       expect(find.text('已启用 · 占用 269.9 MB'), findsOneWidget);
       expect(calls.map((c) => c.method), contains('sandboxGetConfig'));
 
-      expect(find.byKey(const Key('sandbox-config-enabled')), findsOneWidget);
+      // 只用沙箱、不回退系统 shell：「启用 Linux 沙箱」开关已经移除。
+      expect(find.byKey(const Key('sandbox-config-enabled')), findsNothing);
+      expect(find.text('启用 Linux 沙箱'), findsNothing);
+      expect(find.textContaining('系统 shell'), findsNothing);
       expect(
-        tester.widget<Switch>(find.byKey(const Key('sandbox-config-enabled'))).value,
-        isTrue,
+        find.text('在手机里装一个迷你 Debian；终端与 AI 命令只在 Linux 沙箱中运行（apt / git / Python）。'
+            '首次启动会自动安装，也可在这里重试或删除'),
+        findsOneWidget,
       );
       for (final key in [
         'sandbox-config-cwd',
@@ -341,25 +347,16 @@ void main() {
       ]) {
         expect(find.byKey(Key(key)), findsOneWidget, reason: key);
       }
-      expect(find.text('关闭后终端与 AI 命令回到系统 shell，已安装的 Debian 保留'), findsOneWidget);
       expect(find.text('下次 apt 更新时生效'), findsOneWidget);
       expect(find.text('「沙箱文件」在左侧栏的位置'), findsOneWidget);
     });
 
-    testWidgets('关掉「启用 Linux 沙箱」→ sandboxSetConfig 收到 enabled:false', (tester) async {
+    testWidgets('不再有启用开关：进入分区不会自动发 sandboxSetConfig', (tester) async {
       mockSectionHost();
       await pumpSection(tester);
 
-      await tester.tap(find.byKey(const Key('sandbox-config-enabled')));
-      await tester.pumpAndSettle();
-
-      final sent = setConfigCalls();
-      expect(sent, hasLength(1));
-      expect((sent.first.arguments as Map)['enabled'], isFalse);
-      expect(
-        tester.widget<Switch>(find.byKey(const Key('sandbox-config-enabled'))).value,
-        isFalse,
-      );
+      expect(find.byKey(const Key('sandbox-config-enabled')), findsNothing);
+      expect(setConfigCalls(), isEmpty);
     });
 
     testWidgets('改「终端默认目录」→ sandboxSetConfig 收到 defaultCwd:workspace', (tester) async {
@@ -381,14 +378,24 @@ void main() {
       setConfigOk = false;
       await pumpSection(tester);
 
-      await tester.tap(find.byKey(const Key('sandbox-config-enabled')));
+      await tester.tap(find.byKey(const Key('sandbox-config-cwd')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('工作区').last);
       await tester.pumpAndSettle();
 
+      final sent = setConfigCalls();
+      expect(sent, hasLength(1));
+      expect((sent.first.arguments as Map)['defaultCwd'], 'workspace');
       expect(find.text('保存失败，请重试'), findsOneWidget);
+      // 写失败要回滚，不能让界面显示一个没存下来的值。
+      final control = find.byKey(const Key('sandbox-config-cwd'));
       expect(
-        tester.widget<Switch>(find.byKey(const Key('sandbox-config-enabled'))).value,
-        isTrue,
-        reason: '写失败要回滚，不能让界面显示一个没存下来的值',
+        find.descendant(of: control, matching: find.text('根目录（/root）')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: control, matching: find.text('工作区')),
+        findsNothing,
       );
     });
 
@@ -491,34 +498,39 @@ void main() {
       });
       await pumpSection(tester);
 
-      // 第一次：关掉 enabled，原生回包先挂住。
-      await tester.tap(find.byKey(const Key('sandbox-config-enabled')));
-      await tester.pump();
+      // 第一次：切到「工作区」，原生回包先挂住。
+      await tester.tap(find.byKey(const Key('sandbox-config-cwd')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('工作区').last);
+      await tester.pumpAndSettle();
+      final control = find.byKey(const Key('sandbox-config-cwd'));
       expect(
-        tester.widget<Switch>(find.byKey(const Key('sandbox-config-enabled'))).value,
-        isFalse,
+        find.descendant(of: control, matching: find.text('工作区')),
+        findsOneWidget,
       );
       expect(sentArgs, hasLength(1));
 
-      // 第二次：立刻又打开（第一次还在路上，排进串行队列）。
-      await tester.tap(find.byKey(const Key('sandbox-config-enabled')));
-      await tester.pump();
+      // 第二次：立刻又切回「根目录」（第一次还在路上，排进串行队列）。
+      await tester.tap(control);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('根目录（/root）').last);
+      await tester.pumpAndSettle();
       expect(
-        tester.widget<Switch>(find.byKey(const Key('sandbox-config-enabled'))).value,
-        isTrue,
+        find.descendant(of: control, matching: find.text('根目录（/root）')),
+        findsOneWidget,
       );
       expect(sentArgs, hasLength(1), reason: '同一时刻只有一个在途 setConfig');
 
       // 第一次迟到且失败：不能回滚掉第二次选择，也不该弹失败提示。
-      firstSetReply.complete(<String, dynamic>{'enabled': false, 'ok': false});
+      firstSetReply.complete(<String, dynamic>{'defaultCwd': 'workspace', 'ok': false});
       await tester.pumpAndSettle();
 
       expect(sentArgs, hasLength(2));
-      expect(sentArgs.last['enabled'], isTrue);
-      expect(configMap['enabled'], isTrue);
+      expect(sentArgs.last['defaultCwd'], 'root');
+      expect(configMap['defaultCwd'], 'root');
       expect(
-        tester.widget<Switch>(find.byKey(const Key('sandbox-config-enabled'))).value,
-        isTrue,
+        find.descendant(of: control, matching: find.text('根目录（/root）')),
+        findsOneWidget,
       );
       expect(find.text('保存失败，请重试'), findsNothing);
     });

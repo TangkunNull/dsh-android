@@ -1,8 +1,9 @@
 // dsh-sandbox-shell 垫片的 host 契约测试。
 //
 // 跑同一份 sandbox_shell.c 编出来的 host 产物（impl/.artifacts/sandbox-shell-host）：
-// 往 DSH_SANDBOX_PROOT 指向一个打印 argv 的假脚本，断言垫片最终拼出的参数/回退
-// 路径。真机 arm64 的 ELF 形态由 build_sandbox_shell.sh 的 file/readelf 自证。
+// 往 DSH_SANDBOX_PROOT 指向一个打印 argv 的假脚本，断言垫片最终拼出的参数，以及
+// 未就绪/禁用时「报错并以 127 退出、不回退系统 sh」的失败契约。真机 arm64 的 ELF
+// 形态由 build_sandbox_shell.sh 的 file/readelf 自证。
 
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
@@ -132,23 +133,38 @@ test('cwd 在 workspace 下时沿用 cwd（即使 DEFAULT_CWD=root）', (t) => {
   assert.equal(workDirOf(r.stdout), sandbox.workspace);
 });
 
-test('ENABLED=0：回退 /bin/sh，argv 原样，不启动 proot', (t) => {
+test('ENABLED=0：报错并以 127 退出，不启动 proot、不回退 sh', (t) => {
   if (!ready(t)) return;
   const sandbox = makeSandbox('disabled');
   const config = writeConfig(sandbox, 'cfg.env', 'ENABLED=0\nDEFAULT_CWD=workspace\n');
   const r = runShim(sandbox, config, ['-c', 'echo "$1"', 'sh', 'hello-arg']);
-  assert.equal(r.code, 0, r.stderr);
-  assert.equal(r.stdout.trim(), 'hello-arg');
-  // 假 proot 的逐行 argv 输出不应出现（说明真的没 exec proot）。
+  assert.equal(r.code, 127, `期望 127，实际 ${r.code}；stderr=${r.stderr}`);
+  assert.match(r.stderr, /dsh-sandbox-shell: /);
+  assert.match(r.stderr, /ENABLED=0/);
+  assert.match(r.stderr, /已禁用/);
+  // 没有回退到 sh 跑命令、也没有启动 proot。
+  assert.equal(r.stdout.trim(), '');
   assert.equal(r.stdout.includes('--rootfs='), false);
 });
 
-test('ENABLED=0 覆盖已就绪判断：没有 .dsh-ready 时同样走 sh 回退', (t) => {
+test('未就绪（缺 .dsh-ready）：报错并以 127 退出，不回退 sh', (t) => {
   if (!ready(t)) return;
   const sandbox = makeSandbox('not-ready');
   rmSync(join(sandbox.root, '.dsh-ready'));
-  const config = writeConfig(sandbox, 'cfg.env', 'ENABLED=0\n');
+  const config = writeConfig(sandbox, 'cfg.env', 'ENABLED=1\n');
   const r = runShim(sandbox, config, ['-c', 'echo fallback-only']);
-  assert.equal(r.code, 0, r.stderr);
-  assert.equal(r.stdout.trim(), 'fallback-only');
+  assert.equal(r.code, 127, `期望 127，实际 ${r.code}；stderr=${r.stderr}`);
+  assert.match(r.stderr, /未安装或未就绪 Linux 沙箱/);
+  assert.equal(r.stdout.trim(), '');
+});
+
+test('缺 DSH_SANDBOX_ROOT：同样报未就绪并 127，不回退 sh', (t) => {
+  if (!ready(t)) return;
+  const sandbox = makeSandbox('no-root');
+  const r = runShim(sandbox, join(sandbox.dir, 'none.env'), ['-c', 'echo nope'], {
+    DSH_SANDBOX_ROOT: '',
+  });
+  assert.equal(r.code, 127, `期望 127，实际 ${r.code}；stderr=${r.stderr}`);
+  assert.match(r.stderr, /未安装或未就绪 Linux 沙箱/);
+  assert.equal(r.stdout.trim(), '');
 });

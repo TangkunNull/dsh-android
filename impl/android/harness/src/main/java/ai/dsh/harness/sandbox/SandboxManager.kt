@@ -29,8 +29,8 @@ import java.util.concurrent.TimeUnit
  *
  * 只有两样东西进沙箱：**终端**和 **AI 的 bash 命令**（都通过 `libdsh-sandbox-shell.so`
  * → `libdsh-proot.so`）。Flutter、libnode、插件系统、手机助手继续跑原生 Android ——
- * 不搬 DSH 本体，也不做文件管理器/离线导入/多镜像。没有安装沙箱时，启动垫片退回
- * `/system/bin/sh`，终端与 bash 工具行为与以前一致。
+ * 不搬 DSH 本体，也不做文件管理器/离线导入/多镜像。沙箱未就绪、未安装或
+ * `ENABLED=0` 时启动垫片直接报错并以 127 退出，**不再回退** `/system/bin/sh`。
  *
  * ## 磁盘布局（`filesDir/sandbox/`）
  *
@@ -91,8 +91,13 @@ object SandboxManager {
     /** remove 取消后等 worker 线程退出的上限；超时仍活着就放弃删除（安全失败）。 */
     private const val WORKER_JOIN_TIMEOUT_MS = 30_000L
 
-    private const val APT_COMMAND =
+    internal const val APT_COMMAND =
         "export DEBIAN_FRONTEND=noninteractive; " +
+            // 上次 apt 被取消/中断时 dpkg 状态会留在半截，直接 install 会被
+            // "dpkg was interrupted, you must manually run 'dpkg --configure -a'" 拒绝。
+            // 先修复再装；两步都以 || true 结尾，避免修复无甚可做时阻断安装。
+            "dpkg --configure -a >/dev/null 2>&1 || true; " +
+            "apt-get -f install -y --no-install-recommends >/dev/null 2>&1 || true; " +
             "apt-get update && " +
             "apt-get install -y --no-install-recommends git python3 ca-certificates curl && " +
             "rm -rf /var/lib/apt/lists/*"

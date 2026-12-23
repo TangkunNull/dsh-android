@@ -66,19 +66,21 @@ class SettingsKeys {
   /// 里会看到一条他从来没改过的值，还会以为是自己设的。
   static const String onboardingPermissionsDone = 'onboarding.permissionsDone';
 
-  /// 初次启动的「Linux 沙箱自动安装」是否已经处理过：`true` / `false`。
+  /// 首次启动界面（能力检测 + Linux 沙箱下载安装 + 解包清单）是否处理过：
+  /// `true` / `false`。
   ///
   /// 与 [onboardingPermissionsDone] 同一个 `onboarding.` 前缀：它同样是「这台
   /// 设备上的一次性流程走过没有」，不是用户可改的设置项。
   ///
-  /// 谁写它：
-  ///   * 首启权限引导页的「完成 / 稍后再说」（按页面上的沙箱开关决定是否开始装）；
-  ///   * 老用户升级后的首次启动（[PermissionOnboardingGate]）：不用再展示引导页，
-  ///     但同样只自动装这一次。
+  /// 谁写它（都在 `boot_screen.dart`）：
+  ///   * 首次启动清单全部完成（启动就绪，且沙箱已就绪或平台不支持）自动写；
+  ///   * 沙箱安装失败时用户点「稍后再说」也会写（进入主界面，之后可在
+  ///     设置 → 通用设置 → Linux 沙箱 里重试或删除）。
   ///
-  /// 写过之后不再自动下载 —— 用户删掉沙箱就保持删除，想装可以从 设置 → 通用
-  /// 设置 → Linux 沙箱 手动重试。
-  static const String sandboxFirstRunHandled = 'onboarding.sandboxFirstRunHandled';
+  /// 写过之后不再显示首次启动清单，也不再自动下载 —— 用户删掉沙箱就保持
+  /// 删除；权限引导页（`onboarding_permissions.dart`）只负责通知 / 无障碍 /
+  /// 电池优化，不再碰沙箱。
+  static const String firstRunSetupDone = 'onboarding.firstRunSetupDone';
 
   /// 会话列表「手动排序」的顺序：存一个 **JSON 数组**（`["session-…", …]`）。
   ///

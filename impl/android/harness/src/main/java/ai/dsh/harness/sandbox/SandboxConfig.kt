@@ -9,7 +9,6 @@ import android.util.Log
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
-import java.util.Locale
 
 /**
  * Linux 沙箱的可配置项（「沙箱设置」页的后端）。
@@ -33,6 +32,17 @@ import java.util.Locale
  *
  * 纯逻辑（值校验、JSON 读写、env 文本、apt 源改写、配置应用）都在本对象里，
  * 不依赖 Android framework，JVM 单测可直接断言（见 `SandboxConfigTest`）。
+ *
+ * ## 沙箱始终启用（0.1.59 起）
+ *
+ * 0.1.59 起 UI 已移除「启用 Linux 沙箱」开关：终端与 AI 命令只走 Linux 沙箱，
+ * 不再回退系统 shell。因此后端把「始终启用」落到这里：
+ *
+ * * [Config.enabled] 是**只读恒为 `true`** 的派生字段，协议里保留它只为兼容。
+ * * 旧版本留下的 `sandbox_config.json` 里的 `"enabled": false` 会被自动迁移：
+ *   [readConfig] 读到就立刻回写为 `"enabled": true`；[set] 忽略传入的 `false`。
+ * * [envText] 永远写 `ENABLED=1`，所以 C 垫片不会再看到 `ENABLED=0` 而报
+ *   「已禁用」退出（垫片里那个分支保留作防御）。
  */
 object SandboxConfig {
     private const val TAG = "DshSandboxConfig"
@@ -67,16 +77,27 @@ object SandboxConfig {
         "(https?://)(?:mirrors\\.aliyun\\.com|mirrors\\.tuna\\.tsinghua\\.edu\\.cn|deb\\.debian\\.org)",
     )
 
+    /** 旧版 JSON 里残留的 `"enabled": false`（用于 0.1.59 自动迁移）。 */
+    private val LEGACY_DISABLED_REGEX = Regex("\"enabled\"\\s*:\\s*false")
+
     /**
      * 校验后的强类型配置。非法值一律回落对应字段的默认值（不是保留旧值）。
+     *
+     * 注意 [enabled] 已不在构造参数里：沙箱自 0.1.59 起始终启用，不可能被构造成
+     * 禁用状态，从类型上就堵住「写出 `ENABLED=0`」这条路。
      */
     data class Config(
-        val enabled: Boolean = true,
         val defaultCwd: String = CWD_ROOT,
         val aptMirror: String = MIRROR_ALIYUN,
         val dns: String = DNS_DEFAULT,
         val timezone: String = TZ_SHANGHAI,
     ) {
+        /**
+         * 恒为 `true`（沙箱不再提供禁用开关）。保留只为与旧 JSON / 通道字段兼容；
+         * 传进 [fromMap] 的任何 `enabled` 值都会被忽略。
+         */
+        val enabled: Boolean get() = true
+
         /** 通道 `sandboxGetConfig` / `sandboxSetConfig` 的字段名与 Dart 侧一一对应。 */
         fun toMap(): Map<String, Any> = linkedMapOf(
             "enabled" to enabled,
@@ -87,25 +108,17 @@ object SandboxConfig {
         )
 
         companion object {
-            /** 从任意 Map 读值：缺省/类型不对/不在枚举里 → 默认值。 */
-            fun fromMap(raw: Map<*, *>?): Config {
-                val enabled = when (val value = raw?.get("enabled")) {
-                    is Boolean -> value
-                    is String -> when (value.trim().lowercase(Locale.ROOT)) {
-                        "true" -> true
-                        "false" -> false
-                        else -> true
-                    }
-                    else -> true
-                }
-                return Config(
-                    enabled = enabled,
-                    defaultCwd = pick(raw?.get("defaultCwd"), CWD_VALUES, CWD_ROOT),
-                    aptMirror = pick(raw?.get("aptMirror"), MIRROR_VALUES, MIRROR_ALIYUN),
-                    dns = pick(raw?.get("dns"), DNS_VALUES, DNS_DEFAULT),
-                    timezone = pick(raw?.get("timezone"), TZ_VALUES, TZ_SHANGHAI),
-                )
-            }
+            /**
+             * 从任意 Map 读值：缺省/类型不对/不在枚举里 → 默认值。
+             *
+             * `enabled` 一律忽略（旧值 `false` 被强制纠正为启用）。
+             */
+            fun fromMap(raw: Map<*, *>?): Config = Config(
+                defaultCwd = pick(raw?.get("defaultCwd"), CWD_VALUES, CWD_ROOT),
+                aptMirror = pick(raw?.get("aptMirror"), MIRROR_VALUES, MIRROR_ALIYUN),
+                dns = pick(raw?.get("dns"), DNS_VALUES, DNS_DEFAULT),
+                timezone = pick(raw?.get("timezone"), TZ_VALUES, TZ_SHANGHAI),
+            )
 
             private fun pick(value: Any?, allowed: Set<String>, fallback: String): String {
                 val text = (value as? String)?.trim() ?: return fallback
@@ -122,13 +135,18 @@ object SandboxConfig {
 
     // ── 读写配置 ────────────────────────────────────────────────────────
 
-    /** 通道 `sandboxGetConfig` 的回包：始终包含五个字段（缺省与默认合并）。 */
+    /**
+     * 通道 `sandboxGetConfig` 的回包：始终包含五个字段（缺省与默认合并）。
+     *
+     * `enabled` 恒为 `true`：旧配置里的 `false` 已在 [readConfig] 中被迁移回写。
+     */
     fun get(context: Context): Map<String, Any> = readConfig(context).toMap()
 
     /**
      * 通道 `sandboxSetConfig` 的回包：保存后的五个字段 + `ok` + `applyWarning`。
      *
      * `values` 允许只带部分字段（缺省字段沿用当前配置）；非法值回落默认值。
+     * `enabled` 一律被忽略（旧 UI 传来的 `false` 会被强制纠正为启用）。
      * 保存 JSON 失败时回 `{...字段, ok:false, error}`（不抛异常）。
      */
     fun set(context: Context, values: Map<*, *>): Map<String, Any> {
@@ -168,21 +186,43 @@ object SandboxConfig {
         }
     }
 
-    /** 读取当前配置（JSON 缺失/损坏/字段非法 → 默认值）。 */
+    /**
+     * 读取当前配置（JSON 缺失/损坏/字段非法 → 默认值）。
+     *
+     * 0.1.59 迁移：如果旧文件里还留着 `"enabled": false`，这里顺手把它回写成
+     * `"enabled": true`（失败只记日志，读到的配置本身已经恒为启用）。
+     */
     internal fun readConfig(context: Context): Config {
         val file = configFile(context)
         if (!file.isFile) return Config()
         return try {
-            parseJson(file.readText())
+            val text = file.readText()
+            val cfg = parseJson(text)
+            if (LEGACY_DISABLED_REGEX.containsMatchIn(text)) {
+                migrateLegacyEnabled(file, cfg)
+            }
+            cfg
         } catch (e: Throwable) {
             Log.w(TAG, "parse config failed: ${e.message}", e)
             Config()
         }
     }
 
+    /** 把旧文件里的 `"enabled": false` 改写为启用（尽力而为，不抛异常）。 */
+    private fun migrateLegacyEnabled(file: File, cfg: Config) {
+        try {
+            file.writeText(toJson(cfg))
+            Log.i(TAG, "migrated legacy enabled=false to always-enabled config")
+        } catch (e: Throwable) {
+            Log.w(TAG, "migrate legacy enabled=false failed: ${e.message}", e)
+        }
+    }
+
     /**
      * 按当前 JSON 重写 env 文件。HarnessService 启动时调用：保证旧安装（没有
      * 该文件）也生成，且总是反映最新配置。失败只记日志（不阻断启动）。
+     *
+     * env 里的 `ENABLED=` 恒为 `1`，所以旧安装残留的 `ENABLED=0` 会被这里纠正。
      */
     fun ensureEnvFile(context: Context) {
         val app = context.applicationContext ?: context
@@ -204,6 +244,7 @@ object SandboxConfig {
 
     // ── 纯逻辑：JSON / env / 文本 ────────────────────────────────────────
 
+    /** JSON 固定写 `"enabled": true`（沙箱始终启用，不再持久化禁用状态）。 */
     internal fun toJson(cfg: Config): String = buildString {
         append("{\n")
         append("  \"enabled\": ").append(cfg.enabled).append(",\n")
@@ -214,16 +255,16 @@ object SandboxConfig {
         append("}\n")
     }
 
+    /**
+     * 解析 JSON 文本。旧的 `"enabled": false` 仍能被解析出来，但 [Config.enabled]
+     * 恒为 `true`（由 [readConfig] 负责回写修正）。
+     */
     internal fun parseJson(text: String): Config {
         fun str(key: String): String? =
             Regex("\"${Regex.escape(key)}\"\\s*:\\s*\"([^\"]*)\"").find(text)?.groupValues?.get(1)
 
-        fun bool(key: String): Any? =
-            Regex("\"${Regex.escape(key)}\"\\s*:\\s*(true|false)").find(text)?.groupValues?.get(1)
-
         return Config.fromMap(
             mapOf(
-                "enabled" to bool("enabled"),
                 "defaultCwd" to str("defaultCwd"),
                 "aptMirror" to str("aptMirror"),
                 "dns" to str("dns"),
@@ -232,9 +273,14 @@ object SandboxConfig {
         )
     }
 
-    /** env 文件文本：固定 KEY=VALUE，无引号无空格，C 侧逐行比较。 */
+    /**
+     * env 文件文本：固定 KEY=VALUE，无引号无空格，C 侧逐行比较。
+     *
+     * `ENABLED` 恒为 `1` —— 垫片遇到 `ENABLED=0` 会报「已禁用」退出（不回退 sh），
+     * 所以这里绝不再输出 `0`。
+     */
     internal fun envText(cfg: Config): String =
-        "ENABLED=${if (cfg.enabled) 1 else 0}\n" +
+        "ENABLED=1\n" +
             "DEFAULT_CWD=${cfg.defaultCwd}\n"
 
     /** DNS 配置 → `/etc/resolv.conf` 文本。 */

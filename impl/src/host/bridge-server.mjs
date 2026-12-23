@@ -1422,17 +1422,29 @@ export function createBridgeServer(opts = {}) {
           return;
         }
         try {
-          // `sandbox: true`（工作台终端）优先走 Linux 沙箱的 shell 启动垫片；
-          // 垫片在沙箱未装时自己 exec /system/bin/sh，所以这里只认一个入口。
+          // `sandbox: true`（工作台终端）只走 Linux 沙箱启动垫片；垫片缺失
+          // （或文件不在）时返回错误帧，绝不回退 msg.shell / /system/bin/sh。
           // 未传 sandbox 的旧客户端保持原样（msg.shell 或 /system/bin/sh）。
           const defaultSh = '/system/bin/sh';
           const sandboxShell = typeof process.env.DSH_SANDBOX_SHELL === 'string' &&
             process.env.DSH_SANDBOX_SHELL.length > 0
             ? process.env.DSH_SANDBOX_SHELL
-            : defaultSh;
-          const shell = msg.sandbox === true
-            ? sandboxShell
-            : (typeof msg.shell === 'string' && msg.shell ? msg.shell : defaultSh);
+            : null;
+          let shell;
+          if (msg.sandbox === true) {
+            if (!sandboxShell || !fs.existsSync(sandboxShell)) {
+              send(client, {
+                t: 'error',
+                id,
+                code: 'pty-sandbox-unavailable',
+                message: 'Linux 沙箱启动器缺失（libdsh-sandbox-shell.so），请在「设置 → 沙箱设置」中重新安装或检查安装包',
+              });
+              return;
+            }
+            shell = sandboxShell;
+          } else {
+            shell = typeof msg.shell === 'string' && msg.shell ? msg.shell : defaultSh;
+          }
           const term = mod.spawn(
             shell,
             Array.isArray(msg.args) ? msg.args.map(String) : [],

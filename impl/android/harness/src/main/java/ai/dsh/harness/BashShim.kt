@@ -18,15 +18,16 @@ import java.nio.file.Files
  *
  * 应用数据目录是 noexec 的：解压出来的脚本/二进制没有执行位也执行不了，能跑的只有
  * `nativeLibraryDir` 里的 `lib*.so` 和系统分区上的二进制。所以在 Android 上「装一个
- * bash」只能让 `bash` 这个名字落向一个可执行入口：
+ * bash」只能让 `bash` 这个名字落向一个可执行入口：**Linux 沙箱启动垫片**
+ * （`libdsh-sandbox-shell.so`，APK 带着）→ 由它把命令交给 PRoot + Debian 的
+ * `/bin/bash`（或明确报沙箱未就绪/已禁用，以 127 退出）。
  *
- * * **有启动垫片**（`libdsh-sandbox-shell.so`，APK 带着）→ 指向它。沙箱已装时它把
- *   命令交给 PRoot + Debian 的 `/bin/bash`；沙箱未装时它自己 exec `/system/bin/sh`。
- *   于是「装/删 Linux 沙箱」不需要重启 harness，下一次起 shell 就是新行为。
- * * **没有垫片**（旧包/构建缺产物）→ 退回旧行为，直接指向 `/system/bin/sh`（mksh）。
+ * ## 没有垫片就是没有 bash
  *
- * 代价写在明处：没装沙箱时 `[[ ]]` 大多能用，但**数组**、`${var,,}`、
- * `set -o pipefail` 会失败；装了沙箱后在 Debian 里是真 bash。
+ * 垫片缺失（旧包/裁剪错）时**不再回退** symlink 到 `/system/bin/sh`（mksh）：
+ * 终端与 AI bash 只用 Linux 沙箱，悄悄落到安卓 shell 会让用户以为命令跑在
+ * Debian 里。这里直接返回 null，日志写明缺 `libdsh-sandbox-shell.so`，工具侧
+ * 报缺少解释器。
  *
  * ## 失败不抛
  *
@@ -37,32 +38,32 @@ import java.nio.file.Files
 object BashShim {
     private const val TAG = "DshBash"
 
-    /** 系统 sh 的固定位置。Android 上从 API 1 起就在这里。 */
-    const val SYSTEM_SH = "/system/bin/sh"
-
     /** 垫片文件名。工具侧按 `bash` 找，找不到就是「没有 bash」。 */
     const val LINK_NAME = "bash"
 
     /**
-     * 保证 [binDir] 下有可用的 `bash`，返回它的路径；建不出来返回 null。
+     * 保证 [binDir] 下有指向 Linux 沙箱垫片的 `bash`，返回它的路径；不可用返回 null。
      *
      * [wrapper] 是 Linux 沙箱的 shell 启动垫片（`libdsh-sandbox-shell.so`）。它存在
-     * 时 `bash` 指向它（它在运行时自己决定进 Debian 还是退回 sh）；不存在时退回
-     * 指向 [SYSTEM_SH] 的旧行为。
+     * 时 `bash` 指向它；不存在时不再指向 `/system/bin/sh`，直接返回 null 并记日志。
      *
      * 已存在但不是指向期望 target 的符号链接（上次建成了普通文件、或指向别处）
      * 会先删再造：静默复用错的 target，等于让工具在别的 shell 里跑而不自知。
      */
     fun ensure(binDir: File, wrapper: File? = null): File? {
         val wrapperTarget = wrapper?.takeIf { it.isFile }?.absolutePath
-        val target = wrapperTarget ?: SYSTEM_SH
         if (wrapperTarget == null) {
-            val systemSh = File(SYSTEM_SH)
-            if (!systemSh.exists()) {
-                Log.w(TAG, "[bash] $SYSTEM_SH does not exist on this device; bash tool disabled")
-                return null
-            }
+            // 旧版本可能留下过指向 /system/bin/sh 的 bash 链接：垫片没了也要把它
+            // 清掉，否则 AI 的 bash 工具仍会落到安卓 shell。
+            removeStaleLink(binDir)
+            Log.w(
+                TAG,
+                "[bash] missing libdsh-sandbox-shell.so (${wrapper?.absolutePath ?: "null"}); " +
+                    "Linux sandbox shell unavailable, bash tool disabled",
+            )
+            return null
         }
+        val target = wrapperTarget
 
         if (!binDir.isDirectory && !binDir.mkdirs()) {
             Log.w(TAG, "[bash] cannot create ${binDir.absolutePath}; bash tool disabled")
@@ -89,6 +90,27 @@ object BashShim {
         }
 
         return if (pointsTo(link, target)) link else null
+    }
+
+    /**
+     * 删掉 [binDir] 下可能残留的 `bash`（符号链接或普通文件）。
+     *
+     * binDir 不存在、无权限或删不掉都安全忽略 —— 这只是清理旧版本遗留，失败不该
+     * 影响调用方的「没有 bash」结论。
+     */
+    private fun removeStaleLink(binDir: File) {
+        try {
+            val link = File(binDir, LINK_NAME)
+            val path = link.toPath()
+            if (!Files.isSymbolicLink(path) && !link.exists()) return
+            if (!link.delete()) {
+                Log.w(TAG, "[bash] cannot remove stale ${link.absolutePath}")
+            }
+        } catch (e: IOException) {
+            Log.w(TAG, "[bash] stale link cleanup failed: ${e.message}")
+        } catch (e: SecurityException) {
+            Log.w(TAG, "[bash] stale link cleanup denied: ${e.message}")
+        }
     }
 
     /** 只认「符号链接 + target 恰为期望目标」；普通文件或别的 target 都不算。 */

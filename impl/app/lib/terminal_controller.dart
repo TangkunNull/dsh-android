@@ -28,7 +28,7 @@ class TerminalController extends ChangeNotifier {
   final String? cwd;
 
   /// 工作台终端走 Linux 沙箱的 shell 启动垫片（`DSH_SANDBOX_SHELL`）；
-  /// 未装沙箱时垫片自己退回 `/system/bin/sh`，所以这里永远只发一个布尔值。
+  /// 未安装/未就绪时垫片报错退出（不再回退系统 shell），所以这里只发一个布尔值。
   final bool sandbox;
 
   /// 终端会话 id。与命令 id 是两回事：命令 id 由桥分配，这个由界面生成。
@@ -65,12 +65,18 @@ class TerminalController extends ChangeNotifier {
         'rows': session.screen.rows,
       });
     } catch (e) {
+      // 面板可能在 `pty.open` 还没回之前就被销毁（切走工作台、退出终端）。
+      // 此时 `_disposed` 已置位、ChangeNotifier 已 dispose，再 notify 会触发
+      // 框架断言，所以迟到的失败直接丢掉 —— 界面都没了，没人需要这条提示。
+      if (_disposed) return;
       error = '$e';
       notifyListeners();
     }
   }
 
   void _onFrame(Map<String, dynamic> frame) {
+    // 防御：订阅虽然在 dispose 里取消了，但已经入队的帧仍可能被派发。
+    if (_disposed) return;
     if (frame['sid'] != _sid) return;
     switch (frame['t']) {
       case 'pty.data':

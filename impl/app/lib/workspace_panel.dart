@@ -76,20 +76,37 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
     if (bridge == null) return;
     final c = TerminalController(bridge, cwd: null, sandbox: true);
     _term = c;
+    // pty.open 失败（如 pty-sandbox-unavailable）只走 notifyListeners()，
+    // 不监听的话界面会一直停在「终端没有起来」/空白。
+    c.addListener(_onTermChanged);
     // 不 await：start() 里的 request 会等 ack，而界面要立刻能画出来（用户点了
     // 终端就该看到黑屏 + 光标，而不是一个转圈）。
     c.start();
   }
 
-  void _restartTerminal() {
-    _term?.dispose();
+  /// TerminalController 只在 start() 失败的 catch 里 notify（不是每帧刷），
+  /// 这里重建一次即可让错误提示出来。
+  void _onTermChanged() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
+  void _disposeTerm() {
+    final term = _term;
+    if (term == null) return;
+    term.removeListener(_onTermChanged);
+    term.dispose();
     _term = null;
+  }
+
+  void _restartTerminal() {
+    _disposeTerm();
     setState(_openTerminal);
   }
 
   @override
   void dispose() {
-    _term?.dispose();
+    _disposeTerm();
     super.dispose();
   }
 

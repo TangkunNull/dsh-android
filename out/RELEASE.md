@@ -7,6 +7,7 @@
 
 | 制品 | 体积 | versionCode | libnode | 下载 |
 |---|---|---|---|---|
+| `dsh-android-0.1.59-release.apk` | 80 MB | 55 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.58-release.apk` | 80 MB | 54 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.57-release.apk` | 80 MB | 53 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.56-release.apk` | 80 MB | 52 | full（small-icu） | 本地待测（未发布） |
@@ -46,15 +47,16 @@
 探针版（`ai.dsh.probe`）：点「生成报告」，导出环境与启动日志，用于没有 adb 时定位问题。
 
 产物命名：主应用 `dsh-android-<版本>-release.apk`，探针 `dsh-probe-<版本>-release.apk`。
-两者 versionName / versionCode 始终对齐（0.1.58 / 54）；主应用包名 0.1.54 起为 `com.dshandroid.ai`（此前 `ai.dsh.app`；旧版无法覆盖升级），避免"哪个包对应哪次修复"说不清。
+两者 versionName / versionCode 始终对齐（0.1.59 / 55）；主应用包名 0.1.54 起为 `com.dshandroid.ai`（此前 `ai.dsh.app`；旧版无法覆盖升级），避免"哪个包对应哪次修复"说不清。
 0.1.18 起只重打主应用：改动在 Flutter / Kotlin 壳层与 host 桥，探针包无需重出。
-运行时的 buildId 是 `68415b17ed430719`（未变；`runtime.zip` 约 39.7 MB）——0.1.58 未改 Node 运行时，覆盖安装不会重解包。
+运行时的 buildId 是 `57809cacfa853b42`（0.1.59 起；`runtime.zip` 41.68 MB）——本版改了 profile（permission 始终挂载、非 Landlock 用 `@dsh-android/shell-mode` 提供 `sandboxMode`），覆盖安装后首次启动会重解包一次（30~40 秒，属预期），随后进入首次启动界面完成能力检测与沙箱安装。
 minSdk 28（Android 9+），arm64-v8a。
 
 ## 2. 台账
 
 | 文件 | 体积 | SHA-256 | versionCode | 运行时 buildId |
 |---|---|---|---|---|
+| `dsh-android-0.1.59-release.apk` | 80 MB | `c3868294119d908447cd4bbe5c3e2110916d3fddc5aab32d55e8728301bf4313` | 55 | `57809cacfa853b42` |
 | `dsh-android-0.1.58-release.apk` | 80 MB | `93a446fc63f8c3fce0fa378cf49a99575a27756d31eb254d4854803f37a8c4bd` | 54 | `68415b17ed430719`（未变） |
 | `dsh-android-0.1.57-release.apk` | 80 MB | `87fbba60be8d9c4d74b58f6b0c518ba74d0149c7cf2a5a9bfeac1d68ad27b03d` | 53 | `68415b17ed430719` |
 | `dsh-android-0.1.56-release.apk` | 80 MB | `e35a12d9f25ddc2b9854cd184ce145de3e396cf9723934cc05bd18a6afc0e149` | 52 | `5d81e8cf119bd8f4` |
@@ -97,6 +99,18 @@ minSdk 28（Android 9+），arm64-v8a。
 | `dsh-android-0.1.18-release.apk` | 63 MB | `a9a710a5b938662a1771bff9528937c429604e5284e3629a0ca14af059381d3c` | 14 | `8100fb8ec3fc5af7`（16433 文件） |
 | `dsh-android-0.1.17-release.apk` | 63 MB | `c4069ec7ff8e77460d072d9aee95cdc3077601542308c235c4858457bf8ae9f0` | 13 | `8100fb8ec3fc5af7`（16433 文件） |
 | `dsh-probe-0.1.17-release.apk` | 54 MB | `1a966f74bca0fc70426f171ee50a612ab5c7a7ec763f930079a775c7f12c3cec` | 13 | `8100fb8ec3fc5af7`（16433 文件） |
+
+### 0.1.59 改了什么
+
+修复无内核沙箱设备的「权限」读取失败；彻底只走 Linux 沙箱；首次启动界面整合系统能力检测与沙箱安装；修复 dpkg 中断安装失败：
+
+| 项 | 内容 |
+|---|---|
+| 权限读取修复 | 以前 `DSH_SANDBOX_ANDROID !== 'landlock'` 时 `@deepseek-ai/dsh-permission-presets` 不挂载，`permissionPresets/catalog` 端点不存在 → 通用设置→权限「读取失败」。现在该插件始终挂载；非 Landlock 用新插件 `@dsh-android/shell-mode`（`LocalShellModeExecutor` 继承 `LocalBashExecutor`）暴露 `sandboxMode = sandboxPolicy.defaultMode`，满足上游构造前置；三档权限（仅可查看/工作区内修改/完全权限）可读可写，`settings/mutate` 的 `permission.defaultPreset` 生效；文件写入围栏仍由 `fs-sandbox` 执行 |
+| 只用沙箱 | `sandbox_shell.c` 未安装/未就绪/缺 proot 或 loader 时不再 exec `/system/bin/sh`，改为中文报错并 exit 127；`BashShim` 缺垫片不建链接并删除旧 `runtime/bin/bash` 链接；`pty.open(sandbox:true)` 缺垫片返回 `pty-sandbox-unavailable` 错误并在工作台终端显示；Node `PATH` 收窄为仅 `runtime/bin`；设置→沙箱设置移除「启用 Linux 沙箱」开关；旧 `enabled:false` 配置自动迁移强制启用 |
+| 首次启动界面 | `BootScreen` 首次启动（需要解包，或未写 `onboarding.firstRunSetupDone` 且沙箱可用）显示完整清单：既有「检测系统能力」等九步 + 新增「安装 Linux 沙箱」步骤（下载中 xx% / 解压中 / 安装 git / Python… / 已就绪）；自动开始安装，失败显示错误 +「重试」「稍后再说」；启动完成且沙箱就绪才进入主界面并写入 `firstRunSetupDone`。权限引导页移除 Linux 沙箱卡片与自动安装，只保留通知/无障碍/电池优化 |
+| dpkg 修复 | `SandboxManager` 安装命令在 apt 前先执行 `dpkg --configure -a` 与 `apt-get -f install -y`，修复上次被取消/中断留下的 dpkg interrupted；`.dsh-base` 重试路径无需重新下载 |
+| 测试 | Flutter 862 passed / 3 skipped / 0 failed；Kotlin harness 79；Node 权限/垫片/pty 49 + 17；`flutter analyze` 仅原 2 条 info；runtime buildId `57809cacfa853b42` |
 
 ### 0.1.58 改了什么
 

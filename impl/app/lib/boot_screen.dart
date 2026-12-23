@@ -13,21 +13,35 @@ import 'app_info.dart';
 import 'boot_progress.dart';
 import 'dsh_tokens.dart';
 import 'host_boot.dart';
+import 'sandbox_client.dart';
+import 'settings_prefs.dart';
 import 'unix_bridge.dart';
 
 /// 启动加载页。
 ///
-/// **两种形态，由"这次要不要解包"决定**（判断在原生侧，见
-/// `RuntimeUnpacker.needsUnpack`）：
+/// **两种形态，由"这次是不是首次启动设置"决定**：
 ///
-///   * 首次安装 / APK 升级后：要展开 16 453 个文件，30-40 秒。显示完整清单，
-///     把 harness 日志拆成九步逐项打勾 —— 长时间等待必须让人看见"在动、动到哪"。
-///   * 平时启动：一两秒。只显示品牌与一行状态，不做进度条。给每天开十次的人
-///     摆一张九步清单，反而像卡住了。
+///   * 首次启动（能力检测 + Linux 沙箱安装 + 解包清单）：
+///       - 首次安装 / APK 升级后（`HostBootstrap.needsUnpack == true`，判断在
+///         原生侧 `RuntimeUnpacker.needsUnpack`）：要展开 16 453 个文件，
+///         30-40 秒；
+///       - 升级后首次启动（`SettingsKeys.firstRunSetupDone` 还没写过）且这台
+///         设备支持 Linux 沙箱：下载安装迷你 Debian 并装 git / Python。
+///     显示完整清单：把 harness 日志拆成九步逐项打勾，并在末尾追加一行
+///     「安装 Linux 沙箱」—— 长时间等待必须让人看见"在动、动到哪"。
+///   * 日常启动：一两秒。只显示品牌与一行状态，不做进度条。给每天开十次的人
+///     摆一张清单，反而像卡住了。
 ///
-/// 数据来源只有两个，都是原生侧已有的通道，没有为这个页面新增协议：
+/// 首次启动清单的进入条件（见 [_BootScreenState._tick]）：启动快照完成（或
+/// 桥接后 60 秒兜底，失败不进入）**且** 沙箱不再阻塞（平台不支持或已就绪）。
+/// 进入时写 `SettingsKeys.firstRunSetupDone` 并落盘；沙箱失败时给「重试」与
+/// 「稍后再说」（后者也写标记并进入主界面）。
+///
+/// 数据来源都是原生侧已有的通道，没有为这个页面新增协议：
 ///   * `HostBootstrap.readLog()`   —— harness.log（轮询只要尾部 16 KB，下载要全文）
 ///   * `HostBootstrap.readStatus()` —— status.json（解包 done/total 的兜底）
+///   * `SandboxClient.status()` / `install()` —— Linux 沙箱状态与安装
+///   * `SettingsStore` —— `onboarding.firstRunSetupDone` 标记
 /// 失败时还有第三个出口：`HostBootstrap.saveLog()` 把日志（或日志为空时的诊断
 /// 文本）写进「下载」，见 [_BootScreenState._downloadLog]。
 class BootScreen extends StatefulWidget {
@@ -37,7 +51,20 @@ class BootScreen extends StatefulWidget {
   /// 判定完成后调用。由外层把主界面换上来，这一页随即被卸载。
   final VoidCallback onEnter;
 
-  const BootScreen({super.key, required this.host, required this.onEnter});
+  /// 偏好存储（`onboarding.firstRunSetupDone`）。null = 现造一个（走
+  /// `ai.dsh/host` 的 `paths`）；测试可注入 `SettingsStore(persist: false)`。
+  final SettingsStore? store;
+
+  /// Linux 沙箱的通道封装。测试注入假实现即可断言自动安装 / 重试。
+  final SandboxClient sandboxClient;
+
+  const BootScreen({
+    super.key,
+    required this.host,
+    required this.onEnter,
+    this.store,
+    this.sandboxClient = const SandboxClient(),
+  });
 
   @override
   State<BootScreen> createState() => _BootScreenState();
@@ -51,9 +78,34 @@ class _BootScreenState extends State<BootScreen> {
   /// 「下载日志」正在进行：按钮置灰 + 转圈，挡掉连点造成的多份文件。
   bool _savingLog = false;
 
+  /// 偏好存储：读 / 写 `onboarding.firstRunSetupDone`。
+  late final SettingsStore _store = widget.store ?? SettingsStore();
+
   /// null = 还没问到。问到 false 就是快速启动，永远不进清单模式 ——
   /// 这样界面不会先闪一下清单再切走。
   bool? _needsUnpack;
+
+  /// 这次启动时 `onboarding.firstRunSetupDone` 还没写过（升级后首次启动 /
+  /// 新装）。写标记的时机在进入主界面（或沙箱失败点「稍后再说」）。
+  bool _firstRunPending = false;
+
+  /// 初始化读到沙箱在设备上可用（`available == true`）。**锁定**这个事实：
+  /// 之后沙箱状态即使中途变成 unavailable，也不能把 `_setupMode` 翻回日常形态
+  /// （见 [_sandboxCanEnter] 的不卡死处理）。
+  bool _sandboxAvailableAtStart = false;
+
+  /// Linux 沙箱的当前快照（设置页之外的第二处状态显示）。
+  SandboxStatus _sandbox = SandboxStatus.unavailable;
+
+  /// 本次启动是否已经自动（或手动重试）触发过 `install()`。失败后不自动
+  /// 无限重试：重试只能由失败面板的按钮显式触发。
+  bool _sandboxAttempted = false;
+
+  /// 「重试」请求在途：按钮置灰，防止连点。
+  bool _sandboxRequesting = false;
+
+  /// 正在做「收尾写标记 → 进入主界面」，防止重复触发。
+  bool _finishing = false;
 
   String _rawStatus = '';
   BootSnapshot _snapshot = const BootSnapshot(
@@ -63,19 +115,40 @@ class _BootScreenState extends State<BootScreen> {
     bridgeConnected: false,
   );
 
-  /// 桥连上但迟迟等不到 `dsh attached` 的兜底计时（只在解包模式下有意义）。
+  /// 桥连上但迟迟等不到 `dsh attached` 的兜底计时（只在首次启动清单模式下有意义）。
   DateTime? _bridgeSince;
 
   final DateTime _startedAt = DateTime.now();
 
-  bool get _installMode => _needsUnpack == true;
+  /// 本次是否走「首次启动清单」形态：
+  ///
+  ///   * 要解包（首次安装 / APK 升级）→ 完整清单；
+  ///   * `firstRunSetupDone` 没写过 且 设备支持 Linux 沙箱 → 完整清单（含沙箱
+  ///     下载安装步骤）；
+  ///   * 其余日常启动 → slim splash，桥一通就进主界面。
+  ///
+  /// 判定未完成（[_needsUnpack] 为 null）时按 false 处理：首帧仍是 slim splash，
+  /// 读完三项事实（needsUnpack / firstRunSetupDone / sandboxStatus）再定形态。
+  bool get _setupMode =>
+      _needsUnpack != null &&
+      (_needsUnpack == true || (_firstRunPending && _sandboxAvailableAtStart));
+
+  /// 首次启动清单里「Linux 沙箱」一行是否显示：仅首次启动形态且设备支持沙箱。
+  bool get _sandboxStepShown => _setupMode && _sandbox.available;
+
+  /// 沙箱安装失败面板是否显示。
+  bool get _showSandboxFailure => _sandboxStepShown && _sandbox.failed;
+
+  /// 沙箱这一项是否已经不再阻塞进入主界面：平台不支持视为通过，否则要 ready。
+  /// 中途读成 unavailable 也视为通过 —— 不把用户永远扣在启动页上。
+  bool get _sandboxCanEnter => !_sandbox.available || _sandbox.ready;
 
   @override
   void initState() {
     super.initState();
     widget.host.addListener(_onBridgeChanged);
     if (widget.host.value != null) _bridgeSince = DateTime.now();
-    unawaited(_askNeedsUnpack());
+    unawaited(_initSetup());
     unawaited(_tick());
     _timer =
         Timer.periodic(const Duration(seconds: 1), (_) => unawaited(_tick()));
@@ -88,20 +161,134 @@ class _BootScreenState extends State<BootScreen> {
     super.dispose();
   }
 
-  /// 问一次"这次要不要解包"。问不到（桌面/测试）就按解包模式处理：
-  /// 多显示一张清单无害，白屏有。
-  Future<void> _askNeedsUnpack() async {
-    final needs = await HostBootstrap.needsUnpack();
+  /// 初始化读三项事实：要不要解包（原生侧）、`firstRunSetupDone`（偏好）、
+  /// Linux 沙箱状态（原生侧）。读完之前首帧保持 slim splash（`_needsUnpack`
+  /// 还是 null），读完才决定形态并处理"已经很早就有桥"的快速启动。
+  Future<void> _initSetup() async {
+    final needsFuture = HostBootstrap.needsUnpack();
+    final sandboxFuture = _readSandboxStatus();
+    final loadFuture = _store.load();
+
+    final needs = await needsFuture;
+    final sandbox = await sandboxFuture;
+    await loadFuture;
     if (!mounted) return;
-    setState(() => _needsUnpack = needs ?? true);
-    // 快速启动：不依赖日志，桥一通就进。
-    if (needs == false && widget.host.value != null) _enter();
+
+    // 问不到（桌面 / 测试）就按"要解包"处理：多显示一张清单无害，白屏有。
+    final needsUnpack = needs ?? true;
+    final firstRunPending = !_store.boolOf(SettingsKeys.firstRunSetupDone);
+
+    setState(() {
+      _needsUnpack = needsUnpack;
+      _firstRunPending = firstRunPending;
+      _sandbox = sandbox;
+      _sandboxAvailableAtStart = sandbox.available;
+    });
+
+    if (_setupMode) {
+      // 首次启动清单：进入即自动安装一次 Linux 沙箱（若尚未就绪且没在跑）。
+      _maybeStartSandboxInstall();
+    } else if (widget.host.value != null) {
+      // 快速启动：不依赖日志，桥一通就进。
+      _enter();
+    }
+  }
+
+  Future<SandboxStatus> _readSandboxStatus() async {
+    try {
+      return await widget.sandboxClient.status();
+    } catch (_) {
+      return SandboxStatus.unavailable;
+    }
+  }
+
+  /// 自动触发一次 Linux 沙箱安装。
+  ///
+  /// 条件：设备支持（available）、尚未就绪（!ready）、当前没在跑（!busy）、
+  /// 本次启动还没尝试过（!_sandboxAttempted）。`install()` 幂等，异常吞掉：
+  /// 失败会在随后的 `status()` 轮询里读成 `failed` 并由失败面板展示。
+  void _maybeStartSandboxInstall() {
+    if (!_sandboxStepShown) return;
+    final s = _sandbox;
+    if (s.ready || s.busy) return;
+    if (_sandboxAttempted) return;
+    _sandboxAttempted = true;
+    unawaited(_fireSandboxInstall());
+  }
+
+  Future<void> _fireSandboxInstall() async {
+    try {
+      final status = await widget.sandboxClient.install();
+      if (!mounted) return;
+      setState(() => _sandbox = status);
+    } catch (_) {
+      // fire-and-forget：通道异常 / 平台错误都吞掉，下一轮轮询按真实状态显示。
+    }
+  }
+
+  /// 失败面板「重试」：清掉本地错误显示，再发一次 `install()` 并立即重读状态。
+  Future<void> _retrySandbox() async {
+    if (_sandboxRequesting) return;
+    _sandboxAttempted = true;
+    setState(() {
+      _sandboxRequesting = true;
+      // 立即清掉本地错误显示（回到「准备下载」），不等原生回包。
+      _sandbox = SandboxStatus(
+        available: _sandbox.available,
+        ready: false,
+        phase: 'idle',
+        progress: 0,
+        error: '',
+        sizeBytes: _sandbox.sizeBytes,
+        receivedBytes: _sandbox.receivedBytes,
+        totalBytes: _sandbox.totalBytes,
+        rootfsPath: _sandbox.rootfsPath,
+        version: _sandbox.version,
+      );
+    });
+    try {
+      final status = await widget.sandboxClient.install();
+      if (!mounted) return;
+      setState(() => _sandbox = status);
+    } catch (_) {
+      final status = await _readSandboxStatus();
+      if (!mounted) return;
+      setState(() => _sandbox = status);
+    } finally {
+      if (mounted) setState(() => _sandboxRequesting = false);
+    }
+  }
+
+  /// 失败面板「稍后再说」：写 `firstRunSetupDone` 并落盘，然后进入主界面。
+  /// 终端与 AI 命令在安装好之前会报沙箱未就绪；设置页里随时可以重试。
+  Future<void> _skipSandbox() => _completeSetupAndEnter();
+
+  /// 首次启动清单完成：写 `firstRunSetupDone` → 落盘 → 进入主界面。
+  ///
+  /// 落盘失败不阻塞进入：内存里的标记已经写了，本次会话不会再当作首次启动。
+  Future<void> _completeSetupAndEnter() async {
+    if (_finishing || _entering) return;
+    _finishing = true;
+    try {
+      _store.putBool(SettingsKeys.firstRunSetupDone, true);
+      try {
+        await _store.flush();
+      } catch (_) {
+        // 落盘失败不该把用户扣在启动页。
+      }
+      if (!mounted) return;
+      _enter();
+    } finally {
+      _finishing = false;
+    }
   }
 
   void _onBridgeChanged() {
     if (widget.host.value != null) {
       _bridgeSince ??= DateTime.now();
-      if (_needsUnpack == false) {
+      // 只有「已判定不是首次启动清单形态」才桥一通就进；首次启动清单要等
+      // 解包 / 沙箱都完成，由 [_tick] 判定（见 _setupMode 的说明）。
+      if (_needsUnpack == false && !_setupMode) {
         _enter();
         return;
       }
@@ -114,6 +301,10 @@ class _BootScreenState extends State<BootScreen> {
     if (_busy || _entering) return;
     _busy = true;
     try {
+      // 首次启动清单里同时轮询沙箱状态；读取异常按 unavailable 处理，
+      // 中途变成 unavailable 也不卡死（[_sandboxCanEnter] 视为通过）。
+      final SandboxStatus? sandbox =
+          _setupMode ? await _readSandboxStatus() : null;
       final log = await HostBootstrap.readLog();
       final status = await HostBootstrap.readStatus();
       if (!mounted) return;
@@ -128,32 +319,47 @@ class _BootScreenState extends State<BootScreen> {
       setState(() {
         _snapshot = snapshot;
         _rawStatus = HostBootstrap.status.value;
+        if (sandbox != null) _sandbox = sandbox;
       });
 
-      // 快速启动不解析清单：桥连上就走。但也不能永远停在"正在启动"——
-      // 服务崩了、或者被系统回收，15 秒后切到清单页，那里有失败原因和日志。
-      if (_needsUnpack == false) {
-        if (widget.host.value != null) {
-          _enter();
-        } else if (DateTime.now().difference(_startedAt) >
-            const Duration(seconds: 15)) {
-          setState(() => _needsUnpack = true);
+      // 三项事实还没读完：只更新快照，不判定形态也不进入。
+      if (_needsUnpack == null) return;
+
+      if (_setupMode) {
+        // 进入首次启动模式后（以及状态变化后）都过一遍自动安装判定；
+        // `_sandboxAttempted` 保证只自动发一次。
+        _maybeStartSandboxInstall();
+
+        if (snapshot.finished) {
+          // 启动快照完成，但沙箱还在下载/解压/安装 → 继续停在清单页轮询。
+          if (_sandboxCanEnter) await _completeSetupAndEnter();
+          return;
+        }
+        // 启动失败不进入（走 _FailurePanel）；沙箱状态不影响失败展示。
+        if (snapshot.failed) return;
+
+        // 兜底：桥通了、没报错、但 60 秒都没等到装配完成的信号（旧 runtime
+        // 不打 `plugins {…}`）。沙箱没就绪就继续等 —— 不提前进主界面。
+        final since = _bridgeSince;
+        if (since != null &&
+            DateTime.now().difference(since) > const Duration(seconds: 60) &&
+            _sandboxCanEnter) {
+          await _completeSetupAndEnter();
         }
         return;
       }
 
-      if (snapshot.finished) {
+      // 日常启动（快速启动）：不解析清单，桥连上就走。但也不能永远停在
+      // "正在启动"—— 服务崩了、或者被系统回收，15 秒后切到清单页，那里有
+      // 失败原因和日志。
+      if (widget.host.value != null) {
         _enter();
-        return;
-      }
-
-      // 兜底：桥通了、没报错、但 60 秒都没等到装配完成的信号（旧 runtime
-      // 不打 `plugins {…}`）。别让用户永远停在这一页。
-      final since = _bridgeSince;
-      if (!snapshot.failed &&
-          since != null &&
-          DateTime.now().difference(since) > const Duration(seconds: 60)) {
-        _enter();
+      } else if (DateTime.now().difference(_startedAt) >
+          const Duration(seconds: 15)) {
+        setState(() {
+          _needsUnpack = true;
+          _firstRunPending = false;
+        });
       }
     } finally {
       _busy = false;
@@ -167,7 +373,7 @@ class _BootScreenState extends State<BootScreen> {
     _entering = true;
     _timer?.cancel();
     final delay =
-        _installMode ? const Duration(milliseconds: 700) : Duration.zero;
+        _setupMode ? const Duration(milliseconds: 700) : Duration.zero;
     Future<void>.delayed(delay, () {
       if (mounted) widget.onEnter();
     });
@@ -183,10 +389,10 @@ class _BootScreenState extends State<BootScreen> {
       rawStatus: _rawStatus,
       needsUnpack: _needsUnpack != false,
     );
-    if (!_installMode) return _SlimSplash(t: t, status: status);
+    if (!_setupMode) return _SlimSplash(t: t, status: status);
 
-    final steps = _snapshot.steps;
-    final ratio = _overall(_snapshot);
+    final steps = _displaySteps;
+    final ratio = _overallForDisplay();
 
     return Scaffold(
       backgroundColor: t.bgBase,
@@ -218,6 +424,18 @@ class _BootScreenState extends State<BootScreen> {
                             label: '${(ratio * 100).round()}%'),
                         const SizedBox(height: 22),
                         if (steps.isNotEmpty) _Checklist(t: t, steps: steps),
+                        if (_showSandboxFailure) ...[
+                          const SizedBox(height: 18),
+                          _SandboxFailurePanel(
+                            t: t,
+                            error: _sandbox.error.isEmpty
+                                ? 'Linux 沙箱安装失败'
+                                : _sandbox.error,
+                            busy: _sandboxRequesting,
+                            onRetry: _retrySandbox,
+                            onSkip: _skipSandbox,
+                          ),
+                        ],
                         if (_snapshot.failed) ...[
                           const SizedBox(height: 18),
                           _FailurePanel(
@@ -287,6 +505,76 @@ class _BootScreenState extends State<BootScreen> {
         ));
     } finally {
       if (mounted) setState(() => _savingLog = false);
+    }
+  }
+
+  /// 清单里展示的步骤：现有九步 + 首次启动清单里的「安装 Linux 沙箱」一行。
+  ///
+  /// 只在首次启动形态且设备支持沙箱时追加；状态映射见各分支（`ready` →
+  /// done「已就绪」；`downloading` → running「下载中 xx%」/「正在连接」；
+  /// `extracting` →「解压中」；`installing` →「安装 git / Python…」；
+  /// `failed` → failed「安装失败」；其余（`idle`）→ running「准备下载」）。
+  List<BootStep> get _displaySteps {
+    final base = _snapshot.steps;
+    if (!_sandboxStepShown) return base;
+    final s = _sandbox;
+    final BootPhase phase;
+    final String detail;
+    if (s.ready) {
+      phase = BootPhase.done;
+      detail = '已就绪';
+    } else if (s.phase == 'downloading') {
+      phase = BootPhase.running;
+      detail = s.progress > 0 ? '下载中 ${s.progress}%' : '正在连接';
+    } else if (s.phase == 'extracting') {
+      phase = BootPhase.running;
+      detail = '解压中';
+    } else if (s.phase == 'installing') {
+      phase = BootPhase.running;
+      detail = '安装 git / Python…';
+    } else if (s.failed) {
+      phase = BootPhase.failed;
+      detail = '安装失败';
+    } else {
+      phase = BootPhase.running;
+      detail = '准备下载';
+    }
+    return <BootStep>[
+      ...base,
+      BootStep(
+        id: 'sandbox',
+        title: '安装 Linux 沙箱',
+        phase: phase,
+        detail: detail,
+      ),
+    ];
+  }
+
+  /// 进度条取值：九步清单算法（[_overall]）不变；首次启动形态带沙箱步骤时
+  /// 把沙箱折算进最后 10%（`bootOverall * 0.9 + sandboxFraction * 0.1`），
+  /// 全部完成（boot=1 且沙箱 ready=1）时正好 100%。
+  double _overallForDisplay() {
+    final boot = _overall(_snapshot);
+    if (!_sandboxStepShown) return boot;
+    return (boot * 0.9 + _sandboxFraction() * 0.1).clamp(0.0, 1.0).toDouble();
+  }
+
+  /// 沙箱步骤的进度占比（0..1）：ready=1；downloading 按百分比；解压/安装
+  /// 阶段接近完成；失败 / 尚未开始 = 0。
+  double _sandboxFraction() {
+    final s = _sandbox;
+    if (s.ready) return 1.0;
+    switch (s.phase) {
+      case 'downloading':
+        return (s.progress / 100).clamp(0.0, 1.0).toDouble();
+      case 'extracting':
+        return 0.9;
+      case 'installing':
+        return 0.95;
+      case 'failed':
+        return 0.0;
+      default:
+        return 0.0;
     }
   }
 
@@ -839,6 +1127,93 @@ class _FailurePanel extends StatelessWidget {
                       )
                     : Text('下载日志',
                         style: TextStyle(fontSize: DshTokens.fontCaption)),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 首次启动清单里 Linux 沙箱安装失败的出口：原因原文 + 「重试」/「稍后再说」。
+///
+/// 原因**不截断**（自动换行）：原生侧会把 `安装 git / Python 失败：E: dpkg was
+/// interrupted…` 这类信息逐字带上来，用户要能直接看懂失败点，而不是只看到
+/// 一行省略号。两个动作：
+///   * 「重试」→ 再发一次 `install()`（幂等），并立即清掉本地错误显示；
+///   * 「稍后再说」→ 写 `onboarding.firstRunSetupDone` 后直接进主界面 ——
+///     终端与 AI 命令在沙箱装好前会报未就绪，设置页里随时可重试或删除。
+class _SandboxFailurePanel extends StatelessWidget {
+  final DshTokens t;
+  final String error;
+
+  /// 「重试」在途：两个按钮都置灰，避免连点。
+  final bool busy;
+  final VoidCallback onRetry;
+  final VoidCallback onSkip;
+
+  const _SandboxFailurePanel({
+    required this.t,
+    required this.error,
+    required this.busy,
+    required this.onRetry,
+    required this.onSkip,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      key: const Key('boot-sandbox-error'),
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      decoration: BoxDecoration(
+        color: t.bgLayer1,
+        borderRadius: BorderRadius.circular(DshTokens.radiusMd),
+        border: Border.all(
+            color: t.stateError.withOpacity(0.35), width: DshTokens.hairline),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            error,
+            style: TextStyle(
+              fontSize: DshTokens.fontCaption,
+              height: 1.5,
+              color: t.stateError,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              const Spacer(),
+              TextButton(
+                key: const Key('boot-sandbox-skip'),
+                onPressed: busy ? null : onSkip,
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  minimumSize: const Size(0, 28),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                child: Text('稍后再说',
+                    style: TextStyle(fontSize: DshTokens.fontCaption)),
+              ),
+              const SizedBox(width: 4),
+              TextButton(
+                key: const Key('boot-sandbox-retry'),
+                onPressed: busy ? null : onRetry,
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  minimumSize: const Size(0, 28),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                child: Text(
+                  '重试',
+                  style: TextStyle(
+                    fontSize: DshTokens.fontCaption,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
               ),
             ],
           ),

@@ -2258,8 +2258,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   // Flutter / libnode / 插件 / 手机助手继续原生 Android。
   //
   // 与 ICU 的两点不同：
-  //   1. 没装时终端/bash 工具照常可用（垫片自己退回 /system/bin/sh），所以这一行
-  //      不需要写「重启后生效」；
+  //   1. 只有沙箱一条路（不再回退系统 shell）：没装时终端/bash 工具直接报
+  //      沙箱未就绪，所以这里也不再有「启用」开关；
   //   2. 删除是破坏性的（已装 apt 包一起消失），要二次确认。
 
   // ── 沙箱设置（独立分区，复用上面同一组状态与动作）──────────────────────────
@@ -2373,20 +2373,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _settingRow(
         id: 'sandbox-status',
         label: 'Linux 沙箱',
-        subtitle: '在手机里装一个迷你 Debian；终端与 AI 命令在 Linux 中运行（apt / git / Python）',
+        subtitle: _sandboxHint,
         control: _sandboxSettingsControl(status),
-      ),
-      _settingRow(
-        id: 'sandbox-config-enabled',
-        label: '启用 Linux 沙箱',
-        subtitle: '关闭后终端与 AI 命令回到系统 shell，已安装的 Debian 保留',
-        control: Switch(
-          key: const Key('sandbox-config-enabled'),
-          value: cfg.enabled,
-          onChanged: (value) => unawaited(
-            _saveSandboxConfig(cfg.copyWith(enabled: value)),
-          ),
-        ),
       ),
       _settingRow(
         id: 'sandbox-config-cwd',
@@ -2564,9 +2552,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  /// 「Linux 沙箱」两处共用的说明（通用设置那一行与沙箱设置状态卡）。
+  ///
+  /// 只走沙箱、永不回退系统 shell：未安装时终端与 AI 命令不可用（报沙箱未就绪），
+  /// 安装好后 apt / git / Python 都在这套迷你 Debian 里。
+  static const String _sandboxHint =
+      '在手机里装一个迷你 Debian；终端与 AI 命令只在 Linux 沙箱中运行（apt / git / Python）。'
+      '首次启动会自动安装，也可在这里重试或删除';
+
   Widget _sandboxRow(SettingsEntrySpec spec) {
-    const hint = '在手机里装一个迷你 Debian；终端与 AI 命令在 Linux 中运行（apt / git / Python）。'
-        '首次启动会自动下载，也可在这里重试或删除';
+    const hint = _sandboxHint;
     final status = _sandbox;
     if (status == null && !_sandboxLoaded) {
       return _settingRow(
@@ -2764,7 +2759,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w600),
         ),
         content: const Text(
-          '删除后终端与 AI 命令会回到系统 shell；已安装的 apt 包（git / Python 等）会一起删掉。',
+          '删除后终端与 AI 命令将不可用，直到重新安装；已安装的 apt 包（git / Python 等）也会一起删掉。',
           style: TextStyle(fontSize: 13, height: 1.5),
         ),
         actions: [

@@ -90,6 +90,11 @@ const LINUX_SANDBOX_BUNDLE_FILES = [
   'locale/zh.json',
   'locale/en.json',
 ];
+// 非 landlock 组合的 shell 执行器壳：与 webview / linux-sandbox 同构。实现是
+// `node/shell-mode/plugin.mjs`（LocalBashExecutor 子类 + sandboxMode getter），
+// 壳只让 profile 能按包名引用它（profile 的 permission-presets 始终挂载）。
+const SHELL_MODE_BUNDLE_DIR = path.join(PROFILE_DIR, 'node_modules', '@dsh-android', 'shell-mode');
+const SHELL_MODE_BUNDLE_FILES = ['package.json', 'lib/index.js'];
 // node-pty 的替换包：同一套接口，底下是 libdsh_pty.so。见 pty-shim/index.js 的头注释。
 const PTY_SHIM_DIR = path.join(ANDROID, 'pty-shim');
 /** react-dom 的运行时替身（见 android/react-dom-shim/index.js 的注释）。 */
@@ -149,6 +154,12 @@ const REQUIRED_ZIP_ENTRIES = [
   'node_modules/@dsh-android/linux-sandbox/lib/index.js',
   'node_modules/@dsh-android/linux-sandbox/locale/zh.json',
   'node_modules/@dsh-android/linux-sandbox/locale/en.json',
+  // 非 landlock 组合的 shell 执行器：壳 + 实现。shell-mode 的实现在
+  // `node/shell-mode/plugin.mjs`（src 整树同步而来），profile 的 insert 行按包名
+  // 解析到壳；壳的 re-export 再指到实现。两者缺一，profile 启动期即断。
+  'node/shell-mode/plugin.mjs',
+  'node_modules/@dsh-android/shell-mode/package.json',
+  'node_modules/@dsh-android/shell-mode/lib/index.js',
   // 命令隔离（Landlock）provider：壳 + locale。locale 少了 → 插件库存页退化成包名，
   // 显示元信息消失。
   'node_modules/@dsh-android/sandbox/package.json',
@@ -812,6 +823,16 @@ function collectEntries({ closure, modulesDir, includeProfileAssets = true, patc
     if (!fs.existsSync(abs)) throw new Error(`缺少 Linux 沙箱 bundle 文件 ${abs}`);
     const size = fs.statSync(abs).size;
     entries.push({ path: `node_modules/@dsh-android/linux-sandbox/${f}`, abs });
+    totalFiles += 1;
+    totalBytes += size;
+  }
+
+  // 2a-5) 非 landlock shell 执行器 bundle：与上面同构（壳 + 实现分两棵树）。
+  for (const f of SHELL_MODE_BUNDLE_FILES) {
+    const abs = path.join(SHELL_MODE_BUNDLE_DIR, f);
+    if (!fs.existsSync(abs)) throw new Error(`缺少 shell-mode bundle 文件 ${abs}`);
+    const size = fs.statSync(abs).size;
+    entries.push({ path: `node_modules/@dsh-android/shell-mode/${f}`, abs });
     totalFiles += 1;
     totalBytes += size;
   }

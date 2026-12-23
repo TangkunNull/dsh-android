@@ -224,6 +224,53 @@ test('客户端断开时它开着的终端被收掉', { skip }, async () => {
   }
 });
 
+test('pty.open sandbox:true 且缺 DSH_SANDBOX_SHELL 返回错误帧，不回退 sh', { skip }, async () => {
+  const saved = process.env.DSH_SANDBOX_SHELL;
+  const { server, socketPath, dir } = await startBridge();
+  try {
+    delete process.env.DSH_SANDBOX_SHELL;
+    const client = await openSession(socketPath);
+    client.send({ t: 'pty.open', id: 1, sid: 't1', sandbox: true, shell: '/bin/sh' });
+    const err = await client.waitFor(
+      (f) => f.t === 'error' && f.id === 1,
+      5000,
+      'sandbox pty.open error',
+    );
+    assert.equal(err.code, 'pty-sandbox-unavailable');
+    assert.match(err.message, /libdsh-sandbox-shell\.so/);
+    assert.equal(client.frames.some((f) => f.t === 'ack'), false, '不应回退 spawn msg.shell');
+    client.socket.destroy();
+  } finally {
+    if (saved !== undefined) process.env.DSH_SANDBOX_SHELL = saved;
+    else delete process.env.DSH_SANDBOX_SHELL;
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pty.open sandbox:true 且 DSH_SANDBOX_SHELL 指向不存在文件返回错误帧', { skip }, async () => {
+  const saved = process.env.DSH_SANDBOX_SHELL;
+  const { server, socketPath, dir } = await startBridge();
+  try {
+    process.env.DSH_SANDBOX_SHELL = join(dir, 'no-such-libdsh-sandbox-shell.so');
+    const client = await openSession(socketPath);
+    client.send({ t: 'pty.open', id: 1, sid: 't1', sandbox: true, shell: '/bin/sh' });
+    const err = await client.waitFor(
+      (f) => f.t === 'error' && f.id === 1,
+      5000,
+      'sandbox pty.open missing-file error',
+    );
+    assert.equal(err.code, 'pty-sandbox-unavailable');
+    assert.match(err.message, /libdsh-sandbox-shell\.so/);
+    client.socket.destroy();
+  } finally {
+    if (saved !== undefined) process.env.DSH_SANDBOX_SHELL = saved;
+    else delete process.env.DSH_SANDBOX_SHELL;
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('没有 native 时 pty.open 给出可操作的错误', { skip }, async () => {
   const { server, socketPath, dir } = await startBridge();
   const saved = process.env.DSH_PTY_NATIVE;

@@ -103,7 +103,12 @@ class SandboxStatus {
 /// 字段固定为枚举字符串，非法值一律回落默认 —— 与原生 `SandboxConfig.Config`
 /// 的校验规则逐条一致。没有通道（桌面 / 测试）时用 [SandboxConfig.defaults]。
 class SandboxConfig {
-  /// `false` = 终端与 AI bash 即使已安装也回退系统 sh。
+  /// 历史协议字段（默认 true）。终端与 AI 命令只走 Linux 沙箱、不再回退系统
+  /// shell，所以 UI 与保存逻辑都不再修改它；保留字段只为与原生配置读写兼容。
+  ///
+  /// 0.1.59 起沙箱**始终启用**：原生 `SandboxConfig` 会把 `enabled` 强制为
+  /// `true`（旧配置里的 `false` 自动迁移、`sandboxSetConfig` 忽略 `false`），
+  /// UI 也没有任何入口能发出 `false`。这里的解析逻辑保留只为兼容旧回包/旧测试。
   final bool enabled;
 
   /// `root` | `workspace`（交互终端默认登录目录）。
@@ -164,6 +169,8 @@ class SandboxConfig {
     );
   }
 
+  /// 序列化为通道字段。`enabled` 仍会带上（协议兼容），但原生侧恒强制为
+  /// `true`，这里传 `false` 也不会真正禁用沙箱。
   Map<String, dynamic> toMap() => <String, dynamic>{
         'enabled': enabled,
         'defaultCwd': defaultCwd,

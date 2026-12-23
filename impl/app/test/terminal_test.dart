@@ -2,10 +2,38 @@
 /// split mid-escape-sequence, which is the failure mode worth covering: a
 /// half-received `\u001b[38;5;` must not print garbage into the grid.
 
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:dsh_native/harness_client.dart';
 import 'package:dsh_native/terminal.dart';
+import 'package:dsh_native/terminal_controller.dart';
+
+/// `pty.open` 永远不回、由测试决定何时失败的桥。
+class _PendingBridge implements HarnessBridge {
+  final Completer<Map<String, dynamic>> pending = Completer<Map<String, dynamic>>();
+  final List<Map<String, dynamic>> requests = <Map<String, dynamic>>[];
+  final List<Map<String, dynamic>> sent = <Map<String, dynamic>>[];
+
+  @override
+  Stream<Map<String, dynamic>> get events => const Stream<Map<String, dynamic>>.empty();
+
+  @override
+  void send(Map<String, dynamic> command) => sent.add(command);
+
+  @override
+  Future<Map<String, dynamic>> request(
+    Map<String, dynamic> command, {
+    Duration timeout = const Duration(seconds: 20),
+  }) {
+    requests.add(command);
+    return pending.future;
+  }
+
+  @override
+  void dispose() {}
+}
 
 void main() {
   test('plain text lands in the grid and tracks the cursor', () {
@@ -161,5 +189,41 @@ void main() {
     for (final c in ansiColors) {
       expect((c >> 24) & 0xFF, 0xFF);
     }
+  });
+
+  // 面板的生命周期由界面控制：用户可以一边等 `pty.open` 一边把终端关掉。
+  // 迟到的失败如果还去 notify，ChangeNotifier 在 dispose 之后被通知会直接抛
+  // 断言 —— 真机上是「关终端闪一下红屏」，这里把它钉住。
+  group('TerminalController 在 dispose 之后', () {
+    test('迟到的 pty.open 失败被丢弃，不再 notify', () async {
+      final bridge = _PendingBridge();
+      final controller = TerminalController(bridge);
+      final starting = controller.start();
+
+      controller.dispose();
+      bridge.pending.completeError(StateError('pty.open failed'));
+      await starting;
+
+      expect(controller.error, isNull);
+    });
+
+    test('dispose 会向后端收进程，且只发一次 pty.open', () async {
+      final bridge = _PendingBridge();
+      final controller = TerminalController(bridge);
+      final starting = controller.start();
+      // 第二次 start 是 no-op：`_started` 已经置位，不该再开一个 shell。
+      await controller.start();
+
+      controller.dispose();
+
+      final opens = bridge.requests.where((c) => c['t'] == 'pty.open').length;
+      expect(opens, 1);
+      expect(bridge.sent.any((c) => c['t'] == 'pty.close'), isTrue);
+      // 让挂起的请求有个了结，避免测试结束时留下未完成的 future。
+      if (!bridge.pending.isCompleted) {
+        bridge.pending.completeError(StateError('pty.open failed'));
+      }
+      await starting;
+    });
   });
 }

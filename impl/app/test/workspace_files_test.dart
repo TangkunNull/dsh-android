@@ -14,6 +14,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:dsh_native/harness_client.dart';
 import 'package:dsh_native/sandbox_fs_client.dart';
+import 'package:dsh_native/unix_bridge.dart';
 import 'package:dsh_native/workspace_panel.dart';
 
 /// 1×1 透明 PNG（测试只需要「是图片」这条路径，不关心画面）。
@@ -36,6 +37,36 @@ class _FakeBridge implements HarnessBridge {
     Duration timeout = const Duration(seconds: 20),
   }) async {
     requests.add(Map<String, dynamic>.of(command));
+    return <String, dynamic>{'t': 'ok', 'v': null};
+  }
+
+  @override
+  void dispose() {}
+}
+
+/// `pty.open` 直接报沙箱不可用（与真实桥的错误语义一致：request() 抛
+/// [HarnessCommandError]）。
+class _PtyUnavailableBridge implements HarnessBridge {
+  final List<Map<String, dynamic>> requests = <Map<String, dynamic>>[];
+
+  @override
+  Stream<Map<String, dynamic>> get events => const Stream.empty();
+
+  @override
+  void send(Map<String, dynamic> command) {}
+
+  @override
+  Future<Map<String, dynamic>> request(
+    Map<String, dynamic> command, {
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    requests.add(Map<String, dynamic>.of(command));
+    if (command['t'] == 'pty.open') {
+      throw const HarnessCommandError(
+        'pty-sandbox-unavailable',
+        'Linux 沙箱启动器缺失',
+      );
+    }
     return <String, dynamic>{'t': 'ok', 'v': null};
   }
 
@@ -201,6 +232,32 @@ void main() {
     await tester.tap(find.byKey(const Key('workspace-tab-terminal')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('workspace-terminal')), findsOneWidget);
+  });
+
+  testWidgets('pty.open 报沙箱不可用时显示打不开终端与错误详情（不是空白/终端没有起来）',
+      (tester) async {
+    final fs = _FakeFs();
+    final bridge = _PtyUnavailableBridge();
+    await tester.binding.setSurfaceSize(const Size(900, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: SizedBox(
+          width: 340,
+          height: 760,
+          child: WorkspacePanel(bridge: bridge, sessionId: 's1', sandboxFs: fs),
+        ),
+      ),
+    ));
+    await tester.pump();
+    expect(bridge.requests.any((r) => r['t'] == 'pty.open'), isTrue);
+
+    // start() 的 catch → notifyListeners() → 面板重建一次显示错误态。
+    await tester.pumpAndSettle();
+    expect(find.text('打不开终端'), findsOneWidget);
+    expect(find.textContaining('Linux 沙箱启动器缺失'), findsOneWidget);
+    expect(find.text('终端没有起来'), findsNothing);
+    expect(find.byKey(const Key('workspace-retry')), findsOneWidget);
   });
 
   testWidgets('空目录与读取失败：不白屏，错误可重试', (tester) async {

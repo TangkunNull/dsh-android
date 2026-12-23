@@ -48,6 +48,7 @@ class SandboxConfigTest {
         assertEquals(SandboxConfig.Config(), cfg)
 
         // 合法值保留，缺省字段仍回落默认。
+        // 0.1.59 起 `enabled` 不再可配：旧值 false 一律被强制纠正为启用。
         val partial = SandboxConfig.Config.fromMap(
             mapOf(
                 "enabled" to false,
@@ -55,11 +56,33 @@ class SandboxConfigTest {
                 "aptMirror" to "tuna",
             ),
         )
-        assertEquals(false, partial.enabled)
+        assertTrue(partial.enabled)
         assertEquals("workspace", partial.defaultCwd)
         assertEquals("tuna", partial.aptMirror)
         assertEquals("default", partial.dns)
         assertEquals("Asia/Shanghai", partial.timezone)
+    }
+
+    @Test
+    fun enabledIsAlwaysTrueRegardlessOfInput() {
+        // 任何输入（false / "false" / 缺省 / 垃圾值）都得到启用状态。
+        val inputs = listOf<Map<*, *>?>(
+            null,
+            emptyMap<String, Any>(),
+            mapOf("enabled" to false),
+            mapOf("enabled" to "false"),
+            mapOf("enabled" to "FALSE"),
+            mapOf("enabled" to "maybe"),
+        )
+        for (input in inputs) {
+            val cfg = SandboxConfig.Config.fromMap(input)
+            assertTrue("input=$input", cfg.enabled)
+            assertEquals(true, cfg.toMap()["enabled"])
+            assertTrue(SandboxConfig.toJson(cfg).contains("\"enabled\": true"))
+            assertTrue(SandboxConfig.envText(cfg).startsWith("ENABLED=1\n"))
+        }
+        // 直接构造的 Config 也永远是启用（类型上没有禁用的位置）。
+        assertTrue(SandboxConfig.Config().enabled)
     }
 
     @Test
@@ -74,15 +97,16 @@ class SandboxConfigTest {
     @Test
     fun jsonRoundTrips() {
         val cfg = SandboxConfig.Config(
-            enabled = false,
             defaultCwd = "workspace",
             aptMirror = "official",
             dns = "google",
             timezone = "UTC",
         )
         val json = SandboxConfig.toJson(cfg)
+        assertTrue(json.contains("\"enabled\": true"))
         assertEquals(cfg, SandboxConfig.parseJson(json))
 
+        // 旧版遗留的 "enabled": false 仍能解析（其它字段照读），但 enabled 被纠正为 true。
         val partial = SandboxConfig.parseJson(
             """
             {
@@ -93,7 +117,7 @@ class SandboxConfigTest {
             }
             """.trimIndent(),
         )
-        assertEquals(false, partial.enabled)
+        assertTrue(partial.enabled)
         assertEquals("workspace", partial.defaultCwd)
         assertEquals("aliyun", partial.aptMirror)
         assertEquals("114", partial.dns)
@@ -106,11 +130,16 @@ class SandboxConfigTest {
             "ENABLED=1\nDEFAULT_CWD=root\n",
             SandboxConfig.envText(SandboxConfig.Config()),
         )
+        // 无论配置怎么来，env 永远写 ENABLED=1（垫片看到 ENABLED=0 会直接退出）。
         assertEquals(
-            "ENABLED=0\nDEFAULT_CWD=workspace\n",
+            "ENABLED=1\nDEFAULT_CWD=workspace\n",
             SandboxConfig.envText(
-                SandboxConfig.Config(enabled = false, defaultCwd = "workspace"),
+                SandboxConfig.Config.fromMap(mapOf("enabled" to false, "defaultCwd" to "workspace")),
             ),
+        )
+        assertEquals(
+            "ENABLED=1\nDEFAULT_CWD=workspace\n",
+            SandboxConfig.envText(SandboxConfig.Config(defaultCwd = "workspace")),
         )
     }
 

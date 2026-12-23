@@ -11,10 +11,10 @@
 | # | 插件 | Android 上的结局 | 处理 | 官方同类怎么做 |
 |---|------|-----------------|------|---------------|
 | 1 | `dsh-sandbox-local` | `confine()` **fail closed**，每次调用抛错 | 禁用；`DSH_SANDBOX_ANDROID=landlock` 时由 `@dsh-android/sandbox` 顶替（见 ADR-0001 §5） | 平台链里没有 android 就失败关闭（`PLATFORM_CHAINS`） |
-| 2 | `dsh-bash-sandbox` | 依赖 1 | 前者可用时启用，否则换 `dsh-bash-local` | web/sdk profile 用 `!!js process.platform` 二选一 |
+| 2 | `dsh-bash-sandbox` | 依赖 1 | 前者可用时启用，否则换 `@dsh-android/shell-mode`（`LocalBashExecutor` + `sandboxMode` getter） | web/sdk profile 用 `!!js process.platform` 二选一 |
 | 3 | `dsh-fs-sandbox` | 只依赖 `sandboxPolicy`，零内核依赖 | **恢复启用**（两种组合都是 `ctx.fs`），不再插 `fs-local` | web 里 fs 走 sandbox，sdk-minimal 走 `fs-local` |
 | 4 | `dsh-pwsh-sandbox` / `dsh-tool-pwsh` | Windows 专属 | 禁用 | base 里就是 `disabled: process.platform !== 'win32'` |
-| 5 | `dsh-permission-presets` | 构造期**硬报错**（executor 无 `sandboxMode`） | 只在 `bash-sandbox` 挂上时启用 | 预设是围绕沙箱组织的，没沙箱就没有预设 |
+| 5 | `dsh-permission-presets` | 构造期**硬报错**（executor 无 `sandboxMode`） | 始终挂载：landlock 由 `bash-sandbox`、none 由 `shell-mode` 提供 `sandboxMode` | 预设是围绕沙箱组织的，没沙箱就没有预设 |
 | 6 | `dsh-ptc-runtime-node` | 硬注入 `sandbox`，永远 pending | 禁用整条链（+workflow-ptc/tool-workflow） | — |
 | 7 | `dsh-otel` / `dsh-session-telemetry-otel` | 离线无 collector | 禁用 | 遥测本就是可选层 |
 | 8 | `dsh-hmr` | 开发热更，无 dev server | 禁用 | sdk-app 也禁用 |
@@ -50,7 +50,11 @@ Android 不在表里，于是 `bash-sandbox` 每次执行命令都会拿到 `SAN
 由启动前的 `--probe` 结果经 `DSH_SANDBOX_ANDROID` 决定。
 
 - `landlock`：挂 `@dsh-android/sandbox` + `bash-sandbox` + `permission` 预设；
-- `none`（默认，也是今天真机的大概率结果）：挂 `bash-local`，不挂 provider 与预设。
+- `none`（默认，也是今天真机的大概率结果）：不挂 provider，shell 由
+  `@dsh-android/shell-mode` 提供（`LocalBashExecutor` 子类，只补 `sandboxMode`
+  getter 取 `ctx.sandboxPolicy.defaultMode`）；`permission` 预设同样始终挂载。
+  注意：none 组合下 bash 跑在 PRoot Debian 里，**没有内核 Landlock 围栏**（现状），
+  这里的 `sandboxMode` 是权限模式投影，不是隔离声明。
 
 两种组合都保留 **`fs-sandbox`**：它只 `inject: ["sandboxPolicy"]`，围栏是可信代码里
 "canonicalize-then-contain"，零内核依赖——防误手，不防绕过（`rm` 走 bash 就绕开了），
@@ -72,7 +76,11 @@ if (ctx.shell.sandboxMode === void 0)
 
 `LocalBashExecutor.sandboxMode` 返回 `undefined`（它确实不 confine），所以这里**硬抛**，不是警告。
 
-**处理**：禁用 `permission`，保留 `approval`（`policy: ask`）。审批能力还在——工具动手前仍然要问，只是没有「用哪种隔离」这个旋钮可调，因为没有隔离。
+**处理**：`none` 组合挂 `@dsh-android/shell-mode`（`impl/src/shell-mode/plugin.mjs`），
+它是 `LocalBashExecutor` 的子类，只把 `sandboxMode` 暴露成 `ctx.sandboxPolicy.defaultMode`
+（与 `bash-sandbox` 同口径）；`permission` 预设因此**始终挂载**。会话权限投影
+（`sandbox/mode`）由 permission-presets 写入，`fs-sandbox` 仍按会话策略拦截文件写入，
+`approval` 策略同样生效。再次强调：none 下 bash 本身没有被内核 Landlock 限制。
 
 ### 3. 平台专属：照抄官方的门控写法
 

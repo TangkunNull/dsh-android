@@ -84,4 +84,24 @@ class SandboxManagerTest {
         assertTrue(aptConf.contains("APT::Sandbox::User \"root\";"))
         assertTrue(aptConf.contains("Acquire::Languages \"none\";"))
     }
+
+    @Test
+    fun aptCommandRepairsInterruptedDpkgBeforeInstall() {
+        val cmd = SandboxManager.APT_COMMAND
+        assertTrue(cmd.contains("dpkg --configure -a"))
+        assertTrue(cmd.contains("apt-get -f install"))
+        assertTrue(cmd.contains("apt-get update"))
+        assertTrue(
+            cmd.contains("apt-get install -y --no-install-recommends git python3 ca-certificates curl"),
+        )
+        assertFalse("不要用 set -e 破坏 || true 的修复步骤", cmd.contains("set -e"))
+        assertTrue(
+            "dpkg 修复必须在 apt-get install 之前",
+            cmd.indexOf("dpkg --configure -a") < cmd.indexOf("apt-get install"),
+        )
+        assertTrue(
+            "apt-get -f install 必须在 apt-get install 之前",
+            cmd.indexOf("apt-get -f install") < cmd.indexOf("apt-get install"),
+        )
+    }
 }

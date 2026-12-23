@@ -1,22 +1,18 @@
 /*
- * dsh-sandbox-shell: 在 Linux 沙箱（PRoot + Debian rootfs）与系统 shell 之间
- * 选择的启动垫片。
+ * dsh-sandbox-shell: Linux 沙箱（PRoot + Debian rootfs）的 shell 启动器。
  *
  * 它会被 symlink 成 `runtime/bin/bash`，终端与模型 bash 工具都从这里进：
  *
- *   * 沙箱**未就绪**（没有 DSH_SANDBOX_ROOT / 没有 `.dsh-ready` / proot 或 loader
- *     不在）→ 原样 exec `/system/bin/sh`，argv 一个字节不改。没装 Linux 沙箱的
- *     用户拿到的行为与以前 symlink 到 sh 完全一致。
- *   * 沙箱**就绪** → 拼 PRoot 参数并 exec `libdsh-proot.so`，把 guest 的
+ *   * 沙箱**就绪**（DSH_SANDBOX_ROOT 可读、`.dsh-ready` 在、proot/loader 可执行，
+ *     且未配置 ENABLED=0）→ 拼 PRoot 参数并 exec `libdsh-proot.so`，把 guest 的
  *     `/bin/bash` 起在 Debian rootfs 里（工作区 / storage 绑进去）。
+ *   * 沙箱**未就绪**或被禁用（ENABLED=0）→ **不再回退** Android 的 `/system/bin/sh`：
+ *     向 stderr 打一行清晰中文错误并以 127 退出。用户明确要求只用 Linux 沙箱，
+ *     悄悄落回 mksh 会让人误以为命令跑在 Debian 里（apt 装了却不生效）。
  *
  * 为什么是一个可执行文件而不是脚本：应用数据目录是 noexec，能 exec 的只有
  * nativeLibraryDir 下以 `lib*.so` 命名的 ELF（本文件用 -fPIE -pie 编成 PIE
  * 可执行文件，靠名字进 jniLibs）。
- *
- * 失败不静默回退到宿主 shell：`.dsh-ready` 在就表示用户期待命令跑在 Debian 里，
- * 这时悄悄落回 Android 的 mksh 会让人以为 apt 装了却没生效 —— 错误更好查。
- * 未就绪时的回退则不是失败，是「这个可选能力还没安装」的正常路径。
  *
  * SPDX-License-Identifier: AGPL-3.0-only
  * Copyright (c) 2026 TangkunNull https://github.com/TangkunNull/dsh-android
@@ -32,13 +28,6 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
-
-#ifdef __ANDROID__
-#define HOST_FALLBACK_SH "/system/bin/sh"
-#else
-/* 仅本地 host 对照构建使用；Android 产物永远是 /system/bin/sh。 */
-#define HOST_FALLBACK_SH "/bin/sh"
-#endif
 
 static void die(const char *fmt, ...) {
   va_list ap;
@@ -219,7 +208,17 @@ int main(int argc, char **argv) {
   const char *libdir = getenv("DSH_SANDBOX_LIBDIR");
   const char *workspace = getenv("DSH_WORKSPACE_ROOT");
 
-  /* ── 未就绪：原样回退系统 sh ──────────────────────────────────────── */
+  /* ── 沙箱配置（filesDir/sandbox_config.env，极简 KEY=VALUE）──────────
+   * 文件不存在/读不到一律按默认：ENABLED=1、DEFAULT_CWD=root。
+   * ENABLED=0 不再回退系统 sh，直接报错退出（明确说明已禁用）。 */
+  int sandbox_enabled = 1;
+  int default_cwd_workspace = 0;
+  read_sandbox_config(getenv("DSH_SANDBOX_CONFIG"), &sandbox_enabled, &default_cwd_workspace);
+  if (!sandbox_enabled) {
+    die("Linux 沙箱已禁用（ENABLED=0），请在「设置 → 沙箱设置」中启用 Linux 沙箱。");
+  }
+
+  /* ── 未就绪：报错退出，绝不回退 Android shell ──────────────────────── */
   int ready = is_dir_readable(root) && path_is_safe_abs(root);
   if (ready) {
     char *marker = join2(root, "/.dsh-ready");
@@ -230,19 +229,7 @@ int main(int argc, char **argv) {
     ready = is_exec_file(proot) && is_exec_file(loader);
   }
   if (!ready) {
-    execv(HOST_FALLBACK_SH, argv);
-    die("无法执行回退 shell %s：%s", HOST_FALLBACK_SH, strerror(errno));
-  }
-
-  /* ── 沙箱配置（filesDir/sandbox_config.env，极简 KEY=VALUE）──────────
-   * 文件不存在/读不到一律按默认：ENABLED=1、DEFAULT_CWD=root。
-   * ENABLED=0 与「未就绪」走同一条 /system/bin/sh 回退，argv 原样。 */
-  int sandbox_enabled = 1;
-  int default_cwd_workspace = 0;
-  read_sandbox_config(getenv("DSH_SANDBOX_CONFIG"), &sandbox_enabled, &default_cwd_workspace);
-  if (!sandbox_enabled) {
-    execv(HOST_FALLBACK_SH, argv);
-    die("无法执行回退 shell %s：%s", HOST_FALLBACK_SH, strerror(errno));
+    die("未安装或未就绪 Linux 沙箱，请在 DSH 首次启动或「设置 → 沙箱设置」中完成安装。");
   }
 
   if (libdir == NULL || *libdir == '\0' || !is_dir_readable(libdir)) {
