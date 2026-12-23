@@ -1,6 +1,6 @@
 # 04 · 构建与打包
 
-> 两件事：APK 里的 5 个 `.so` 怎么来，`runtime.zip` 凭什么只有 28.5 MB 还能跑。
+> 两件事：APK 里那一组 `.so` 怎么来，`runtime.zip` 凭什么只有 28.5 MB 还能跑。
 
 ## 1. 两个 app 模块
 
@@ -105,6 +105,7 @@ node impl/tools/sync-plugin.mjs --check                    # sandbox 插件 vend
 
 bash impl/tools/build_rg.sh               # 取 aarch64 静态 ripgrep → jniLibs/librg.so（要 npm registry）
 bash impl/tools/build_pty.sh              # 编 PTY 桥 → jniLibs/libdsh_pty.so（NDK，不联网）
+bash impl/tools/build_sandbox_shell.sh    # 编 Linux 沙箱 shell 垫片 → jniLibs/libdsh-sandbox-shell.so（NDK，不联网）
 bash impl/tools/build_apk.sh              # 探针宿主 + 全套 so/符号/16 KB/zipalign 自检
 bash impl/tools/build_apk.sh flutter      # Flutter 壳（主产品）
 bash impl/tools/build_apk.sh all          # 两个都出
@@ -145,6 +146,7 @@ APK 里装的是上一版装配。`flutter` 分支会在构建前跑 `--check` �
 | `libc++_shared` / `libdsh_node` / `sandbox-runner` | 1.2 MB / 213 KB / 10 KB | 同 |
 | `librg.so` | 4.8 MB（静态 ripgrep，见 `05-limits.md` §7） | 同 |
 | `libdsh_pty.so` | 17 KB（forkpty 桥，见 §8） | 同（APK 内 strip 后 14 KB） |
+| Linux 沙箱（`libdsh-sandbox-shell.so` / `libdsh-proot.so` / `libdsh-proot-loader.so` / `libtalloc.so` / `libandroid-shmem.so`） | 约 0.33 MB（PRoot 一组来自 Termux 预编译，见 NOTICE.md） | 同 |
 | **合计** | **—** | **129 MB**（实测；未压缩总和 168 MB，其中 `kernel_blob.bin` 39.6 MB 是 debug 专属） |
 
 `zipalign -c -P 16` **不能**当证明：`.so` 是压缩条目、安装时解压，zip 条目对齐没有意义。
@@ -165,7 +167,8 @@ Android 15 起部分设备用 16 KB 内核页，要求 `.so` 的 `LOAD` 段按 `
 
 | 库 | 对齐 | 来源 |
 |---|---|---|
-| `libnode.so` / `libdsh_node.so` / `libc++_shared.so` / `libdsh-sandbox-runner.so` | `0x4000` ✅ | 本项目自己编 |
+| `libnode.so` / `libdsh_node.so` / `libc++_shared.so` / `libdsh-sandbox-runner.so` / `libdsh_pty.so` / `libdsh-sandbox-shell.so` | `0x4000` ✅ | 本项目自己编 |
+| `libdsh-proot.so` / `libdsh-proot-loader.so` / `libtalloc.so` / `libandroid-shmem.so` | `0x4000` ✅ | Termux 预编译（Linux 沙箱，见 NOTICE.md） |
 | `libflutter.so` | **`0x1000`** ❌ | Flutter 3.0.0 引擎预编译产物 |
 
 因此 16 KB 页设备上用不了这个版本——但**不是闪退**：`SplashActivity`（唯一 LAUNCHER）在进入

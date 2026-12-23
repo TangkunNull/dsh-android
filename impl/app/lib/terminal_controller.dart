@@ -17,6 +17,7 @@ class TerminalController extends ChangeNotifier {
     this._bridge, {
     this.shell = '/system/bin/sh',
     this.cwd,
+    this.sandbox = false,
     int cols = 80,
     int rows = 24,
   })  : session = TerminalSession(cols: cols, rows: rows),
@@ -25,6 +26,10 @@ class TerminalController extends ChangeNotifier {
   final HarnessBridge _bridge;
   final String shell;
   final String? cwd;
+
+  /// 工作台终端走 Linux 沙箱的 shell 启动垫片（`DSH_SANDBOX_SHELL`）；
+  /// 未装沙箱时垫片自己退回 `/system/bin/sh`，所以这里永远只发一个布尔值。
+  final bool sandbox;
 
   /// 终端会话 id。与命令 id 是两回事：命令 id 由桥分配，这个由界面生成。
   final String _sid;
@@ -54,6 +59,7 @@ class TerminalController extends ChangeNotifier {
         't': 'pty.open',
         'sid': _sid,
         'shell': shell,
+        if (sandbox) 'sandbox': true,
         if (cwd != null) 'cwd': cwd,
         'cols': session.screen.cols,
         'rows': session.screen.rows,

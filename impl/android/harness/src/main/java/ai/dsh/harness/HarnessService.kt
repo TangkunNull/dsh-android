@@ -8,6 +8,7 @@ import ai.dsh.harness.icu.IcuData
 import ai.dsh.harness.icu.IcuDatHeader
 import ai.dsh.harness.phone.PhoneToolServer
 import ai.dsh.harness.phone.PhoneToolService
+import ai.dsh.harness.sandbox.SandboxManager
 import ai.dsh.runtime.NodeRuntime
 import android.app.Notification
 import android.app.NotificationChannel
@@ -464,8 +465,11 @@ class HarnessService : Service() {
         goForeground("starting")
 
         // Symlink failure is not fatal (see BashShim): the tool reports it, the
-        // harness keeps running.
-        if (BashShim.ensure(File(runtimeDir, BIN_DIR_NAME)) == null) {
+        // harness keeps running. 沙箱未装时垫片自己退回 /system/bin/sh，所以指向
+        // 垫片（而不是 sh）以后，装/删沙箱不需要重启 harness。
+        val nativeLibraryDir = applicationInfo.nativeLibraryDir ?: ""
+        val sandboxShell = File(nativeLibraryDir, "libdsh-sandbox-shell.so")
+        if (BashShim.ensure(File(runtimeDir, BIN_DIR_NAME), sandboxShell) == null) {
             append(true, "[bash] 不可用：bash 工具会报缺少解释器，其余功能不受影响")
         }
 
@@ -550,6 +554,14 @@ class HarnessService : Service() {
                 // 完整 ICU 数据（可选下载）。没装 / 校验不过 = 不设这个变量，
                 // 运行时用内嵌的 en+root。见 icuEnv() 的注释。
                 *icuEnv(),
+                // Linux 沙箱（可选下载的 Debian rootfs + PRoot）。全部给绝对路径，
+                // 不依赖 DSH_HOME/推算链：终端与 bash 工具走 libdsh-sandbox-shell.so，
+                // 未装（无 .dsh-ready）时垫片回退 /system/bin/sh。
+                "DSH_SANDBOX_ROOT=${SandboxManager.rootfsDir(this).absolutePath}",
+                "DSH_SANDBOX_PROOT=${File(nativeLibraryDir, "libdsh-proot.so").absolutePath}",
+                "DSH_SANDBOX_LOADER=${File(nativeLibraryDir, "libdsh-proot-loader.so").absolutePath}",
+                "DSH_SANDBOX_LIBDIR=$nativeLibraryDir",
+                "DSH_SANDBOX_SHELL=${File(nativeLibraryDir, "libdsh-sandbox-shell.so").absolutePath}",
                 // Android's default PATH varies by ROM; make it explicit so a
                 // spawn from inside node still finds /system/bin/sh.
                 "PATH=/system/bin:/system/xbin:${File(runtimeDir, BIN_DIR_NAME).absolutePath}",

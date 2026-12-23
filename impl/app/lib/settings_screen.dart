@@ -15,7 +15,7 @@
 /// ```
 ///
 /// 左栏五个分区的 id / 标题 / order 与上游一一对应（见 [kSettingsSections]）；
-/// 「通用设置」下的 10 个条目同理（见 [kGeneralEntries]），顺序就是 order。
+/// 「通用设置」下的 11 个条目同理（见 [kGeneralEntries]），顺序就是 order。
 ///
 /// 每个条目右侧给的是**真实状态**，不是占位：
 ///
@@ -58,6 +58,7 @@ import 'phone_control_screen.dart';
 import 'plugin_inventory.dart';
 import 'plugin_manager.dart';
 import 'renderer.dart';
+import 'sandbox_client.dart';
 import 'settings_perf.dart';
 import 'settings_prefs.dart';
 import 'slots.dart';
@@ -117,7 +118,7 @@ class SettingsEntrySpec {
   const SettingsEntrySpec(this.order, this.id, this.title);
 }
 
-/// 「通用设置」的 10 个条目，按 order 升序。
+/// 「通用设置」的 11 个条目，按 order 升序。
 ///
 /// 曾经还有 `shortcuts`（order 16）与 `session-log-upload`（order 90）两行：
 /// 都是桌面客户端才有的能力，手机上永远点不动。禁用行留着是为了「让用户知道
@@ -127,8 +128,9 @@ class SettingsEntrySpec {
 /// `session-log-*` 在上游是按上传目标拆成多条（`session-log-local` 等），
 /// 这里本来合成一条 `session-log-upload` —— 它们在桌面端是同一个开关的三个目标。
 ///
-/// `icu-data`（order 31）是**我们自己的**条目，紧跟「性能与用量」：它同样是
-/// 「这台机器现在装了多少东西」的一类事实，只是它可以被用户改（下载/删除）。
+/// `icu-data`（order 31）与 `linux-sandbox`（order 32）是**我们自己的**条目，
+/// 紧跟「性能与用量」：它们同样是「这台机器现在装了多少东西」的一类事实，
+/// 只是可以被用户改（下载/删除）。
 const List<SettingsEntrySpec> kGeneralEntries = <SettingsEntrySpec>[
   SettingsEntrySpec(-20, 'permission', '权限'),
   SettingsEntrySpec(10, 'appearance', '外观'),
@@ -139,6 +141,7 @@ const List<SettingsEntrySpec> kGeneralEntries = <SettingsEntrySpec>[
   SettingsEntrySpec(20, 'composer-enter', '繁忙时的发送行为'),
   SettingsEntrySpec(30, 'performance-usage', '性能与用量'),
   SettingsEntrySpec(31, 'icu-data', '完整国际化数据'),
+  SettingsEntrySpec(32, 'linux-sandbox', 'Linux 沙箱'),
   SettingsEntrySpec(100, 'current-version', '当前版本'),
 ];
 
@@ -344,6 +347,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// 进度靠问；`dispose` 必须停掉，否则测试会报 "Timer is still pending"。
   Timer? _icuPoll;
 
+  /// 「Linux 沙箱」的状态。null = 还没读到 / 通道不可用（与 [_icu] 同构）。
+  SandboxStatus? _sandbox;
+
+  /// 安装/删除请求已发出、还没回包（挡住重复点击）。
+  bool _sandboxRequesting = false;
+
+  /// 沙箱安装中的轮询定时器（600ms，同 ICU）。
+  Timer? _sandboxPoll;
+
   /// 当前分区。默认打开「通用设置」—— 上游那里是设置面板的默认落点
   /// （order 表只给了顺序，没给默认选中项；账号分区虽然现在有「登录」这个
   /// 主动作，但它不是每次进设置都要做的事，落在通用设置上更直接）。
@@ -358,6 +370,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// 「完整国际化数据」的通道封装。与 [_host] 同一个通道，只是把四个方法
   /// 收窄成 [IcuStatus]。
   static const IcuDataClient _icuClient = IcuDataClient();
+
+  /// 「Linux 沙箱」的通道封装（同一个 `ai.dsh/host` 通道）。
+  static const SandboxClient _sandboxClient = SandboxClient();
 
   final _baseUrl = TextEditingController();
   final _model = TextEditingController();
@@ -436,6 +451,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     // 完整国际化数据：读一次状态。桌面/测试没有这条通道，回 unavailable，
     // 那一行显示「未接入」而不是「未安装」——两者是不同的真相。
     unawaited(_loadIcu());
+    // Linux 沙箱：同样开机读一次；通道不存在时那一行显示「当前平台不适用」。
+    unawaited(_loadSandbox());
   }
 
 
@@ -456,6 +473,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _signIn = null;
     _icuPoll?.cancel();
     _icuPoll = null;
+    _sandboxPoll?.cancel();
+    _sandboxPoll = null;
     _baseUrl.dispose();
     _model.dispose();
     _apiKey.dispose();
@@ -1867,6 +1886,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         );
       case 'icu-data':
         return _icuRow(spec);
+      case 'linux-sandbox':
+        return _sandboxRow(spec);
       case 'current-version':
         return _settingRow(
           id: spec.id,
@@ -2166,6 +2187,232 @@ class _SettingsScreenState extends State<SettingsScreen> {
     } else {
       _icuPoll?.cancel();
       _icuPoll = null;
+    }
+  }
+
+  // ── Linux 沙箱（可选下载的 Debian rootfs，终端与 AI 命令进 Linux）──────────
+  //
+  // 只有终端和 AI 的 bash 命令进沙箱（都经 `libdsh-sandbox-shell.so` → PRoot）；
+  // Flutter / libnode / 插件 / 手机助手继续原生 Android。
+  //
+  // 与 ICU 的两点不同：
+  //   1. 没装时终端/bash 工具照常可用（垫片自己退回 /system/bin/sh），所以这一行
+  //      不需要写「重启后生效」；
+  //   2. 删除是破坏性的（已装 apt 包一起消失），要二次确认。
+
+  Widget _sandboxRow(SettingsEntrySpec spec) {
+    const hint = '在手机里装一个迷你 Debian；终端与 AI 命令在 Linux 中运行（apt / git / Python）';
+    final status = _sandbox;
+    if (status == null || !status.available) {
+      return _settingRow(
+        id: spec.id,
+        label: spec.title,
+        subtitle: hint,
+        // 与 ICU 的「当前平台不适用」逐字错开：两行都在同一页里，文案相同会
+        // 让测试与读屏都分不清是哪一条能力不可用。
+        disabledReason: '此平台不支持',
+      );
+    }
+    return _settingRow(
+      id: spec.id,
+      label: spec.title,
+      subtitle: hint,
+      control: _sandboxControl(status),
+    );
+  }
+
+  /// 行右侧的「状态 + 按钮」。竖排（同 ICU）：360dp 机器上横向放不下。
+  Widget _sandboxControl(SandboxStatus status) {
+    final t = DshTokens.of(context);
+    final style = TextStyle(fontSize: 12, height: 1.4, color: t.labelSecondary);
+    final Widget statusText;
+    final List<Widget> actions = <Widget>[];
+
+    if (status.ready || status.phase == 'ready') {
+      statusText = Text(
+        '已启用 · 占用 ${status.sizeLabel}',
+        key: const Key('settings-sandbox-status'),
+        textAlign: TextAlign.right,
+        style: style,
+      );
+      actions.add(_sandboxButton('settings-sandbox-remove', '删除', _sandboxRemove));
+    } else if (status.phase == 'downloading') {
+      statusText = Text(
+        status.progress > 0 ? '正在下载 ${status.progress}%' : '正在连接',
+        key: const Key('settings-sandbox-status'),
+        textAlign: TextAlign.right,
+        style: style,
+      );
+      actions.add(_sandboxButton('settings-sandbox-cancel', '取消', _sandboxCancel));
+    } else if (status.phase == 'extracting') {
+      statusText = Text(
+        '正在解压…',
+        key: const Key('settings-sandbox-status'),
+        textAlign: TextAlign.right,
+        style: style,
+      );
+      actions.add(_sandboxButton('settings-sandbox-cancel', '取消', _sandboxCancel));
+    } else if (status.phase == 'installing') {
+      statusText = Text(
+        '正在安装 git / Python…',
+        key: const Key('settings-sandbox-status'),
+        textAlign: TextAlign.right,
+        style: style,
+      );
+      actions.add(_sandboxButton('settings-sandbox-cancel', '取消', _sandboxCancel));
+    } else if (status.failed) {
+      statusText = Text(
+        status.error.isEmpty ? '安装失败' : status.error,
+        key: const Key('settings-sandbox-status'),
+        textAlign: TextAlign.right,
+        maxLines: 3,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontSize: 12, height: 1.4, color: t.stateError),
+      );
+      actions.add(_sandboxButton('settings-sandbox-install', '重试', _sandboxInstall));
+      actions.add(_sandboxButton('settings-sandbox-remove', '删除', _sandboxRemove));
+    } else {
+      statusText = Text(
+        '未启用',
+        key: const Key('settings-sandbox-status'),
+        textAlign: TextAlign.right,
+        style: style,
+      );
+      actions.add(_sandboxButton('settings-sandbox-install', '下载安装（27 MB）', _sandboxInstall));
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.end,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        statusText,
+        ...actions,
+      ],
+    );
+  }
+
+  Widget _sandboxButton(String key, String label, VoidCallback onTap) {
+    return TextButton(
+      key: Key(key),
+      onPressed: _sandboxRequesting ? null : onTap,
+      style: TextButton.styleFrom(
+        minimumSize: const Size(0, 32),
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+      child: Text(label, style: const TextStyle(fontSize: 12)),
+    );
+  }
+
+  Future<void> _loadSandbox() async {
+    final status = await _sandboxClient.status();
+    if (!mounted) return;
+    setState(() => _sandbox = status);
+    if (status.busy) _startSandboxPolling();
+  }
+
+  /// 每 600 ms 问一次进度，直到原生侧不再处于下载/解压/安装阶段。
+  void _startSandboxPolling() {
+    if (_sandboxPoll != null) return;
+    _sandboxPoll = Timer.periodic(const Duration(milliseconds: 600), (timer) async {
+      final status = await _sandboxClient.status();
+      if (!mounted) {
+        timer.cancel();
+        _sandboxPoll = null;
+        return;
+      }
+      setState(() => _sandbox = status);
+      if (!status.busy) {
+        timer.cancel();
+        _sandboxPoll = null;
+        if (status.ready) _toast('Linux 沙箱已就绪，终端与命令将在 Linux 中运行');
+      }
+    });
+  }
+
+  Future<void> _sandboxInstall() async {
+    if (_sandboxRequesting) return;
+    setState(() => _sandboxRequesting = true);
+    SandboxStatus? status;
+    try {
+      status = await _sandboxClient.install();
+    } catch (e) {
+      if (mounted) _toast('安装请求失败：$e');
+    } finally {
+      if (mounted) setState(() => _sandboxRequesting = false);
+    }
+    if (!mounted || status == null) return;
+    setState(() => _sandbox = status);
+    if (!status.available) {
+      _toast('当前平台不支持 Linux 沙箱');
+      return;
+    }
+    if (status.ready) {
+      _toast('Linux 沙箱已经启用');
+      return;
+    }
+    if (status.failed) {
+      _toast(status.error.isEmpty ? '安装失败' : '安装失败：${status.error}');
+      return;
+    }
+    if (status.busy) _startSandboxPolling();
+  }
+
+  Future<void> _sandboxCancel() async {
+    final status = await _sandboxClient.cancel();
+    if (!mounted) return;
+    setState(() => _sandbox = status);
+    _toast('已取消安装');
+    if (status.busy) {
+      _startSandboxPolling();
+    } else {
+      _sandboxPoll?.cancel();
+      _sandboxPoll = null;
+    }
+  }
+
+  Future<void> _sandboxRemove() async {
+    if (_sandboxRequesting) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        key: const Key('sandbox-remove-dialog'),
+        title: const Text(
+          '删除 Linux 沙箱？',
+          style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w600),
+        ),
+        content: const Text(
+          '删除后终端与 AI 命令会回到系统 shell；已安装的 apt 包（git / Python 等）会一起删掉。',
+          style: TextStyle(fontSize: 13, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            key: const Key('settings-sandbox-remove-cancel'),
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            key: const Key('settings-sandbox-remove-confirm'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _sandboxRequesting = true);
+    try {
+      final status = await _sandboxClient.remove();
+      if (!mounted) return;
+      setState(() => _sandbox = status);
+      _toast('已删除 Linux 沙箱');
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      _toast(e.message ?? '删除失败');
+      final status = await _sandboxClient.status();
+      if (mounted) setState(() => _sandbox = status);
+    } finally {
+      if (mounted) setState(() => _sandboxRequesting = false);
     }
   }
 

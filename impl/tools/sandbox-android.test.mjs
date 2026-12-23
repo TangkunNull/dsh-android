@@ -448,3 +448,43 @@ test('探测失败后不被缓存成可用：第二次仍抛，且只探了一�
   });
   assert.equal(probes, 1);
 });
+test('DSH_SANDBOX_ROOT 有 .dsh-ready：grants 追加一条 --rw <rootfs>（去重）', async () => {
+  const rootfs = path.join(BASE, 'rootfs-ready');
+  mkdirSync(rootfs, { recursive: true });
+  writeFileSync(path.join(rootfs, '.dsh-ready'), '');
+  const saved = process.env.DSH_SANDBOX_ROOT;
+  process.env.DSH_SANDBOX_ROOT = rootfs;
+  try {
+    const provider = makeProvider({ tmpDir: BASE });
+    const out = await provider.confine(CALL, wsPolicy(BASE));
+    const canon = realpathSync(rootfs);
+    // tmpDir==workspaceRoot 去重后：/dev/null、workspace、rootfs 三条。
+    assert.equal(out.argv.filter((arg) => arg === '--rw').length, 3);
+    assert.ok(out.argv.includes(canon), 'argv 必须包含 rootfs 实路径');
+    const at = out.argv.indexOf(canon);
+    assert.equal(out.argv[at - 1], '--rw');
+    assert.equal(out.argv.filter((arg) => arg === canon).length, 1);
+    // 授权都在 -- 分隔符之前、--ro / 之后。
+    assert.ok(out.argv.indexOf('--ro') < at);
+    assert.ok(at < out.argv.indexOf('--'));
+  } finally {
+    if (saved === undefined) delete process.env.DSH_SANDBOX_ROOT;
+    else process.env.DSH_SANDBOX_ROOT = saved;
+  }
+});
+
+test('DSH_SANDBOX_ROOT 无 .dsh-ready：不追加 rootfs 授权', async () => {
+  const rootfs = path.join(BASE, 'rootfs-not-ready');
+  mkdirSync(rootfs, { recursive: true });
+  const saved = process.env.DSH_SANDBOX_ROOT;
+  process.env.DSH_SANDBOX_ROOT = rootfs;
+  try {
+    const provider = makeProvider({ tmpDir: BASE });
+    const out = await provider.confine(CALL, wsPolicy(BASE));
+    assert.equal(out.argv.filter((arg) => arg === '--rw').length, 2);
+    assert.ok(!out.argv.includes(realpathSync(rootfs)));
+  } finally {
+    if (saved === undefined) delete process.env.DSH_SANDBOX_ROOT;
+    else process.env.DSH_SANDBOX_ROOT = saved;
+  }
+});

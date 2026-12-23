@@ -252,6 +252,14 @@ build_flutter() {
   [ -f "$libpty" ] || fail "缺 $libpty —— 先跑 tools/build_pty.sh（NDK 交叉编译，不联网）"
   echo "  ok    libdsh_pty.so $(stat -c %s "$libpty" 2>/dev/null || stat -f %z "$libpty") bytes"
 
+  # Linux 沙箱一组：shell 垫片由 build_sandbox_shell.sh 编，PRoot/talloc/shmem/loader 是
+  # 已入库的 Termux 预编译二进制（见 NOTICE.md）。
+  for sblib in libdsh-sandbox-shell.so libdsh-proot.so libdsh-proot-loader.so libtalloc.so libandroid-shmem.so; do
+    f="$android/runtime/src/main/jniLibs/arm64-v8a/$sblib"
+    [ -f "$f" ] || fail "缺 $f —— 先跑 tools/build_sandbox_shell.sh（垫片）或补齐预编译二进制"
+    echo "  ok    $sblib $(stat -c %s "$f" 2>/dev/null || stat -f %z "$f") bytes"
+  done
+
   # 4) zip 与 manifest 一致。先确认 runtime.zip 是当前输入打的，再编 APK；
   #    否则 APK 里装的是上一版闭包，问题要等到设备上才暴露。
   step "runtime.zip 与 manifest 一致 (pack-runtime --check)"
@@ -327,9 +335,10 @@ build_flutter() {
   #     引擎自带的预编译产物，4 KB 对齐由上游决定，本项目改不了（升 Flutter 才动得
   #     了，而 AGP 7.4 又钉住了 Flutter 版本）。把它当硬门禁等于这条分支永远红。
   echo
-  echo "== page alignment (16 KB): 自家 4 个 .so 必须 0x4000"
+  echo "== page alignment (16 KB): 自家与 PRoot 一组 .so 必须 0x4000"
   bad=0
-  for lib in libnode.so libdsh_node.so libc++_shared.so libdsh-sandbox-runner.so libdsh_pty.so; do
+  for lib in libnode.so libdsh_node.so libc++_shared.so libdsh-sandbox-runner.so libdsh_pty.so \
+             libdsh-sandbox-shell.so libdsh-proot.so libdsh-proot-loader.so libtalloc.so libandroid-shmem.so; do
     f="$libdir/$lib"
     [ -f "$f" ] || fail "$lib missing from the APK"
     aligns=$("$READELF" -lW "$f" | awk '/LOAD/ {print $NF}' | sort -u | tr '\n' ' ')

@@ -276,7 +276,31 @@ export class AndroidSandboxProvider extends SandboxProvider {
       seen.add(root);
       grants.push('--rw', root);
     }
+    // 已装好的 Linux 沙箱要能写自己的 rootfs（apt/dpkg/包文件），否则每条
+    // apt install 都 EACCES。未装（没有 .dsh-ready）不授权：PRoot 根本不会跑，
+    // 授权一个空目录只会扩大可写面。外层仍是 --ro /。
+    const sandbox = this.sandboxRoot();
+    if (sandbox !== undefined && !seen.has(sandbox)) {
+      seen.add(sandbox);
+      grants.push('--rw', sandbox);
+    }
     return grants;
+  }
+
+  /**
+   * `DSH_SANDBOX_ROOT` 指向已就绪的 rootfs 时返回规范路径，否则 undefined。
+   * 判据与原生的 SandboxManager 一致：必须是目录且带 `.dsh-ready`。
+   */
+  sandboxRoot() {
+    const root = process.env.DSH_SANDBOX_ROOT;
+    if (typeof root !== 'string' || root.length === 0) return undefined;
+    try {
+      if (!statSync(root).isDirectory()) return undefined;
+      if (!statSync(join(root, '.dsh-ready')).isFile()) return undefined;
+    } catch {
+      return undefined;
+    }
+    return canonicalPath(root);
   }
 
   /**

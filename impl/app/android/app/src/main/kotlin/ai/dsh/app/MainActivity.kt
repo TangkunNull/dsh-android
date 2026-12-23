@@ -9,6 +9,7 @@ import ai.dsh.harness.phone.PhoneAppLauncher
 import ai.dsh.harness.phone.PhoneSettings
 import ai.dsh.harness.phone.ScreenCaptureException
 import ai.dsh.harness.phone.ScreenCaptureManager
+import ai.dsh.harness.sandbox.SandboxManager
 import ai.dsh.harness.shell.ShellChannelRegistry
 import ai.dsh.harness.shell.ShellUnavailableException
 import ai.dsh.harness.virtual.VirtualScreen
@@ -1076,6 +1077,49 @@ class HostChannel(private val context: Context) : MethodChannel.MethodCallHandle
                 linkedMapOf(
                     "cancelled" to IcuData.cancel(),
                     "status" to IcuData.status(context),
+                ),
+            )
+
+            // ── 轻量版 Linux 沙箱（可选下载的 Debian rootfs + PRoot）──────────
+            //
+            // 四个方法，风格与 ICU 相同：状态/安装立刻回当前快照，进度由 Dart 侧
+            // 轮询 sandboxStatus；取消与删除落盘（删 27 MB + 解压树）放 io 线程。
+            // 真实实现在 `:harness` 的 `ai.dsh.harness.sandbox.SandboxManager`。
+            "sandboxStatus" -> result.success(SandboxManager.status(context))
+
+            "sandboxInstall" -> {
+                // false = 已经在跑或已就绪，不是错误；UI 按 status 的 phase 显示。
+                SandboxManager.install(context)
+                result.success(SandboxManager.status(context))
+            }
+
+            "sandboxRemove" -> io.execute {
+                try {
+                    val removed = SandboxManager.remove(context)
+                    val snapshot = SandboxManager.status(context)
+                    main.post {
+                        if (removed) {
+                            result.success(linkedMapOf("removed" to true, "status" to snapshot))
+                        } else {
+                            result.error(
+                                "sandbox-remove",
+                                "删除失败：沙箱目录仍存在（可能正被占用，先停止终端与运行时再试）",
+                                null,
+                            )
+                        }
+                    }
+                } catch (e: Throwable) {
+                    val message = e.message ?: e.javaClass.simpleName
+                    main.post {
+                        result.error("sandbox-remove", "删除失败：$message", null)
+                    }
+                }
+            }
+
+            "sandboxCancel" -> result.success(
+                linkedMapOf(
+                    "cancelled" to SandboxManager.cancel(),
+                    "status" to SandboxManager.status(context),
                 ),
             )
 

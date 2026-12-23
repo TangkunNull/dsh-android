@@ -143,8 +143,8 @@ void main() {
     expect(find.byKey(const Key('account-avatar')), findsNothing);
   });
 
-  testWidgets('通用设置的 10 个条目齐全，顺序就是上游 order', (tester) async {
-    expect(kGeneralEntries.length, 10);
+  testWidgets('通用设置的 11 个条目齐全，顺序就是上游 order', (tester) async {
+    expect(kGeneralEntries.length, 11);
     expect(kGeneralEntries.map((e) => e.id).toList(), <String>[
       'permission',
       'appearance',
@@ -154,8 +154,9 @@ void main() {
       'link-opening',
       'composer-enter',
       'performance-usage',
-      // 我们自己的条目（上游没有）：可选下载的完整 ICU 数据，紧跟「性能与用量」。
+      // 我们自己的条目（上游没有）：可选下载的完整 ICU 数据 + 轻量版 Linux 沙箱。
       'icu-data',
+      'linux-sandbox',
       'current-version',
     ]);
     for (var i = 1; i < kGeneralEntries.length; i++) {

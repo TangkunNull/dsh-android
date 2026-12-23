@@ -1422,8 +1422,19 @@ export function createBridgeServer(opts = {}) {
           return;
         }
         try {
+          // `sandbox: true`（工作台终端）优先走 Linux 沙箱的 shell 启动垫片；
+          // 垫片在沙箱未装时自己 exec /system/bin/sh，所以这里只认一个入口。
+          // 未传 sandbox 的旧客户端保持原样（msg.shell 或 /system/bin/sh）。
+          const defaultSh = '/system/bin/sh';
+          const sandboxShell = typeof process.env.DSH_SANDBOX_SHELL === 'string' &&
+            process.env.DSH_SANDBOX_SHELL.length > 0
+            ? process.env.DSH_SANDBOX_SHELL
+            : defaultSh;
+          const shell = msg.sandbox === true
+            ? sandboxShell
+            : (typeof msg.shell === 'string' && msg.shell ? msg.shell : defaultSh);
           const term = mod.spawn(
-            typeof msg.shell === 'string' && msg.shell ? msg.shell : '/system/bin/sh',
+            shell,
             Array.isArray(msg.args) ? msg.args.map(String) : [],
             {
               cols: clampInt(msg.cols, 2, 500, 80),

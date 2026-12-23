@@ -49,7 +49,7 @@ class _WorkspacePanelState extends State<WorkspacePanel> with SingleTickerProvid
   void _openTerminal() {
     final bridge = widget.bridge;
     if (bridge == null) return;
-    final c = TerminalController(bridge, cwd: null);
+    final c = TerminalController(bridge, cwd: null, sandbox: true);
     _term = c;
     // 不 await：start() 里的 request 会等 ack，而界面要立刻能画出来（用户点了
     // 终端就该看到黑屏 + 光标，而不是一个转圈）。

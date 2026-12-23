@@ -7,6 +7,7 @@
 
 | 制品 | 体积 | versionCode | libnode | 下载 |
 |---|---|---|---|---|
+| `dsh-android-0.1.55-release.apk` | 80 MB | 51 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.54-release.apk` | 80 MB | 50 | full（small-icu） | [Release v0.1.54](https://github.com/TangkunNull/dsh-android/releases/tag/v0.1.54) |
 | `dsh-android-0.1.53-release.apk` | 80 MB | 47 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.52-release.apk` | 80 MB | 47 | full（small-icu） | 本地待测（未发布） |
@@ -42,16 +43,16 @@
 探针版（`ai.dsh.probe`）：点「生成报告」，导出环境与启动日志，用于没有 adb 时定位问题。
 
 产物命名：主应用 `dsh-android-<版本>-release.apk`，探针 `dsh-probe-<版本>-release.apk`。
-两者 versionName / versionCode 始终对齐（0.1.54 / 50）；主应用包名 0.1.54 起为 `com.dshandroid.ai`（此前 `ai.dsh.app`；旧版无法覆盖升级），避免"哪个包对应哪次修复"说不清。
+两者 versionName / versionCode 始终对齐（0.1.55 / 51）；主应用包名 0.1.54 起为 `com.dshandroid.ai`（此前 `ai.dsh.app`；旧版无法覆盖升级），避免"哪个包对应哪次修复"说不清。
 0.1.18 起只重打主应用：改动在 Flutter / Kotlin 壳层与 host 桥，探针包无需重出。
-运行时的 buildId 是 `4043708568b4420d`（18331 文件）——**这一版动了 `impl/src/`**
-（导航回传、几何回流），覆盖安装后首次启动会重解包一次（30~40 秒，属预期）。
+运行时的 buildId 是 `b10d51dd75b3e422`（0.1.55 起；`runtime.zip` 41.67 MB）——**这一版动了 `impl/src/` 与沙箱 provider**，覆盖安装后首次启动会重解包一次（30~40 秒，属预期）。
 minSdk 28（Android 9+），arm64-v8a。
 
 ## 2. 台账
 
 | 文件 | 体积 | SHA-256 | versionCode | 运行时 buildId |
 |---|---|---|---|---|
+| `dsh-android-0.1.55-release.apk` | 80 MB | `0a39448353d3351d7d902f1e6cf24dd35d12d3651ddb03aa80fa888f91ee3d95` | 51 | `b10d51dd75b3e422` |
 | `dsh-android-0.1.54-release.apk` | 80 MB | `cbddd93c2079bebcae7490c055742ec79cb67a3e9b1b950950ac78b6a6c82394` | 50 | `703ae2e03cf51167`（未变） |
 | `dsh-android-0.1.53-release.apk` | 80 MB | `cd3700337ec92fa59d3fb06c2a3c606aa7c9ee3dfd34edba9247c9c9512774e3` | 47 | `703ae2e03cf51167`（未变） |
 | `dsh-android-0.1.52-release.apk` | 80 MB | `e487b3570dac0dd1fda428b0179429ea5748ec96d677250bfed1ebc2875a66a1` | 47 | `703ae2e03cf51167`（未变） |
@@ -90,6 +91,19 @@ minSdk 28（Android 9+），arm64-v8a。
 | `dsh-android-0.1.18-release.apk` | 63 MB | `a9a710a5b938662a1771bff9528937c429604e5284e3629a0ca14af059381d3c` | 14 | `8100fb8ec3fc5af7`（16433 文件） |
 | `dsh-android-0.1.17-release.apk` | 63 MB | `c4069ec7ff8e77460d072d9aee95cdc3077601542308c235c4858457bf8ae9f0` | 13 | `8100fb8ec3fc5af7`（16433 文件） |
 | `dsh-probe-0.1.17-release.apk` | 54 MB | `1a966f74bca0fc70426f171ee50a612ab5c7a7ec763f930079a775c7f12c3cec` | 13 | `8100fb8ec3fc5af7`（16433 文件） |
+
+### 0.1.55 改了什么
+
+轻量 Linux 沙箱（PRoot + Debian，仅终端与 AI bash 使用；轻量版不做整套 DSH 搬家）：
+
+| 项 | 内容 |
+|---|---|
+| 沙箱内容 | PRoot（Termux 预编译 `libdsh-proot.so` + loader + libtalloc + libandroid-shmem，GPL/LGPL/BSD 许可与全文已入 `NOTICE.md` / `impl/third_party/proot`）+ 自编启动垫片 `libdsh-sandbox-shell.so`；Debian bookworm-slim arm64 rootfs 按需下载（27 MB，已作为附件放在 [v0.1.54](https://github.com/TangkunNull/dsh-android/releases/tag/v0.1.54)，size 28311376 / sha256 `4c5abe04…`），解压 3265 文件/506 符号链接/2 硬链接并校验 SHA-256 |
+| 安装流程 | 设置 → 通用设置新增「Linux 沙箱」（order 32）：下载（可取消/重试）→ 解压 → 配阿里云 apt 源/公共 DNS → PRoot 内 `apt-get install git python3 ca-certificates curl` → 写 `.dsh-ready`；失败保留已解压基础可重试；删除二次确认，不跟随符号链接；tar 解压防同名符号链接逃逸与 `..` 越界 |
+| 终端 | 工作台终端走 `pty.open sandbox:true` → 垫片；沙箱未就绪自动回退 `/system/bin/sh`；就绪后 PRoot `--root-id --kill-on-exit`，挂载 `/dev /proc /sys /storage` 与 app workspace（同路径），cwd 在 workspace/storage 时沿用，否则 `/root`；bash 登录交互 |
+| AI bash | `runtime/bin/bash` 符号链接指向垫片（`BashShim`），无需重启；Landlock provider 在 `.dsh-ready` 存在时追加 `--rw rootfs`，仍保留 `--ro /` 与 workspace-only 写入 |
+| 边界 | Flutter / libnode / 插件 / 手机助手仍原生；不迁移旧会话数据；不隐藏宿主只读（Landlock 外层）；PRoot 需真机验证 SELinux/apt 硬链接 |
+| 测试 | Kotlin harness 48；Node 37；Flutter 808 passed / 3 skipped / 0 failed；`flutter analyze` 仅 2 条既有 info；runtime buildId `b10d51dd75b3e422` |
 
 ### 0.1.54 改了什么
 
