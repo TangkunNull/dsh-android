@@ -110,8 +110,8 @@ const NODE_VERSION = '24.20.0';
 const SCHEMA = 1;
 /** profile 三件套：宿主把它们放进 $DSH_HOME/profiles/android/。 */
 const PROFILE_FILES = ['cordis.yml', 'cordis.patch.yml', 'package.json'];
-/** 私有插件只需要这两份（README 留在源码侧）。 */
-const PLUGIN_FILES = ['package.json', 'index.js'];
+/** 私有插件需要这几份（README 留在源码侧）：package + 实现 + locale（库存页标题/说明）。 */
+const PLUGIN_FILES = ['package.json', 'index.js', 'locale/zh.json', 'locale/en.json'];
 
 /**
  * zip 里必须存在的条目。
@@ -149,6 +149,12 @@ const REQUIRED_ZIP_ENTRIES = [
   'node_modules/@dsh-android/linux-sandbox/lib/index.js',
   'node_modules/@dsh-android/linux-sandbox/locale/zh.json',
   'node_modules/@dsh-android/linux-sandbox/locale/en.json',
+  // 命令隔离（Landlock）provider：壳 + locale。locale 少了 → 插件库存页退化成包名，
+  // 显示元信息消失。
+  'node_modules/@dsh-android/sandbox/package.json',
+  'node_modules/@dsh-android/sandbox/index.js',
+  'node_modules/@dsh-android/sandbox/locale/zh.json',
+  'node_modules/@dsh-android/sandbox/locale/en.json',
   // 自动化任务页（ns: schedule）与插件市场页（ns: pluginMarket）的 host 服务，
   // 由 cordis.patch.yml 末尾那两条 insert 挂载。
   'node_modules/@deepseek-ai/dsh-schedule/package.json',

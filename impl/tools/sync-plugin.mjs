@@ -17,7 +17,7 @@ const SRC = path.join(ROOT, 'android', 'plugin');
 const DEST = path.join(ROOT, 'android', 'profile', 'node_modules', '@dsh-android', 'sandbox');
 
 /** 运行时只需要这两份；README 留在源码侧，不进 APK。 */
-const FILES = ['package.json', 'index.js'];
+const FILES = ['package.json', 'index.js', 'locale/zh.json', 'locale/en.json'];
 
 function readIfExists(p) {
   try { return fs.readFileSync(p); } catch { return null; }

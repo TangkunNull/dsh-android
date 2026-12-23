@@ -1,0 +1,1 @@
+{"meta":{"title":"命令隔离（Landlock）","description":"用内核 Landlock 限制 bash 与文件工具的写入范围（工作区与沙箱目录）；不提供 Linux 用户空间。"}}
