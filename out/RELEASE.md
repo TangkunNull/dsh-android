@@ -7,6 +7,7 @@
 
 | 制品 | 体积 | versionCode | libnode | 下载 |
 |---|---|---|---|---|
+| `dsh-android-0.1.56-release.apk` | 80 MB | 52 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.55-release.apk` | 80 MB | 51 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.54-release.apk` | 80 MB | 50 | full（small-icu） | [Release v0.1.54](https://github.com/TangkunNull/dsh-android/releases/tag/v0.1.54) |
 | `dsh-android-0.1.53-release.apk` | 80 MB | 47 | full（small-icu） | 本地待测（未发布） |
@@ -43,15 +44,16 @@
 探针版（`ai.dsh.probe`）：点「生成报告」，导出环境与启动日志，用于没有 adb 时定位问题。
 
 产物命名：主应用 `dsh-android-<版本>-release.apk`，探针 `dsh-probe-<版本>-release.apk`。
-两者 versionName / versionCode 始终对齐（0.1.55 / 51）；主应用包名 0.1.54 起为 `com.dshandroid.ai`（此前 `ai.dsh.app`；旧版无法覆盖升级），避免"哪个包对应哪次修复"说不清。
+两者 versionName / versionCode 始终对齐（0.1.56 / 52）；主应用包名 0.1.54 起为 `com.dshandroid.ai`（此前 `ai.dsh.app`；旧版无法覆盖升级），避免"哪个包对应哪次修复"说不清。
 0.1.18 起只重打主应用：改动在 Flutter / Kotlin 壳层与 host 桥，探针包无需重出。
-运行时的 buildId 是 `b10d51dd75b3e422`（0.1.55 起；`runtime.zip` 41.67 MB）——**这一版动了 `impl/src/` 与沙箱 provider**，覆盖安装后首次启动会重解包一次（30~40 秒，属预期）。
+运行时的 buildId 是 `5d81e8cf119bd8f4`（0.1.56 起；`runtime.zip` 约 39.7 MB）——**这一版动了 `impl/src/`（新增 linux-sandbox 插件）**，覆盖安装后首次启动会重解包一次（30~40 秒，属预期）。
 minSdk 28（Android 9+），arm64-v8a。
 
 ## 2. 台账
 
 | 文件 | 体积 | SHA-256 | versionCode | 运行时 buildId |
 |---|---|---|---|---|
+| `dsh-android-0.1.56-release.apk` | 80 MB | `e35a12d9f25ddc2b9854cd184ce145de3e396cf9723934cc05bd18a6afc0e149` | 52 | `5d81e8cf119bd8f4` |
 | `dsh-android-0.1.55-release.apk` | 80 MB | `0a39448353d3351d7d902f1e6cf24dd35d12d3651ddb03aa80fa888f91ee3d95` | 51 | `b10d51dd75b3e422` |
 | `dsh-android-0.1.54-release.apk` | 80 MB | `cbddd93c2079bebcae7490c055742ec79cb67a3e9b1b950950ac78b6a6c82394` | 50 | `703ae2e03cf51167`（未变） |
 | `dsh-android-0.1.53-release.apk` | 80 MB | `cd3700337ec92fa59d3fb06c2a3c606aa7c9ee3dfd34edba9247c9c9512774e3` | 47 | `703ae2e03cf51167`（未变） |
@@ -91,6 +93,17 @@ minSdk 28（Android 9+），arm64-v8a。
 | `dsh-android-0.1.18-release.apk` | 63 MB | `a9a710a5b938662a1771bff9528937c429604e5284e3629a0ca14af059381d3c` | 14 | `8100fb8ec3fc5af7`（16433 文件） |
 | `dsh-android-0.1.17-release.apk` | 63 MB | `c4069ec7ff8e77460d072d9aee95cdc3077601542308c235c4858457bf8ae9f0` | 13 | `8100fb8ec3fc5af7`（16433 文件） |
 | `dsh-probe-0.1.17-release.apk` | 54 MB | `1a966f74bca0fc70426f171ee50a612ab5c7a7ec763f930079a775c7f12c3cec` | 13 | `8100fb8ec3fc5af7`（16433 文件） |
+
+### 0.1.56 改了什么
+
+沙箱进入首启默认下载流程 + 做成 DSH 插件（通过 `@dsh-android/linux-sandbox` 与 DSH 连接）：
+
+| 项 | 内容 |
+|---|---|
+| 首启默认下载 | 权限引导页新增「Linux 沙箱」卡片，开关默认 ON；点完成/稍后/关闭时写 `onboarding.sandboxFirstRunHandled` 并按开关触发后台安装（页内状态读到前点完成也不漏装）；已过引导的老用户升级后首次启动自动安装一次（先落盘标记、只一次、失败不自动重试）；删除后不再自动装；设置→通用设置「Linux 沙箱」保留重试/删除 |
+| DSH 插件 | 新增 `@dsh-android/linux-sandbox`（Cordis 插件 `linux-sandbox`，provide `linuxSandbox` 只读状态服务：ready/installed/rootfs/workspace/proot/shell/distro），profile insert 挂载；带 `locale/zh.json`/`en.json` 元信息，设置→内置插件库存会显示「Linux 沙箱」；只读，不含命令/文件操作 |
+| 打包 | profile 空壳包 + `src/linux-sandbox/plugin.mjs` 进 runtime.zip；pack-runtime 增必检条目；新 runtime buildId `5d81e8cf119bd8f4` |
+| 测试 | Kotlin 48；Node 插件/打包相关 17；Flutter 815 passed / 3 skipped / 0 failed（新增 7 条）；analyze 仅 2 条既有 info |
 
 ### 0.1.55 改了什么
 

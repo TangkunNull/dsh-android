@@ -2201,7 +2201,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   //   2. 删除是破坏性的（已装 apt 包一起消失），要二次确认。
 
   Widget _sandboxRow(SettingsEntrySpec spec) {
-    const hint = '在手机里装一个迷你 Debian；终端与 AI 命令在 Linux 中运行（apt / git / Python）';
+    const hint = '在手机里装一个迷你 Debian；终端与 AI 命令在 Linux 中运行（apt / git / Python）。'
+        '首次启动会自动下载，也可在这里重试或删除';
     final status = _sandbox;
     if (status == null || !status.available) {
       return _settingRow(

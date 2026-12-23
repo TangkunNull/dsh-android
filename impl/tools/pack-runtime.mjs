@@ -80,6 +80,16 @@ const PHONE_BUNDLE_FILES = ['package.json', 'lib/index.js'];
 // `node/webview/policy.mjs`（随 src/ 整树同步），壳只让 profile 能按包名引用它。
 const WEBVIEW_BUNDLE_DIR = path.join(PROFILE_DIR, 'node_modules', '@dsh-android', 'webview');
 const WEBVIEW_BUNDLE_FILES = ['package.json', 'lib/index.js'];
+// Linux 沙箱的空壳 bundle：与手机操控 / 网页视图同构。实现是
+// `node/linux-sandbox/plugin.mjs`（随 src/ 整树同步），壳（含 locale）只让
+// profile 能按包名引用它，并让插件库存页读到「Linux 沙箱」标题与说明。
+const LINUX_SANDBOX_BUNDLE_DIR = path.join(PROFILE_DIR, 'node_modules', '@dsh-android', 'linux-sandbox');
+const LINUX_SANDBOX_BUNDLE_FILES = [
+  'package.json',
+  'lib/index.js',
+  'locale/zh.json',
+  'locale/en.json',
+];
 // node-pty 的替换包：同一套接口，底下是 libdsh_pty.so。见 pty-shim/index.js 的头注释。
 const PTY_SHIM_DIR = path.join(ANDROID, 'pty-shim');
 /** react-dom 的运行时替身（见 android/react-dom-shim/index.js 的注释）。 */
@@ -131,6 +141,14 @@ const REQUIRED_ZIP_ENTRIES = [
   'node/webview/policy.mjs',
   'node_modules/@dsh-android/webview/package.json',
   'node_modules/@dsh-android/webview/lib/index.js',
+  // Linux 沙箱（内置插件）：壳 + locale + 只读状态服务实现。壳少了 → profile 的
+  // insert 在启动期 ERR_MODULE_NOT_FOUND；实现少了 → 壳的 re-export 指向不存在
+  // 的文件；locale 少了 → 插件库存页退化成包名，标题「Linux 沙箱」消失。
+  'node/linux-sandbox/plugin.mjs',
+  'node_modules/@dsh-android/linux-sandbox/package.json',
+  'node_modules/@dsh-android/linux-sandbox/lib/index.js',
+  'node_modules/@dsh-android/linux-sandbox/locale/zh.json',
+  'node_modules/@dsh-android/linux-sandbox/locale/en.json',
   // 自动化任务页（ns: schedule）与插件市场页（ns: pluginMarket）的 host 服务，
   // 由 cordis.patch.yml 末尾那两条 insert 挂载。
   'node_modules/@deepseek-ai/dsh-schedule/package.json',
@@ -778,6 +796,16 @@ function collectEntries({ closure, modulesDir, includeProfileAssets = true, patc
     if (!fs.existsSync(abs)) throw new Error(`缺少网页视图 bundle 文件 ${abs}`);
     const size = fs.statSync(abs).size;
     entries.push({ path: `node_modules/@dsh-android/webview/${f}`, abs });
+    totalFiles += 1;
+    totalBytes += size;
+  }
+
+  // 2a-4) Linux 沙箱 bundle：与上面同构，外加 locale（插件库存页的标题/说明）。
+  for (const f of LINUX_SANDBOX_BUNDLE_FILES) {
+    const abs = path.join(LINUX_SANDBOX_BUNDLE_DIR, f);
+    if (!fs.existsSync(abs)) throw new Error(`缺少 Linux 沙箱 bundle 文件 ${abs}`);
+    const size = fs.statSync(abs).size;
+    entries.push({ path: `node_modules/@dsh-android/linux-sandbox/${f}`, abs });
     totalFiles += 1;
     totalBytes += size;
   }

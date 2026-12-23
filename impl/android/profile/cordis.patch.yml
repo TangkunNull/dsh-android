@@ -317,6 +317,18 @@
     - id: webview
       name: '@dsh-android/webview'
 
+# ── Linux 沙箱（内置插件）────────────────────────────────────────────────────
+# PRoot + Debian 的**只读状态服务**（`linuxSandbox`）：装没装、rootfs / workspace
+# 在哪，供后续文件管理器与工具接口读取。实现在 `node/linux-sandbox/plugin.mjs`，
+# 空壳包 `@dsh-android/linux-sandbox` 只负责让 profile 能按包名引用它（与
+# phone-control / webview 同构）；标题与说明走该包的 `locale/*.json`。
+#
+# 它**不改** `ctx.sandbox`（Landlock 限制器是另一条线，见上面 sandbox-android）；
+# 本阶段也不暴露执行命令 / 文件操作 —— 文件管理器的接口下一步再接上来。
+- insert:
+    - id: linux-sandbox
+      name: '@dsh-android/linux-sandbox'
+
 # ── 自动化任务与插件市场：两个 host 服务 ─────────────────────────────────────
 # Flutter 的「自动化任务」页和「插件市场」页走的是桥的通用直通
 # （`{t:'rpc', ns:'schedule'|'pluginMarket', method, args}` → typert Remote），

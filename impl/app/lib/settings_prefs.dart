@@ -66,6 +66,20 @@ class SettingsKeys {
   /// 里会看到一条他从来没改过的值，还会以为是自己设的。
   static const String onboardingPermissionsDone = 'onboarding.permissionsDone';
 
+  /// 初次启动的「Linux 沙箱自动安装」是否已经处理过：`true` / `false`。
+  ///
+  /// 与 [onboardingPermissionsDone] 同一个 `onboarding.` 前缀：它同样是「这台
+  /// 设备上的一次性流程走过没有」，不是用户可改的设置项。
+  ///
+  /// 谁写它：
+  ///   * 首启权限引导页的「完成 / 稍后再说」（按页面上的沙箱开关决定是否开始装）；
+  ///   * 老用户升级后的首次启动（[PermissionOnboardingGate]）：不用再展示引导页，
+  ///     但同样只自动装这一次。
+  ///
+  /// 写过之后不再自动下载 —— 用户删掉沙箱就保持删除，想装可以从 设置 → 通用
+  /// 设置 → Linux 沙箱 手动重试。
+  static const String sandboxFirstRunHandled = 'onboarding.sandboxFirstRunHandled';
+
   /// 会话列表「手动排序」的顺序：存一个 **JSON 数组**（`["session-…", …]`）。
   ///
   /// 用 `sessions.` 前缀而不是 `settings.`：这是列表的视图状态，不是设置项
