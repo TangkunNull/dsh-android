@@ -14,6 +14,7 @@ import 'question_sheet.dart';
 import 'message_list.dart';
 import 'new_session_view.dart';
 import 'right_sidebar.dart';
+import 'sandbox_fs_client.dart';
 import 'session.dart';
 import 'slots.dart';
 import 'workspace_panel.dart';
@@ -24,7 +25,7 @@ import 'workspace_panel.dart';
 /// （`showWorkspaceSheet`）。
 const double workspaceBreakpoint = 720;
 
-/// 工作台列宽（终端 + 状态两页）。
+/// 工作台列宽（终端 + 文件两页）。
 const double workspaceColumnWidth = 340;
 
 class ChatScreen extends StatefulWidget {
@@ -122,6 +123,10 @@ class ChatScreen extends StatefulWidget {
   /// （embedded 形态），不是第二套列表。
   final Widget? sidebarDrawer;
 
+  /// 工作台「文件」tab 的数据源。null = 默认走 `ai.dsh/host` 通道；测试注入
+  /// 假实现。透传给宽屏右侧工作台列与窄屏底部抽屉两处。
+  final SandboxFsClient? sandboxFs;
+
   const ChatScreen({
     super.key,
     required this.store,
@@ -145,6 +150,7 @@ class ChatScreen extends StatefulWidget {
     this.onNewChat,
     this.onOpenSettings,
     this.sidebarDrawer,
+    this.sandboxFs,
   });
 
   @override
@@ -583,7 +589,12 @@ class _ChatScreenState extends State<ChatScreen> {
                       tooltip: '工作台',
                       onPressed: canDockWorkspace
                           ? () => setState(() => _workspaceOpen = !_workspaceOpen)
-                          : () => showWorkspaceSheet(context, widget.bridge, widget.sessionId),
+                          : () => showWorkspaceSheet(
+                                context,
+                                widget.bridge,
+                                widget.sessionId,
+                                sandboxFs: widget.sandboxFs,
+                              ),
                     ),
                   ),
                 _moreMenu(),
@@ -650,7 +661,11 @@ class _ChatScreenState extends State<ChatScreen> {
                     decoration: BoxDecoration(
                       border: Border(left: BorderSide(color: DshTokens.of(context).borderL1, width: DshTokens.hairline)),
                     ),
-                    child: WorkspacePanel(bridge: widget.bridge, sessionId: widget.sessionId),
+                    child: WorkspacePanel(
+                      bridge: widget.bridge,
+                      sessionId: widget.sessionId,
+                      sandboxFs: widget.sandboxFs ?? const SandboxFsClient(),
+                    ),
                   ),
                 ],
               );

@@ -5,7 +5,7 @@
 /// ```
 /// 品牌行 60            （FishLogo + BrandWordmark，左缘 16）
 /// 新会话按钮 38        （0.5px 描边、内容居中）
-/// 面板列表             （插件 / 自动化任务 / 更多）
+/// 面板列表             （插件 / 自动化任务 / 沙箱文件 / 更多）
 /// 工作区分组头 36      （工作区 + 搜索 / 视图选项 / 添加工作区）
 /// 会话列表
 /// ```
@@ -33,6 +33,8 @@ import 'dsh_tokens.dart';
 import 'harness_client.dart';
 import 'plugin_center.dart';
 import 'plugin_manager.dart';
+import 'sandbox_files_screen.dart';
+import 'sandbox_fs_client.dart';
 import 'schedule_page.dart';
 import 'settings_prefs.dart';
 import 'slots.dart';
@@ -268,12 +270,16 @@ enum _OrderBy { updated, manual }
 /// [all]。
 enum _ArchiveFilter { all, unarchived, archived }
 
-/// 侧栏面板列表里的两个全局面板。
+/// 侧栏面板列表里的全局面板。
 ///
 /// 宽屏时**不压栈** —— 主区域切换（原版就是"侧栏保持可见、右侧主内容区换成
 /// 插件/自动化任务页"，见 `dsh-client-ui-layout` 的 `selectPanel`）；窄屏（手机
 /// 竖屏抽屉）仍是一整页压栈。谁负责压栈由 [SessionListScreen.onOpenPanel] 决定。
-enum SessionPanel { plugins, schedules }
+///
+/// [sandboxFiles] 是**本项目自己加的**（上游没有「沙箱文件」面板）：它对应
+/// `sandbox_fs_client.dart` 的三个根浏览，入口默认在「自动化任务」与「更多」
+/// 之间，可被设置里的「侧栏入口」收进「更多」菜单（`SettingsKeys.sidebarSandboxFilesInMore`）。
+enum SessionPanel { plugins, schedules, sandboxFiles }
 
 class SessionListScreen extends StatefulWidget {
   final List<SessionSummary> sessions;
@@ -362,6 +368,9 @@ class SessionListScreen extends StatefulWidget {
   /// 窄屏压栈时值为 null，选中态退回本页自己的 `_pushedPanel`。
   final SessionPanel? activePanel;
 
+  /// 「沙箱文件」页的数据源（测试注入假实现）。null = 走默认通道客户端。
+  final SandboxFsClient? sandboxFs;
+
   const SessionListScreen({
     super.key,
     required this.sessions,
@@ -387,6 +396,7 @@ class SessionListScreen extends StatefulWidget {
     this.onOpenAccount,
     this.onOpenPanel,
     this.activePanel,
+    this.sandboxFs,
   });
 
   @override
@@ -748,6 +758,10 @@ class _SessionListScreenState extends State<SessionListScreen> with WidgetsBindi
   /// （`--dsh-sidebar-paint-inset`）。这里用外层的 3px 内边距实现同一件事：
   /// 行框从 8px 开始、底色从 11px 开始，视觉与桌面版一致。
   Widget _panelList(DshTokens t) {
+    // 「沙箱文件」入口的位置偏好（设置 → 沙箱设置 → 侧栏入口）。true = 收进
+    // 「更多」菜单；false（默认）= 直接一行摆在「自动化任务」与「更多」之间。
+    final sandboxInMore =
+        widget.store?.boolOf(SettingsKeys.sidebarSandboxFilesInMore) ?? false;
     return Padding(
       padding: const EdgeInsets.fromLTRB(3, 0, 3, 8),
       child: Column(
@@ -767,6 +781,16 @@ class _SessionListScreenState extends State<SessionListScreen> with WidgetsBindi
             active: _panelActive(SessionPanel.schedules),
             onTap: () => unawaited(_openSchedules()),
           ),
+          if (!sandboxInMore) ...[
+            const SizedBox(height: 2),
+            _PanelRow(
+              key: const Key('panel-sandbox-files'),
+              icon: DshGlyphs.folderOpen,
+              label: '沙箱文件',
+              active: _panelActive(SessionPanel.sandboxFiles),
+              onTap: () => unawaited(_openSandboxFiles()),
+            ),
+          ],
           const SizedBox(height: 2),
           // 菜单要贴着这一行弹出来，所以除了测试用的 `Key('panel-more')` 之外
           // 还需要一个能定位 RenderObject 的 GlobalKey —— 两个 key 不能挂在同一个
@@ -792,7 +816,9 @@ class _SessionListScreenState extends State<SessionListScreen> with WidgetsBindi
   /// 得跟着主区域走）；窄屏压栈时退回本页自己的 `_pushedPanel`。
   bool _panelActive(SessionPanel panel) => (widget.activePanel ?? _pushedPanel) == panel;
 
-  /// 「更多」菜单：两项，没有第三个。
+  /// 「更多」菜单：上游两项（浏览更多插件 / 创建你的插件），加上本项目自己的
+  /// 「沙箱文件」—— 但后者只在用户把侧栏入口设成「收进『更多』菜单」时出现
+  /// （`SettingsKeys.sidebarSandboxFilesInMore == true`）。
   ///
   /// 上游 `dsh-client-ui-entry-customization` 往每个区域的「更多」里注册这两行：
   /// `浏览更多插件`（跳插件页的发现入口）与 `创建你的插件`。第二条在手机上的
@@ -805,6 +831,8 @@ class _SessionListScreenState extends State<SessionListScreen> with WidgetsBindi
     if (overlay == null || box == null) return;
     final topLeft = box.localToGlobal(Offset.zero, ancestor: overlay);
     final bottomRight = box.localToGlobal(box.size.bottomRight(Offset.zero), ancestor: overlay);
+    final sandboxInMore =
+        widget.store?.boolOf(SettingsKeys.sidebarSandboxFilesInMore) ?? false;
     final picked = await showMenu<String>(
       context: context,
       position: RelativeRect.fromRect(
@@ -812,6 +840,19 @@ class _SessionListScreenState extends State<SessionListScreen> with WidgetsBindi
         Offset.zero & overlay.size,
       ),
       items: <PopupMenuEntry<String>>[
+        if (sandboxInMore)
+          PopupMenuItem<String>(
+            key: const Key('more-sandbox-files'),
+            value: 'sandbox-files',
+            child: SizedBox(
+              width: 256, // 与下面两项同宽（上游 `.moreMenu{width:288px}` - 两侧 16）
+              child: Row(children: [
+                DshIcon(DshGlyphs.folderOpen, size: 16, color: DshTokens.of(context).labelSecondary),
+                const SizedBox(width: 8),
+                Text('沙箱文件', style: TextStyle(fontSize: 13.5, color: DshTokens.of(context).labelPrimary)),
+              ]),
+            ),
+          ),
         PopupMenuItem<String>(
           key: const Key('more-browse'),
           value: 'browse',
@@ -839,7 +880,9 @@ class _SessionListScreenState extends State<SessionListScreen> with WidgetsBindi
       ],
     );
     if (!mounted || picked == null) return;
-    if (picked == 'browse') {
+    if (picked == 'sandbox-files') {
+      await _openSandboxFiles();
+    } else if (picked == 'browse') {
       // 「浏览更多插件」的落点是**插件市场**（Discover），不是安装输入框：
       // 从侧栏点进来的人是来找东西的，先给一个搜索框比先给一个空输入框有用。
       await _openPlugins(focusDiscover: true);
@@ -885,6 +928,20 @@ class _SessionListScreenState extends State<SessionListScreen> with WidgetsBindi
       return;
     }
     await _pushPanel(SessionPanel.schedules, SchedulesPage(bridge: widget.bridge));
+  }
+
+  /// 「沙箱文件」入口（侧栏行或「更多 → 沙箱文件」共用）。
+  Future<void> _openSandboxFiles() async {
+    final takeover = widget.onOpenPanel;
+    if (takeover != null) {
+      // 宽屏：主区域切换（侧栏保持可见），不压栈。
+      takeover(SessionPanel.sandboxFiles);
+      return;
+    }
+    await _pushPanel(
+      SessionPanel.sandboxFiles,
+      SandboxFilesScreen(fs: widget.sandboxFs ?? const SandboxFsClient()),
+    );
   }
 
   /// 压栈并维护面板的选中态。选中态在返回时清掉：返回之后用户站在侧栏上，

@@ -10,6 +10,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:dsh_native/brand_mark.dart';
 import 'package:dsh_native/market_page.dart';
 import 'package:dsh_native/plugin_center.dart';
+import 'package:dsh_native/sandbox_files_screen.dart';
+import 'package:dsh_native/sandbox_fs_client.dart';
 import 'package:dsh_native/schedule_page.dart';
 import 'package:dsh_native/session_list.dart';
 import 'package:dsh_native/settings_prefs.dart';
@@ -162,21 +164,29 @@ void main() {
 
     Widget wrap(Widget child) => MaterialApp(home: child);
 
-    testWidgets('三个面板行都在，顺序是插件 → 自动化任务 → 更多', (tester) async {
+    testWidgets('四个面板行都在，顺序是插件 → 自动化任务 → 沙箱文件 → 更多', (tester) async {
       await tester.pumpWidget(wrap(SessionListScreen(sessions: sessions)));
 
-      for (final key in ['panel-plugins', 'panel-schedules', 'panel-more']) {
+      for (final key in [
+        'panel-plugins',
+        'panel-schedules',
+        'panel-sandbox-files',
+        'panel-more',
+      ]) {
         expect(find.byKey(Key(key)), findsOneWidget, reason: key);
       }
       expect(find.text('插件'), findsOneWidget);
       expect(find.text('自动化任务'), findsOneWidget);
+      expect(find.text('沙箱文件'), findsOneWidget);
       expect(find.text('更多'), findsOneWidget);
 
       final plugins = tester.getTopLeft(find.byKey(const Key('panel-plugins'))).dy;
       final schedules = tester.getTopLeft(find.byKey(const Key('panel-schedules'))).dy;
+      final sandbox = tester.getTopLeft(find.byKey(const Key('panel-sandbox-files'))).dy;
       final more = tester.getTopLeft(find.byKey(const Key('panel-more'))).dy;
       expect(plugins, lessThan(schedules));
-      expect(schedules, lessThan(more));
+      expect(schedules, lessThan(sandbox));
+      expect(sandbox, lessThan(more));
     });
 
     testWidgets('面板行是 36 高、hover 底色内缩 3px（上游 panelRow 的几何）', (tester) async {
@@ -255,6 +265,66 @@ void main() {
       expect(find.byType(PluginMarketPage), findsOneWidget);
       // 没有 bridge：市场页说未连接，而不是弹一个空输入框。
       expect(find.byKey(const Key('market-offline')), findsOneWidget);
+    });
+  });
+
+  group('侧栏「沙箱文件」入口（可收进「更多」）', () {
+    final sessions = [s('s1', '重构渲染器')];
+
+    Widget wrap(Widget child) => MaterialApp(home: child);
+
+    testWidgets('默认在「自动化任务」与「更多」之间，点击压栈打开沙箱文件页', (tester) async {
+      await tester.pumpWidget(wrap(SessionListScreen(
+        sessions: sessions,
+        sandboxFs: _EmptyFs(),
+      )));
+
+      expect(find.byKey(const Key('panel-sandbox-files')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('panel-sandbox-files')));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(SandboxFilesScreen), findsOneWidget);
+      expect(find.text('沙箱文件'), findsWidgets);
+    });
+
+    testWidgets('有 onOpenPanel（宽屏）：回调 SessionPanel.sandboxFiles，不压栈', (tester) async {
+      SessionPanel? picked;
+      await tester.pumpWidget(wrap(SessionListScreen(
+        sessions: sessions,
+        sandboxFs: _EmptyFs(),
+        onOpenPanel: (panel, {bool focusDiscover = false}) => picked = panel,
+      )));
+
+      await tester.tap(find.byKey(const Key('panel-sandbox-files')));
+      await tester.pumpAndSettle();
+
+      expect(picked, SessionPanel.sandboxFiles);
+      expect(find.byType(SandboxFilesScreen), findsNothing);
+    });
+
+    testWidgets('偏好设为收进「更多」：行隐藏，菜单第一项是「沙箱文件」并触发回调', (tester) async {
+      final store = SettingsStore(persist: false);
+      store.putBool(SettingsKeys.sidebarSandboxFilesInMore, true);
+      SessionPanel? picked;
+      await tester.pumpWidget(wrap(SessionListScreen(
+        sessions: sessions,
+        store: store,
+        sandboxFs: _EmptyFs(),
+        onOpenPanel: (panel, {bool focusDiscover = false}) => picked = panel,
+      )));
+
+      expect(find.byKey(const Key('panel-sandbox-files')), findsNothing);
+
+      await tester.tap(find.byKey(const Key('panel-more')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('more-sandbox-files')), findsOneWidget);
+      // 上游两项仍在（key 不变）。
+      expect(find.byKey(const Key('more-browse')), findsOneWidget);
+      expect(find.byKey(const Key('more-create')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('more-sandbox-files')));
+      await tester.pumpAndSettle();
+      expect(picked, SessionPanel.sandboxFiles);
     });
   });
 
@@ -753,4 +823,12 @@ void main() {
       }
     });
   });
+}
+
+/// 空文件系统：只让「沙箱文件」页能打开（不关心它读到什么）。
+class _EmptyFs extends SandboxFsClient {
+  @override
+  Future<SandboxListing> list(SandboxRoot root, String path) async {
+    return SandboxListing(path: path, entries: const <SandboxFsEntry>[]);
+  }
 }

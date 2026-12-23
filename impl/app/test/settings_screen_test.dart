@@ -97,12 +97,13 @@ void main() {
 
   // ── 结构：分区与条目 ──────────────────────────────────────────────────
 
-  testWidgets('六个分区：id / 标题 / 顺序与上游 settings.section 一致（phone 是本项目自有分区）', (tester) async {
+  testWidgets('七个分区：id / 标题 / 顺序与上游 settings.section 一致（phone / sandbox 是本项目自有分区）', (tester) async {
     expect(kSettingsSections.map((s) => s.id).toList(), <String>[
       'account',
       'general',
       'models',
       'phone',
+      'sandbox',
       'plugins',
       'agent-presets',
     ]);
@@ -111,6 +112,7 @@ void main() {
       '通用设置',
       '模型',
       '手机助手',
+      '沙箱设置',
       '内置插件',
       'Agent 预设',
     ]);
@@ -821,12 +823,12 @@ void main() {
     await pumpSettings(tester, SettingsScreen(registry: registry()));
     expect(find.textContaining('plugin-'), findsNothing);
     expect(find.byKey(const Key('settings-tabs')), findsOneWidget);
-    // 六个内置分区（含本项目自有的「手机助手」），不多不少。
+    // 七个内置分区（含本项目自有的「手机助手」「沙箱设置」），不多不少。
     final cells = find.descendant(
       of: find.byKey(const Key('settings-tabs')),
       matching: find.byType(InkWell),
     );
-    expect(tester.widgetList(cells).length, 6);
+    expect(tester.widgetList(cells).length, 7);
   });
 
   // ── Agent 预设 ────────────────────────────────────────────────────────

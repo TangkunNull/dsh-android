@@ -155,14 +155,11 @@ object SandboxManager {
      * 把 Debian 默认 apt 源换到阿里云镜像。顺序必须**先长后短**：
      * 先换 `debian-security` 再换 `debian`，否则第二条会把 security 也吃掉。
      */
-    internal fun rewriteAptSources(text: String): String = text
-        .replace("http://deb.debian.org/debian-security", "http://mirrors.aliyun.com/debian-security")
-        .replace("http://deb.debian.org/debian", "http://mirrors.aliyun.com/debian")
+    internal fun rewriteAptSources(text: String): String =
+        SandboxConfig.rewriteAptSources(text, SandboxConfig.MIRROR_ALIYUN)
 
     internal fun resolvConfText(): String =
-        "nameserver 223.5.5.5\n" +
-            "nameserver 114.114.114.114\n" +
-            "nameserver 8.8.8.8\n"
+        SandboxConfig.resolvConfText(SandboxConfig.DNS_DEFAULT)
 
     internal fun aptConfText(): String =
         "APT::Sandbox::User \"root\";\n" +
@@ -421,7 +418,7 @@ object SandboxManager {
                     throw IOException("解压失败：${e.message ?: e.javaClass.simpleName}", e)
                 }
                 checkCancelled()
-                ensureBasicConfig(tmp)
+                ensureBasicConfig(context, tmp)
                 checkCancelled()
 
                 // 3) 原子替换 rootfs（旧树先删再 rename）
@@ -433,7 +430,7 @@ object SandboxManager {
                 progress = 100
             } else {
                 // 重试：rootfs 已解压过，重跑幂等的基础配置，再装 apt 工具。
-                ensureBasicConfig(rootfs)
+                ensureBasicConfig(context, rootfs)
                 progress = 100
             }
 
@@ -448,6 +445,16 @@ object SandboxManager {
             if (!git.isFile || !python.isFile) {
                 throw IOException("安装 git / Python 失败：缺少 /usr/bin/git 或 /usr/bin/python3（检查网络后重试）")
             }
+            // ready 之前按当前沙箱配置再应用一次（DNS / apt 源 / 时区），覆盖
+            // 下载解压期间用户可能在设置页改过的选择。失败只记日志：配置本身
+            // 仍然保存在 filesDir，不影响 ready 标记。
+            runCatching { SandboxConfig.applyToRootfs(rootfs, SandboxConfig.readConfig(context)) }
+                .onSuccess { warnings ->
+                    if (warnings.isNotEmpty()) {
+                        Log.w(TAG, "apply sandbox config warnings: ${warnings.joinToString("；")}")
+                    }
+                }
+                .onFailure { Log.w(TAG, "apply sandbox config failed: ${it.message}", it) }
             try {
                 File(rootfs, TOOLS_MARKER).writeText("")
                 File(rootfs, READY_MARKER).writeText("")
@@ -625,16 +632,17 @@ object SandboxManager {
 
     // ── 基础配置 / 工具安装 ───────────────────────────────────────────────
 
-    private fun ensureBasicConfig(rootfs: File) {
+    private fun ensureBasicConfig(context: Context, rootfs: File) {
         try {
+            val cfg = SandboxConfig.readConfig(context)
             val etc = File(rootfs, "etc")
             if (!etc.isDirectory && !etc.mkdirs()) {
                 throw IOException("缺少 etc 目录且无法创建")
             }
-            File(etc, "resolv.conf").writeText(resolvConfText())
+            File(etc, "resolv.conf").writeText(SandboxConfig.resolvConfText(cfg.dns))
             val sources = File(etc, "apt/sources.list.d/debian.sources")
             if (sources.isFile) {
-                val rewritten = rewriteAptSources(sources.readText())
+                val rewritten = SandboxConfig.rewriteAptSources(sources.readText(), cfg.aptMirror)
                 sources.writeText(rewritten)
             }
             val aptConfDir = File(etc, "apt/apt.conf.d")

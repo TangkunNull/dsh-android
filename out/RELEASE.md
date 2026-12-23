@@ -7,6 +7,7 @@
 
 | 制品 | 体积 | versionCode | libnode | 下载 |
 |---|---|---|---|---|
+| `dsh-android-0.1.58-release.apk` | 80 MB | 54 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.57-release.apk` | 80 MB | 53 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.56-release.apk` | 80 MB | 52 | full（small-icu） | 本地待测（未发布） |
 | `dsh-android-0.1.55-release.apk` | 80 MB | 51 | full（small-icu） | 本地待测（未发布） |
@@ -45,15 +46,16 @@
 探针版（`ai.dsh.probe`）：点「生成报告」，导出环境与启动日志，用于没有 adb 时定位问题。
 
 产物命名：主应用 `dsh-android-<版本>-release.apk`，探针 `dsh-probe-<版本>-release.apk`。
-两者 versionName / versionCode 始终对齐（0.1.57 / 53）；主应用包名 0.1.54 起为 `com.dshandroid.ai`（此前 `ai.dsh.app`；旧版无法覆盖升级），避免"哪个包对应哪次修复"说不清。
+两者 versionName / versionCode 始终对齐（0.1.58 / 54）；主应用包名 0.1.54 起为 `com.dshandroid.ai`（此前 `ai.dsh.app`；旧版无法覆盖升级），避免"哪个包对应哪次修复"说不清。
 0.1.18 起只重打主应用：改动在 Flutter / Kotlin 壳层与 host 桥，探针包无需重出。
-运行时的 buildId 是 `68415b17ed430719`（0.1.57 起；`runtime.zip` 约 39.7 MB）——**这一版给 sandbox 插件补了 locale 显示元信息**，覆盖安装后首次启动会重解包一次（30~40 秒，属预期）。
+运行时的 buildId 是 `68415b17ed430719`（未变；`runtime.zip` 约 39.7 MB）——0.1.58 未改 Node 运行时，覆盖安装不会重解包。
 minSdk 28（Android 9+），arm64-v8a。
 
 ## 2. 台账
 
 | 文件 | 体积 | SHA-256 | versionCode | 运行时 buildId |
 |---|---|---|---|---|
+| `dsh-android-0.1.58-release.apk` | 80 MB | `93a446fc63f8c3fce0fa378cf49a99575a27756d31eb254d4854803f37a8c4bd` | 54 | `68415b17ed430719`（未变） |
 | `dsh-android-0.1.57-release.apk` | 80 MB | `87fbba60be8d9c4d74b58f6b0c518ba74d0149c7cf2a5a9bfeac1d68ad27b03d` | 53 | `68415b17ed430719` |
 | `dsh-android-0.1.56-release.apk` | 80 MB | `e35a12d9f25ddc2b9854cd184ce145de3e396cf9723934cc05bd18a6afc0e149` | 52 | `5d81e8cf119bd8f4` |
 | `dsh-android-0.1.55-release.apk` | 80 MB | `0a39448353d3351d7d902f1e6cf24dd35d12d3651ddb03aa80fa888f91ee3d95` | 51 | `b10d51dd75b3e422` |
@@ -95,6 +97,19 @@ minSdk 28（Android 9+），arm64-v8a。
 | `dsh-android-0.1.18-release.apk` | 63 MB | `a9a710a5b938662a1771bff9528937c429604e5284e3629a0ca14af059381d3c` | 14 | `8100fb8ec3fc5af7`（16433 文件） |
 | `dsh-android-0.1.17-release.apk` | 63 MB | `c4069ec7ff8e77460d072d9aee95cdc3077601542308c235c4858457bf8ae9f0` | 13 | `8100fb8ec3fc5af7`（16433 文件） |
 | `dsh-probe-0.1.17-release.apk` | 54 MB | `1a966f74bca0fc70426f171ee50a612ab5c7a7ec763f930079a775c7f12c3cec` | 13 | `8100fb8ec3fc5af7`（16433 文件） |
+
+### 0.1.58 改了什么
+
+聊天右侧工作台对齐原版（加文件与预览）+ 左侧栏「沙箱文件」管理器 + 设置「沙箱设置」分区：
+
+| 项 | 内容 |
+|---|---|
+| 右侧工作台 | `workspace_panel.dart` 去掉「状态」tab，固定「终端 / 文件」；文件 tab 是工作区只读懒加载目录树（自动刷新 4s、重新读取、空/错/截断态、目录展开缓存）；点文件追加预览 tab（等宽文本 / 图片 / 不支持查看器提示，可多开、重复点复用、带关闭）；切到终端 tab 或 App 退后台暂停轮询 |
+| 左侧栏入口 | 侧栏面板列表在「自动化任务」与「更多」之间新增「沙箱文件」（`panel-sandbox-files`）；设置里可切换为收进「更多」菜单（`sidebar.sandboxFilesInMore`，`more-sandbox-files`）；宽屏主区切换、窄屏压栈 |
+| 沙箱文件管理器 | 新 `sandbox_files_screen.dart`：三个根（工作区 / 沙箱系统 rootfs / 手机存储）、路径栈与上级、排序（名称/大小/时间）、新建文件夹、重命名、删除二次确认、属性、文本/图片预览、空/错/截断态与重试；rootfs 走虚拟 chroot 解析（绝对符号链接留在 rootfs 内、40 跳防环），删除符号链接只删链接本身；原生 `SandboxFs` 经 `ai.dsh/host` `sandboxFsList/Read/Stat/Mkdir/Rename/Delete` |
+| 设置沙箱分区 | 设置侧栏新增「沙箱设置」（order 13）：「Linux 沙箱」状态/下载/取消/重试/删除卡 + 配置：启用开关（关闭后终端与 AI bash 回退系统 sh，Debian 保留）、终端默认目录（`/root` / 工作区）、APT 源（阿里云/清华/官方）、DNS（默认/阿里/114/Google）、时区（上海/UTC）、侧栏入口（侧栏/更多）、打开沙箱文件；配置存 `filesDir/sandbox_config.json` 并写 `sandbox_config.env` 给 C 垫片按次读取，改源/DNS/时区立即应用到 rootfs |
+| 垫片 | `sandbox_shell.c` 读 `DSH_SANDBOX_CONFIG`：`ENABLED=0` 回退 `/system/bin/sh`；`DEFAULT_CWD=workspace` 且未指定目录时 `-w <workspace>`；其余保持原逻辑 |
+| 测试 | Kotlin 73（+25）；Node sandbox-shell 6；Flutter 858 passed / 3 skipped / 0 failed（+28）；`flutter analyze` 仅原 2 条 info |
 
 ### 0.1.57 改了什么
 

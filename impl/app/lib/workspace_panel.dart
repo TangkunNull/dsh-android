@@ -1,4 +1,4 @@
-/// 侧边工作台：终端 + 运行状态。
+/// 侧边工作台：终端 + 文件。
 ///
 /// 布局思路来自 dsh-better-sidebar（右侧栏 + 底部面板的「随手用」工作台），
 /// 但手机上放不下一列固定侧栏，所以同一份内容两种落法：
@@ -9,6 +9,16 @@
 ///
 /// 两种落法共用 [WorkspacePanel]，因为里面装什么与怎么摆是两件事：后者是
 /// 布局问题，前者是能力问题。
+///
+/// Tab 结构对齐原版桌面右侧工作台：固定的「终端」「文件」两个 tab；「文件」里
+/// 点开一个文件后，右侧追加一个以文件名为标题的预览 tab（可多个，带 × 关闭，
+/// 重复点同一文件复用并选中）。原版没有「状态」tab —— 那一页已移除。
+///
+/// 为什么不用 `TabBar` / `TabBarView`：`TabController` 的长度在运行期会随预览
+/// tab 增减，`DefaultTabController` + 动态 `TabBar` 会重建整棵子树，终端
+/// （`TerminalController` + `TerminalView`）的 State 会被丢掉、正在跑的 shell
+/// 直接断掉。这里用自定义横向 tab 条 + `IndexedStack`：切 tab 只是换 index，
+/// 终端与各预览的 State 一直活着。
 library workspace_panel;
 
 import 'package:flutter/material.dart';
@@ -16,6 +26,8 @@ import 'package:flutter/material.dart';
 import 'dsh_tokens.dart';
 
 import 'harness_client.dart';
+import 'sandbox_file_widgets.dart';
+import 'sandbox_fs_client.dart';
 import 'terminal_controller.dart';
 import 'terminal_view.dart';
 
@@ -25,20 +37,33 @@ class WorkspacePanel extends StatefulWidget {
   final String? sessionId;
   final VoidCallback? onClose;
 
+  /// 「文件」tab 的数据源。默认走 `ai.dsh/host` 通道；测试注入假实现。
+  final SandboxFsClient sandboxFs;
+
   const WorkspacePanel({
     super.key,
     required this.bridge,
     this.sessionId,
     this.onClose,
+    this.sandboxFs = const SandboxFsClient(),
   });
 
   @override
   State<WorkspacePanel> createState() => _WorkspacePanelState();
 }
 
-class _WorkspacePanelState extends State<WorkspacePanel> with SingleTickerProviderStateMixin {
-  late final TabController _tabs = TabController(length: 2, vsync: this);
+class _WorkspacePanelState extends State<WorkspacePanel> {
   TerminalController? _term;
+
+  /// 当前选中的 tab id：`terminal` / `files` / `preview:<path>`。
+  String _active = 'terminal';
+
+  /// 已打开的预览 tab（按打开顺序存路径）。
+  final List<String> _previews = <String>[];
+
+  /// 「文件」tab 是否被访问过。没点过就不建文件树 —— 一打开工作台就先发
+  /// `fs.list` 是不必要的（而且没通道时会先闪一下错误态）。
+  bool _filesVisited = false;
 
   @override
   void initState() {
@@ -65,29 +90,67 @@ class _WorkspacePanelState extends State<WorkspacePanel> with SingleTickerProvid
   @override
   void dispose() {
     _term?.dispose();
-    _tabs.dispose();
     super.dispose();
+  }
+
+  void _selectTab(String id) {
+    setState(() {
+      _active = id;
+      if (id == 'files' || id.startsWith('preview:')) _filesVisited = true;
+    });
+  }
+
+  /// 点文件：没有预览 tab 就追加一个；已经有就复用并选中（原版行为）。
+  void _openFile(SandboxFsEntry entry) {
+    setState(() {
+      _filesVisited = true;
+      if (!_previews.contains(entry.path)) _previews.add(entry.path);
+      _active = 'preview:${entry.path}';
+    });
+  }
+
+  /// 关掉一个预览 tab。关的是当前 tab 时选中它左边那个（没有就落回「文件」）。
+  void _closePreview(String path) {
+    setState(() {
+      final index = _previews.indexOf(path);
+      if (index < 0) return;
+      _previews.removeAt(index);
+      if (_active != 'preview:$path') return;
+      if (_previews.isEmpty) {
+        _active = 'files';
+      } else {
+        _active = 'preview:${_previews[index > 0 ? index - 1 : 0]}';
+      }
+    });
   }
 
   @override
   Widget build(BuildContext context) {
+    final t = DshTokens.of(context);
+    final tabIds = <String>[
+      'terminal',
+      'files',
+      for (final p in _previews) 'preview:$p',
+    ];
+    final rawIndex = tabIds.indexOf(_active);
+    final activeIndex = rawIndex < 0 ? 0 : rawIndex;
     return Column(
       children: [
         _header(context),
-        TabBar(
-          controller: _tabs,
-          labelStyle: const TextStyle(fontSize: 12),
-          tabs: const [
-            Tab(height: 34, text: '终端'),
-            Tab(height: 34, text: '状态'),
-          ],
-        ),
+        _tabBar(t),
         Expanded(
-          child: TabBarView(
-            controller: _tabs,
+          child: IndexedStack(
+            index: activeIndex,
             children: [
               _terminalTab(),
-              _statusTab(),
+              _filesVisited ? _filesTab() : const SizedBox.shrink(),
+              for (final p in _previews)
+                FilePreviewView(
+                  key: ValueKey('workspace-preview-$p'),
+                  fs: widget.sandboxFs,
+                  root: SandboxRoot.workspace,
+                  path: p,
+                ),
             ],
           ),
         ),
@@ -127,6 +190,105 @@ class _WorkspacePanelState extends State<WorkspacePanel> with SingleTickerProvid
     );
   }
 
+  /// 自定义横向 tab 条（见库注释：动态 TabBar 会重建子树）。
+  Widget _tabBar(DshTokens t) {
+    return Container(
+      height: 34,
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: t.borderL1, width: DshTokens.hairline)),
+      ),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
+            _fixedTab(t, 'terminal', '终端', const Key('workspace-tab-terminal')),
+            _fixedTab(t, 'files', '文件', const Key('workspace-tab-files')),
+            for (final path in _previews) _previewTab(t, path),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _fixedTab(DshTokens t, String id, String label, Key key) {
+    final active = _active == id;
+    return InkWell(
+      key: key,
+      onTap: () => _selectTab(id),
+      child: Container(
+        height: 34,
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          border: Border(
+            bottom: BorderSide(
+              color: active ? t.labelPrimary : Colors.transparent,
+              width: 1.5,
+            ),
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+            color: active ? t.labelPrimary : t.labelSecondary,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _previewTab(DshTokens t, String path) {
+    final id = 'preview:$path';
+    final active = _active == id;
+    final name = path.split('/').last;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        InkWell(
+          key: Key('workspace-tab-preview-$path'),
+          onTap: () => _selectTab(id),
+          child: Container(
+            height: 34,
+            padding: const EdgeInsets.only(left: 12, right: 4),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              border: Border(
+                bottom: BorderSide(
+                  color: active ? t.labelPrimary : Colors.transparent,
+                  width: 1.5,
+                ),
+              ),
+            ),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 120),
+              child: Text(
+                name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                  color: active ? t.labelPrimary : t.labelSecondary,
+                ),
+              ),
+            ),
+          ),
+        ),
+        InkWell(
+          key: Key('workspace-tab-close-$path'),
+          onTap: () => _closePreview(path),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+            child: Icon(Icons.close, size: 12, color: t.labelTertiary),
+          ),
+        ),
+        const SizedBox(width: 4),
+      ],
+    );
+  }
+
   Widget _terminalTab() {
     if (widget.bridge == null) {
       return const _Notice(
@@ -160,46 +322,15 @@ class _WorkspacePanelState extends State<WorkspacePanel> with SingleTickerProvid
     );
   }
 
-  Widget _statusTab() {
-    final bridge = widget.bridge;
-    final s = _term?.session;
-    final rows = <_Row>[
-      _Row('后端', bridge == null ? '未连接' : '已连接'),
-      _Row('会话', widget.sessionId ?? '（未指定）'),
-      _Row('终端 id', _term?.sid ?? '—'),
-      _Row('网格', s == null ? '—' : '${s.screen.cols} × ${s.screen.rows}'),
-      _Row('终端状态', s == null ? '—' : (s.exited ? '已退出 (${s.exitCode})' : '运行中')),
-      _Row('回滚行数', s == null ? '—' : '${s.screen.scrollback.length}'),
-    ];
-    return ListView(
-      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
-      children: [
-        for (final r in rows)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 6),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SizedBox(
-                  width: 84,
-                  child: Text(r.label, style: TextStyle(fontSize: 12, color: DshTokens.of(context).labelSecondary)),
-                ),
-                Expanded(
-                  child: Text(r.value,
-                      style: const TextStyle(fontSize: 12, fontFamily: 'monospace')),
-                ),
-              ],
-            ),
-          ),
-      ],
+  Widget _filesTab() {
+    return SandboxFileTree(
+      fs: widget.sandboxFs,
+      root: SandboxRoot.workspace,
+      onOpenFile: _openFile,
+      // 切到「终端」/ 预览 tab 时暂停 4s 轮询（IndexedStack 保留树的状态）。
+      active: _active == 'files',
     );
   }
-}
-
-class _Row {
-  final String label;
-  final String value;
-  const _Row(this.label, this.value);
 }
 
 class _Notice extends StatelessWidget {
@@ -241,7 +372,12 @@ class _Notice extends StatelessWidget {
 ///
 /// 宽屏（≥720）不走这里 —— 那里的工作台是右侧可开关的一列（`chat_screen.dart`
 /// 的 `_workspaceOpen`，默认收起）。只有放不下一列 340 的窄屏才从底部拉抽屉。
-Future<void> showWorkspaceSheet(BuildContext context, HarnessBridge? bridge, String? sessionId) {
+Future<void> showWorkspaceSheet(
+  BuildContext context,
+  HarnessBridge? bridge,
+  String? sessionId, {
+  SandboxFsClient? sandboxFs,
+}) {
   return showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
@@ -257,6 +393,7 @@ Future<void> showWorkspaceSheet(BuildContext context, HarnessBridge? bridge, Str
           bridge: bridge,
           sessionId: sessionId,
           onClose: () => Navigator.of(ctx).pop(),
+          sandboxFs: sandboxFs ?? const SandboxFsClient(),
         ),
       ),
     ),

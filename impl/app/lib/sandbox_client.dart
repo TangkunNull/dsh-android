@@ -98,6 +98,117 @@ class SandboxStatus {
   }
 }
 
+/// 沙箱配置（持久化在原生 `filesDir/sandbox_config.json`）。
+///
+/// 字段固定为枚举字符串，非法值一律回落默认 —— 与原生 `SandboxConfig.Config`
+/// 的校验规则逐条一致。没有通道（桌面 / 测试）时用 [SandboxConfig.defaults]。
+class SandboxConfig {
+  /// `false` = 终端与 AI bash 即使已安装也回退系统 sh。
+  final bool enabled;
+
+  /// `root` | `workspace`（交互终端默认登录目录）。
+  final String defaultCwd;
+
+  /// `aliyun` | `tuna` | `official`。
+  final String aptMirror;
+
+  /// `default` | `alidns` | `114` | `google`。
+  final String dns;
+
+  /// `Asia/Shanghai` | `UTC`。
+  final String timezone;
+
+  const SandboxConfig({
+    this.enabled = true,
+    this.defaultCwd = 'root',
+    this.aptMirror = 'aliyun',
+    this.dns = 'default',
+    this.timezone = 'Asia/Shanghai',
+  });
+
+  /// 默认配置（与原生默认值一致）。
+  const SandboxConfig.defaults() : this();
+
+  static const Set<String> defaultCwdValues = {'root', 'workspace'};
+  static const Set<String> aptMirrorValues = {'aliyun', 'tuna', 'official'};
+  static const Set<String> dnsValues = {'default', 'alidns', '114', 'google'};
+  static const Set<String> timezoneValues = {'Asia/Shanghai', 'UTC'};
+
+  factory SandboxConfig.fromMap(Map<String, dynamic>? map) {
+    final m = map ?? const <String, dynamic>{};
+    final enabledRaw = m['enabled'];
+    final bool enabled;
+    if (enabledRaw is bool) {
+      enabled = enabledRaw;
+    } else if (enabledRaw is String) {
+      final text = enabledRaw.trim().toLowerCase();
+      enabled = text == 'false' ? false : true;
+    } else {
+      enabled = true;
+    }
+    String pick(String key, Set<String> allowed, String fallback) {
+      final value = m[key];
+      if (value is String) {
+        final trimmed = value.trim();
+        if (allowed.contains(trimmed)) return trimmed;
+      }
+      return fallback;
+    }
+
+    return SandboxConfig(
+      enabled: enabled,
+      defaultCwd: pick('defaultCwd', defaultCwdValues, 'root'),
+      aptMirror: pick('aptMirror', aptMirrorValues, 'aliyun'),
+      dns: pick('dns', dnsValues, 'default'),
+      timezone: pick('timezone', timezoneValues, 'Asia/Shanghai'),
+    );
+  }
+
+  Map<String, dynamic> toMap() => <String, dynamic>{
+        'enabled': enabled,
+        'defaultCwd': defaultCwd,
+        'aptMirror': aptMirror,
+        'dns': dns,
+        'timezone': timezone,
+      };
+
+  /// 复制并覆盖字段；非法枚举值回落到当前字段值（不产生非法配置）。
+  SandboxConfig copyWith({
+    bool? enabled,
+    String? defaultCwd,
+    String? aptMirror,
+    String? dns,
+    String? timezone,
+  }) {
+    String sanitize(String? value, Set<String> allowed, String fallback) =>
+        value != null && allowed.contains(value) ? value : fallback;
+    return SandboxConfig(
+      enabled: enabled ?? this.enabled,
+      defaultCwd: sanitize(defaultCwd, defaultCwdValues, this.defaultCwd),
+      aptMirror: sanitize(aptMirror, aptMirrorValues, this.aptMirror),
+      dns: sanitize(dns, dnsValues, this.dns),
+      timezone: sanitize(timezone, timezoneValues, this.timezone),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is SandboxConfig &&
+      other.enabled == enabled &&
+      other.defaultCwd == defaultCwd &&
+      other.aptMirror == aptMirror &&
+      other.dns == dns &&
+      other.timezone == timezone;
+
+  @override
+  int get hashCode => Object.hash(enabled, defaultCwd, aptMirror, dns, timezone);
+
+  @override
+  String toString() =>
+      'SandboxConfig(enabled: $enabled, defaultCwd: $defaultCwd, '
+      'aptMirror: $aptMirror, dns: $dns, timezone: $timezone)';
+}
+
 /// `ai.dsh/host` 上 Linux 沙箱的四条命令。
 ///
 /// 通道异常（`MissingPluginException` / 平台错误）一律回 [SandboxStatus.unavailable]，
@@ -137,6 +248,42 @@ class SandboxClient {
       return _unwrapStatus(map);
     } on MissingPluginException {
       return SandboxStatus.unavailable;
+    }
+  }
+
+  /// 读沙箱配置。通道缺失/异常一律回 [SandboxConfig.defaults]，不抛给 UI。
+  Future<SandboxConfig> getConfig() async {
+    try {
+      final map = await channel.invokeMapMethod<String, dynamic>('sandboxGetConfig');
+      if (map == null) return const SandboxConfig.defaults();
+      return SandboxConfig.fromMap(map);
+    } on MissingPluginException {
+      return const SandboxConfig.defaults();
+    } on PlatformException {
+      return const SandboxConfig.defaults();
+    }
+  }
+
+  /// 保存沙箱配置。
+  ///
+  /// 返回 `true` = 原生侧确认保存成功（回包 `ok:true`）；通道不存在、平台异常、
+  /// 回包为 null 或 `ok:false` 一律 `false`。**不抛给 UI**：设置页只需要知道
+  /// 有没有保存成功。原生回包同时带回规范化后的配置与 `applyWarning`（磁盘应用
+  /// 警告，不阻塞保存）；需要刷新展示时重新 [getConfig] 即可。
+  Future<bool> setConfig(SandboxConfig config) async {
+    try {
+      final map = await channel.invokeMapMethod<String, dynamic>(
+        'sandboxSetConfig',
+        config.toMap(),
+      );
+      if (map == null) return false;
+      final ok = map['ok'];
+      if (ok is bool) return ok;
+      return map.containsKey('enabled');
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
     }
   }
 

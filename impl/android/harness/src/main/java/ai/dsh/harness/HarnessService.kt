@@ -8,6 +8,7 @@ import ai.dsh.harness.icu.IcuData
 import ai.dsh.harness.icu.IcuDatHeader
 import ai.dsh.harness.phone.PhoneToolServer
 import ai.dsh.harness.phone.PhoneToolService
+import ai.dsh.harness.sandbox.SandboxConfig
 import ai.dsh.harness.sandbox.SandboxManager
 import ai.dsh.runtime.NodeRuntime
 import android.app.Notification
@@ -514,6 +515,10 @@ class HarnessService : Service() {
         // consumers stat it while resolving a policy and a missing root is a hard
         // failure, not an invitation to create one.
         val workspace = File(workDir, WORKSPACE_DIR_NAME).apply { mkdirs() }
+        // 沙箱配置的环境变量投影：垫片（sandbox_shell.c）启动时读它，决定是否
+        // 禁用（ENABLED）以及默认登录目录（DEFAULT_CWD）。每次启动都按当前 JSON
+        // 重写一次，旧安装（没有 env 文件）也能生成。
+        SandboxConfig.ensureEnvFile(this)
         running = NodeRuntime.start(
             entryPath = File(runtimeDir, "harness.js").absolutePath,
             workDir = workDir,
@@ -562,6 +567,8 @@ class HarnessService : Service() {
                 "DSH_SANDBOX_LOADER=${File(nativeLibraryDir, "libdsh-proot-loader.so").absolutePath}",
                 "DSH_SANDBOX_LIBDIR=$nativeLibraryDir",
                 "DSH_SANDBOX_SHELL=${File(nativeLibraryDir, "libdsh-sandbox-shell.so").absolutePath}",
+                // 垫片读的极简 KEY=VALUE 配置（ENABLED / DEFAULT_CWD）。
+                "DSH_SANDBOX_CONFIG=${SandboxConfig.envFile(this).absolutePath}",
                 // Android's default PATH varies by ROM; make it explicit so a
                 // spawn from inside node still finds /system/bin/sh.
                 "PATH=/system/bin:/system/xbin:${File(runtimeDir, BIN_DIR_NAME).absolutePath}",

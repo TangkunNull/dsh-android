@@ -9,6 +9,8 @@ import ai.dsh.harness.phone.PhoneAppLauncher
 import ai.dsh.harness.phone.PhoneSettings
 import ai.dsh.harness.phone.ScreenCaptureException
 import ai.dsh.harness.phone.ScreenCaptureManager
+import ai.dsh.harness.sandbox.SandboxConfig
+import ai.dsh.harness.sandbox.SandboxFs
 import ai.dsh.harness.sandbox.SandboxManager
 import ai.dsh.harness.shell.ShellChannelRegistry
 import ai.dsh.harness.shell.ShellUnavailableException
@@ -1123,6 +1125,66 @@ class HostChannel(private val context: Context) : MethodChannel.MethodCallHandle
                 ),
             )
 
+            // ── 沙箱配置（沙箱设置页的后端）────────────────────────────────
+            //
+            // get 直接回五个配置字段（含默认合并）；set 校验/保存 JSON，并立即
+            // 写 env 文件（给 C 垫片）与应用到已安装的 rootfs。磁盘应用失败不抛
+            // 通道异常，作为 applyWarning 字段带回（配置本身保存成功）。
+            "sandboxGetConfig" -> result.success(SandboxConfig.get(context))
+
+            "sandboxSetConfig" -> {
+                val args = call.arguments as? Map<*, *> ?: emptyMap<Any?, Any?>()
+                try {
+                    result.success(SandboxConfig.set(context, args))
+                } catch (e: Throwable) {
+                    result.success(
+                        linkedMapOf(
+                            "ok" to false,
+                            "error" to "保存沙箱配置失败：${e.message ?: e.javaClass.simpleName}",
+                        ),
+                    )
+                }
+            }
+
+            // ── 沙箱文件浏览（工作区 / 沙箱 rootfs / 手机存储）──────────────
+            //
+            // 六个方法都回普通 Map（{ok:true,...} / {ok:false,error:"中文原因"}），
+            // 不抛 PlatformException。目录遍历/读文件/递归删除可能很慢，全部落 io
+            // 线程；回包在主线程，且每条调用只回一次。
+            "sandboxFsList" -> sandboxFs(call, result) { args ->
+                SandboxFs.list(context, argString(args, "root"), argString(args, "path"))
+            }
+
+            "sandboxFsRead" -> sandboxFs(call, result) { args ->
+                SandboxFs.read(context, argString(args, "root"), argString(args, "path"))
+            }
+
+            "sandboxFsStat" -> sandboxFs(call, result) { args ->
+                SandboxFs.stat(context, argString(args, "root"), argString(args, "path"))
+            }
+
+            "sandboxFsMkdir" -> sandboxFs(call, result) { args ->
+                SandboxFs.mkdir(
+                    context,
+                    argString(args, "root"),
+                    argString(args, "parentPath"),
+                    argString(args, "name"),
+                )
+            }
+
+            "sandboxFsRename" -> sandboxFs(call, result) { args ->
+                SandboxFs.rename(
+                    context,
+                    argString(args, "root"),
+                    argString(args, "path"),
+                    argString(args, "newName"),
+                )
+            }
+
+            "sandboxFsDelete" -> sandboxFs(call, result) { args ->
+                SandboxFs.delete(context, argString(args, "root"), argString(args, "path"))
+            }
+
             // ── 所有文件访问权限（工作区真实路径访问的前提）───────────────
             //
             // 两条实现，按系统版本分：
@@ -1146,6 +1208,34 @@ class HostChannel(private val context: Context) : MethodChannel.MethodCallHandle
             "pickDirectory" -> pickDirectory(result)
 
             else -> result.notImplemented()
+        }
+    }
+
+    // ── 沙箱文件通道辅助 ─────────────────────────────────────────────────
+
+    private fun argString(args: Map<*, *>, key: String): String = args[key] as? String ?: ""
+
+    /**
+     * 沙箱文件通道统一执行器：参数转 Map、落 io 线程执行、主线程只回一次。
+     * 工作函数本身返回普通 Map；万一抛异常也包成 `{ok:false,error}`，不让通道
+     * 异常冒到 Dart 侧。
+     */
+    private fun sandboxFs(
+        call: MethodCall,
+        result: MethodChannel.Result,
+        work: (Map<*, *>) -> Map<String, Any>,
+    ) {
+        val args = call.arguments as? Map<*, *> ?: emptyMap<Any?, Any?>()
+        io.execute {
+            val reply = try {
+                work(args)
+            } catch (e: Throwable) {
+                linkedMapOf(
+                    "ok" to false,
+                    "error" to "操作失败：${e.message ?: e.javaClass.simpleName}",
+                )
+            }
+            main.post { result.success(reply) }
         }
     }
 

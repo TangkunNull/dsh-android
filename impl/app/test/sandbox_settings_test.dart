@@ -10,11 +10,16 @@
 ///   * 没有通道（桌面 / 测试）→「当前平台不适用」，没有按钮。
 library sandbox_settings_test;
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:dsh_native/plugin_manager.dart';
 import 'package:dsh_native/sandbox_client.dart';
+import 'package:dsh_native/sandbox_files_screen.dart';
+import 'package:dsh_native/sandbox_fs_client.dart';
+import 'package:dsh_native/settings_prefs.dart';
 import 'package:dsh_native/settings_screen.dart';
 
 void main() {
@@ -178,7 +183,11 @@ void main() {
   });
 
   testWidgets('没有宿主通道（桌面 / 测试）：显示「此平台不支持」且没有按钮', (tester) async {
-    // 不设 mock handler：桌面 / 测试里没有 ai.dsh/host。
+    // 没有宿主通道：所有方法都抛 MissingPluginException（真实桌面 / 测试
+    // 环境里通道缺失就是这样，而不是一个永不回包的 future）。
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      throw MissingPluginException();
+    });
     await pumpSettings(tester);
     await revealSandboxRow(tester);
 
@@ -244,4 +253,305 @@ void main() {
       throwsA(isA<PlatformException>().having((e) => e.message, 'message', '删除失败：被占用')),
     );
   });
+
+  // ── 设置 → 沙箱设置分区 ────────────────────────────────────────────────
+  //
+  // 与「通用设置 → Linux 沙箱」共用同一组状态（`_sandbox` / `_sandboxPoll`），
+  // 这里断言的是分区里的控件 key（`sandbox-config-*` / `sandbox-settings-*`）、
+  // 配置读写（`sandboxGetConfig` / `sandboxSetConfig`）与侧栏偏好落盘。
+
+  group('设置 → 沙箱设置分区', () {
+    Map<String, dynamic> defaultConfig() => <String, dynamic>{
+          'enabled': true,
+          'defaultCwd': 'root',
+          'aptMirror': 'aliyun',
+          'dns': 'default',
+          'timezone': 'Asia/Shanghai',
+        };
+
+    late Map<String, dynamic> configMap;
+    late bool setConfigOk;
+
+    void mockSectionHost() {
+      calls = <MethodCall>[];
+      configMap = defaultConfig();
+      setConfigOk = true;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        switch (call.method) {
+          case 'sandboxStatus':
+            return statusMap(ready: true, phase: 'ready', sizeBytes: realRootfsBytes);
+          case 'sandboxGetConfig':
+            return configMap;
+          case 'sandboxSetConfig':
+            final args = (call.arguments as Map).cast<String, dynamic>();
+            if (!setConfigOk) {
+              return <String, dynamic>{...args, 'ok': false, 'error': '写入失败'};
+            }
+            configMap = <String, dynamic>{...args, 'ok': true};
+            return configMap;
+          default:
+            return null;
+        }
+      });
+    }
+
+    Future<void> pumpSection(
+      WidgetTester tester, {
+      SettingsStore? store,
+      SandboxFsClient? fs,
+    }) async {
+      await tester.binding.setSurfaceSize(const Size(800, 1200));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(MaterialApp(
+        home: SettingsScreen(
+          registry: registry(),
+          initialSection: 'sandbox',
+          store: store ?? SettingsStore(persist: false),
+          sandboxFs: fs ?? const SandboxFsClient(),
+        ),
+      ));
+      await tester.pumpAndSettle();
+    }
+
+    List<MethodCall> setConfigCalls() =>
+        calls.where((c) => c.method == 'sandboxSetConfig').toList();
+
+    testWidgets('进入分区：状态卡 + 五个配置项 + 侧栏入口 + 打开沙箱文件都在', (tester) async {
+      mockSectionHost();
+      await pumpSection(tester);
+
+      expect(find.text('沙箱设置'), findsWidgets);
+      expect(find.byKey(const Key('sandbox-settings-status')), findsOneWidget);
+      expect(find.text('已启用 · 占用 269.9 MB'), findsOneWidget);
+      expect(calls.map((c) => c.method), contains('sandboxGetConfig'));
+
+      expect(find.byKey(const Key('sandbox-config-enabled')), findsOneWidget);
+      expect(
+        tester.widget<Switch>(find.byKey(const Key('sandbox-config-enabled'))).value,
+        isTrue,
+      );
+      for (final key in [
+        'sandbox-config-cwd',
+        'sandbox-config-mirror',
+        'sandbox-config-dns',
+        'sandbox-config-timezone',
+        'sandbox-config-sidebar',
+        'settings-open-sandbox-files',
+      ]) {
+        expect(find.byKey(Key(key)), findsOneWidget, reason: key);
+      }
+      expect(find.text('关闭后终端与 AI 命令回到系统 shell，已安装的 Debian 保留'), findsOneWidget);
+      expect(find.text('下次 apt 更新时生效'), findsOneWidget);
+      expect(find.text('「沙箱文件」在左侧栏的位置'), findsOneWidget);
+    });
+
+    testWidgets('关掉「启用 Linux 沙箱」→ sandboxSetConfig 收到 enabled:false', (tester) async {
+      mockSectionHost();
+      await pumpSection(tester);
+
+      await tester.tap(find.byKey(const Key('sandbox-config-enabled')));
+      await tester.pumpAndSettle();
+
+      final sent = setConfigCalls();
+      expect(sent, hasLength(1));
+      expect((sent.first.arguments as Map)['enabled'], isFalse);
+      expect(
+        tester.widget<Switch>(find.byKey(const Key('sandbox-config-enabled'))).value,
+        isFalse,
+      );
+    });
+
+    testWidgets('改「终端默认目录」→ sandboxSetConfig 收到 defaultCwd:workspace', (tester) async {
+      mockSectionHost();
+      await pumpSection(tester);
+
+      await tester.tap(find.byKey(const Key('sandbox-config-cwd')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('工作区').last);
+      await tester.pumpAndSettle();
+
+      final sent = setConfigCalls();
+      expect(sent, isNotEmpty);
+      expect((sent.last.arguments as Map)['defaultCwd'], 'workspace');
+    });
+
+    testWidgets('保存失败：回滚到旧值并提示「保存失败，请重试」', (tester) async {
+      mockSectionHost();
+      setConfigOk = false;
+      await pumpSection(tester);
+
+      await tester.tap(find.byKey(const Key('sandbox-config-enabled')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('保存失败，请重试'), findsOneWidget);
+      expect(
+        tester.widget<Switch>(find.byKey(const Key('sandbox-config-enabled'))).value,
+        isTrue,
+        reason: '写失败要回滚，不能让界面显示一个没存下来的值',
+      );
+    });
+
+    testWidgets('侧栏入口：切到「收进更多菜单」只写本地偏好，不调原生', (tester) async {
+      mockSectionHost();
+      final store = SettingsStore(persist: false);
+      await pumpSection(tester, store: store);
+
+      await tester.tap(find.byKey(const Key('sandbox-config-sidebar')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('收进「更多」菜单').last);
+      await tester.pumpAndSettle();
+
+      expect(store.boolOf(SettingsKeys.sidebarSandboxFilesInMore), isTrue);
+      expect(setConfigCalls(), isEmpty, reason: '侧栏入口是本地偏好，不是原生沙箱配置');
+    });
+
+    testWidgets('「打开沙箱文件」压栈打开沙箱文件页', (tester) async {
+      mockSectionHost();
+      await pumpSection(tester, fs: _EmptySectionFs());
+
+      await tester.tap(find.byKey(const Key('settings-open-sandbox-files')));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(SandboxFilesScreen), findsOneWidget);
+    });
+
+    testWidgets('没有宿主通道：只显示「此平台不支持」，不渲染开关也不抛异常', (tester) async {
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        throw MissingPluginException();
+      });
+      await pumpSection(tester);
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('此平台不支持'), findsOneWidget);
+      expect(find.byKey(const Key('sandbox-config-enabled')), findsNothing);
+      expect(find.byKey(const Key('sandbox-config-sidebar')), findsNothing);
+    });
+
+    testWidgets('状态还没读回时显示读取态，不闪「此平台不支持」', (tester) async {
+      final statusReply = Completer<Map<String, dynamic>>();
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        switch (call.method) {
+          case 'sandboxStatus':
+            return statusReply.future;
+          case 'sandboxGetConfig':
+            return defaultConfig();
+          default:
+            return null;
+        }
+      });
+      await tester.binding.setSurfaceSize(const Size(800, 1200));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(MaterialApp(
+        home: SettingsScreen(
+          registry: registry(),
+          initialSection: 'sandbox',
+          store: SettingsStore(persist: false),
+        ),
+      ));
+      await tester.pump();
+
+      expect(find.byKey(const Key('sandbox-settings-loading')), findsOneWidget);
+      expect(find.text('正在读取…'), findsOneWidget);
+      expect(find.byKey(const Key('sandbox-settings-unavailable')), findsNothing);
+      expect(find.text('此平台不支持'), findsNothing);
+
+      statusReply.complete(statusMap(
+        ready: true,
+        phase: 'ready',
+        sizeBytes: realRootfsBytes,
+      ));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('sandbox-settings-loading')), findsNothing);
+      expect(find.byKey(const Key('sandbox-settings-unavailable')), findsNothing);
+      expect(find.text('已启用 · 占用 269.9 MB'), findsOneWidget);
+    });
+
+    testWidgets('连续切两次：第一次延迟失败不回滚，最终原生与 UI 都是第二次的值', (tester) async {
+      mockSectionHost();
+      final firstSetReply = Completer<Map<String, dynamic>>();
+      final sentArgs = <Map<String, dynamic>>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        switch (call.method) {
+          case 'sandboxStatus':
+            return statusMap(ready: true, phase: 'ready', sizeBytes: realRootfsBytes);
+          case 'sandboxGetConfig':
+            return configMap;
+          case 'sandboxSetConfig':
+            final args = (call.arguments as Map).cast<String, dynamic>();
+            sentArgs.add(args);
+            if (sentArgs.length == 1) return firstSetReply.future;
+            configMap = <String, dynamic>{...args, 'ok': true};
+            return configMap;
+          default:
+            return null;
+        }
+      });
+      await pumpSection(tester);
+
+      // 第一次：关掉 enabled，原生回包先挂住。
+      await tester.tap(find.byKey(const Key('sandbox-config-enabled')));
+      await tester.pump();
+      expect(
+        tester.widget<Switch>(find.byKey(const Key('sandbox-config-enabled'))).value,
+        isFalse,
+      );
+      expect(sentArgs, hasLength(1));
+
+      // 第二次：立刻又打开（第一次还在路上，排进串行队列）。
+      await tester.tap(find.byKey(const Key('sandbox-config-enabled')));
+      await tester.pump();
+      expect(
+        tester.widget<Switch>(find.byKey(const Key('sandbox-config-enabled'))).value,
+        isTrue,
+      );
+      expect(sentArgs, hasLength(1), reason: '同一时刻只有一个在途 setConfig');
+
+      // 第一次迟到且失败：不能回滚掉第二次选择，也不该弹失败提示。
+      firstSetReply.complete(<String, dynamic>{'enabled': false, 'ok': false});
+      await tester.pumpAndSettle();
+
+      expect(sentArgs, hasLength(2));
+      expect(sentArgs.last['enabled'], isTrue);
+      expect(configMap['enabled'], isTrue);
+      expect(
+        tester.widget<Switch>(find.byKey(const Key('sandbox-config-enabled'))).value,
+        isTrue,
+      );
+      expect(find.text('保存失败，请重试'), findsNothing);
+    });
+
+    testWidgets('360×640 窄屏：配置项（含长选项文案）铺开不溢出', (tester) async {
+      mockSectionHost();
+      await tester.binding.setSurfaceSize(const Size(360, 640));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(MaterialApp(
+        home: SettingsScreen(
+          registry: registry(),
+          initialSection: 'sandbox',
+          store: SettingsStore(persist: false),
+        ),
+      ));
+      await tester.pumpAndSettle();
+
+      // 逐个滚到视口里，每滚一次都不允许有 RenderFlex overflow。
+      final list = find.byKey(const Key('settings-list'));
+      for (var i = 0; i < 4; i++) {
+        expect(tester.takeException(), isNull);
+        await tester.drag(list, const Offset(0, -300));
+        await tester.pumpAndSettle();
+      }
+      expect(tester.takeException(), isNull);
+    });
+  });
+}
+
+/// 空文件系统：只为「打开沙箱文件」那一步能打开页面。
+class _EmptySectionFs extends SandboxFsClient {
+  @override
+  Future<SandboxListing> list(SandboxRoot root, String path) async {
+    return SandboxListing(path: path, entries: const <SandboxFsEntry>[]);
+  }
 }

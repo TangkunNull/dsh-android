@@ -95,6 +95,16 @@ class SettingsKeys {
   /// 前缀。存路径而不是分组下标：下标会随会话更新漂移（来一条新会话，收起来的
   /// 那一组就变成别的组了）；也不存标题，两个目录都叫 `bar` 是常事。
   static const String sessionsCollapsedGroups = 'sessions.collapsedGroups';
+
+  /// 左侧栏「沙箱文件」入口是否收进「更多」菜单：`true` / `false`（默认 false，
+  /// 即直接显示在侧栏面板列表里，在「自动化任务」与「更多」之间）。
+  ///
+  /// 为什么用 `sidebar.` 前缀而不是 `settings.`：它不是某一条 `settings.item`
+  /// 的镜像（上游没有「沙箱文件」这个入口，这是本项目自己加的），而是侧栏布局
+  /// 偏好 —— 与 `sessions.manualOrder` 同一类「视图状态」。读取方是
+  /// `session_list.dart` 的 `_panelList` / `_showMoreMenu`，写入方是设置 →
+  /// 沙箱设置 → 「侧栏入口」。存字符串 `'true'`/`'false'`，走 [SettingsStore.putBool]。
+  static const String sidebarSandboxFilesInMore = 'sidebar.sandboxFilesInMore';
 }
 
 /// 键值 + JSON 文件的一层薄存储。

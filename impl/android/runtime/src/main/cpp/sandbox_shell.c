@@ -179,6 +179,37 @@ static void ensure_rootfs_dir(const char *root, const char *abs) {
   free(full);
 }
 
+/**
+ * 读 `sandbox_config.env`（`KEY=VALUE` 每行一条，无引号无空格）。
+ *
+ * 只认两个键：`ENABLED=0|1`、`DEFAULT_CWD=root|workspace`。文件不存在、
+ * 路径不合法、读失败或行无法识别，都保持默认值（启用、root）。
+ * 绝不因为配置读取失败而拒绝启动沙箱。
+ */
+static void read_sandbox_config(const char *path, int *enabled, int *cwd_workspace) {
+  if (path == NULL || path[0] != '/') return;
+  FILE *file = fopen(path, "r");
+  if (file == NULL) return;
+  char line[256];
+  while (fgets(line, sizeof line, file) != NULL) {
+    size_t len = strlen(line);
+    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' ||
+                       line[len - 1] == ' ' || line[len - 1] == '\t')) {
+      line[--len] = '\0';
+    }
+    if (strcmp(line, "ENABLED=0") == 0) {
+      *enabled = 0;
+    } else if (strcmp(line, "ENABLED=1") == 0) {
+      *enabled = 1;
+    } else if (strcmp(line, "DEFAULT_CWD=workspace") == 0) {
+      *cwd_workspace = 1;
+    } else if (strcmp(line, "DEFAULT_CWD=root") == 0) {
+      *cwd_workspace = 0;
+    }
+  }
+  fclose(file);
+}
+
 #define MAX_ARGS 64
 
 int main(int argc, char **argv) {
@@ -202,6 +233,18 @@ int main(int argc, char **argv) {
     execv(HOST_FALLBACK_SH, argv);
     die("无法执行回退 shell %s：%s", HOST_FALLBACK_SH, strerror(errno));
   }
+
+  /* ── 沙箱配置（filesDir/sandbox_config.env，极简 KEY=VALUE）──────────
+   * 文件不存在/读不到一律按默认：ENABLED=1、DEFAULT_CWD=root。
+   * ENABLED=0 与「未就绪」走同一条 /system/bin/sh 回退，argv 原样。 */
+  int sandbox_enabled = 1;
+  int default_cwd_workspace = 0;
+  read_sandbox_config(getenv("DSH_SANDBOX_CONFIG"), &sandbox_enabled, &default_cwd_workspace);
+  if (!sandbox_enabled) {
+    execv(HOST_FALLBACK_SH, argv);
+    die("无法执行回退 shell %s：%s", HOST_FALLBACK_SH, strerror(errno));
+  }
+
   if (libdir == NULL || *libdir == '\0' || !is_dir_readable(libdir)) {
     die("DSH_SANDBOX_LIBDIR 不可读（sandbox 已就绪但缺少 PRoot 依赖目录）");
   }
@@ -229,15 +272,21 @@ int main(int argc, char **argv) {
   ensure_rootfs_dir(root, "/root");
   if (has_workspace) ensure_rootfs_dir(root, workspace);
 
-  /* ── guest cwd：workspace / storage / sdcard 之下沿用它，否则 /root ── */
+  /* ── guest cwd：workspace / storage / sdcard 之下沿用它，否则默认目录 ── */
   const char *work = "/root";
+  int cwd_chosen = 0;
   char cwd[PATH_MAX];
   if (getcwd(cwd, sizeof cwd) != NULL && path_is_safe_abs(cwd)) {
     if (has_workspace && path_in_dir(cwd, workspace)) {
       work = cwd;
+      cwd_chosen = 1;
     } else if (path_in_dir(cwd, "/storage") || path_in_dir(cwd, "/sdcard")) {
       work = cwd;
+      cwd_chosen = 1;
     }
+  }
+  if (!cwd_chosen && default_cwd_workspace && has_workspace && is_dir_readable(workspace)) {
+    work = workspace;
   }
 
   /* ── 宿主侧 PRoot 需要的环境 ──────────────────────────────────────── */

@@ -59,6 +59,8 @@ import 'plugin_inventory.dart';
 import 'plugin_manager.dart';
 import 'renderer.dart';
 import 'sandbox_client.dart';
+import 'sandbox_files_screen.dart';
+import 'sandbox_fs_client.dart';
 import 'settings_perf.dart';
 import 'settings_prefs.dart';
 import 'slots.dart';
@@ -100,11 +102,17 @@ class SettingsSectionSpec {
 /// 里没有「手机助手」这个概念（上游是桌面端，没有无障碍权限这回事）。order 取 12
 /// 是刻意的 —— 紧跟在「模型」（10）之后、「内置插件」（15）之前：它改的是模型的
 /// 能力边界，和「模型」是一组，而「内置插件」讲的是插件本身的安装与开关。
+///
+/// `sandbox`（沙箱设置）同理是**我们自己的**分区：上游没有「手机里的 Linux 沙箱」
+/// 这回事（`SandboxManager` / `SandboxConfig` 都是本项目的原生层）。order 取 13
+/// 紧挨着 `phone`（12）、仍在「内置插件」（15）之前：两者都是「这台设备自己的
+/// 能力」（手机助手管无障碍 / 屏幕，沙箱管终端与 AI 命令跑在哪），是一组。
 const List<SettingsSectionSpec> kSettingsSections = <SettingsSectionSpec>[
   SettingsSectionSpec('account', '账号与余额', Icons.account_circle_outlined, -10),
   SettingsSectionSpec('general', '通用设置', Icons.tune, 0),
   SettingsSectionSpec('models', '模型', Icons.memory, 10),
   SettingsSectionSpec('phone', '手机助手', Icons.phone_android, 12),
+  SettingsSectionSpec('sandbox', '沙箱设置', Icons.folder_outlined, 13),
   SettingsSectionSpec('plugins', '内置插件', Icons.extension, 15),
   SettingsSectionSpec('agent-presets', 'Agent 预设', Icons.auto_awesome_outlined, 20),
 ];
@@ -280,6 +288,9 @@ class SettingsScreen extends StatefulWidget {
   /// 用户点的就是「登录」，再让他在设置里找一遍「账号与余额」是多余的一步。
   final String? initialSection;
 
+  /// 「沙箱设置 → 打开沙箱文件」压栈时用的数据源（测试注入假实现）。
+  final SandboxFsClient sandboxFs;
+
   const SettingsScreen({
     super.key,
     required this.registry,
@@ -296,6 +307,7 @@ class SettingsScreen extends StatefulWidget {
     this.accountTimings = AccountFlowTimings.production,
     this.onCreateSessionWithDraft,
     this.initialSection,
+    this.sandboxFs = const SandboxFsClient(),
   });
 
   @override
@@ -350,11 +362,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// 「Linux 沙箱」的状态。null = 还没读到 / 通道不可用（与 [_icu] 同构）。
   SandboxStatus? _sandbox;
 
+  /// [_loadSandbox] 是否已经跑完一次（无论成功、失败还是通道缺失）。
+  ///
+  /// 用来区分「还在读状态」与「读完了但平台不支持」：没有这个标记时，真机
+  /// 首帧 `_sandbox == null` 会先闪一下「此平台不支持」。
+  bool _sandboxLoaded = false;
+
   /// 安装/删除请求已发出、还没回包（挡住重复点击）。
   bool _sandboxRequesting = false;
 
   /// 沙箱安装中的轮询定时器（600ms，同 ICU）。
   Timer? _sandboxPoll;
+
+  /// 「沙箱设置」分区里的配置（`SandboxConfig`，落在原生 `sandbox_config.json`）。
+  ///
+  /// 进入分区时读一次（`_loadSandboxConfig`）；每次修改先改本地再 `setConfig`，
+  /// 失败回滚并提示。通道不可用时这份值不参与渲染（那一页只显示「此平台不支持」）。
+  SandboxConfig _sandboxConfig = const SandboxConfig.defaults();
+
+  /// 最近一次**原生已确认**的配置（成功写入或 `getConfig` 读回）。写失败时
+  /// 回滚到这个值，而不是盲猜「上一次的 UI 值」。
+  SandboxConfig _sandboxConfigCommitted = const SandboxConfig.defaults();
+
+  /// 用户修改代次：每次用户选择都自增。回包只有在代次仍是最新时才改 UI/toast；
+  /// `_loadSandboxConfig` 的初始读回也必须比对，不能盖掉期间用户改的新值。
+  int _sandboxConfigGen = 0;
+
+  /// 串行队列是否在跑（同一时刻只有一个 `setConfig` 在途）。
+  bool _sandboxConfigFlushing = false;
+
+  /// 等待发送的最新目标配置：连点多个选项时合并成最后一次选择。
+  SandboxConfig? _sandboxConfigQueued;
 
   /// 当前分区。默认打开「通用设置」—— 上游那里是设置面板的默认落点
   /// （order 表只给了顺序，没给默认选中项；账号分区虽然现在有「登录」这个
@@ -453,6 +491,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     unawaited(_loadIcu());
     // Linux 沙箱：同样开机读一次；通道不存在时那一行显示「当前平台不适用」。
     unawaited(_loadSandbox());
+    // 直接从「沙箱设置」分区打开（`initialSection: 'sandbox'`）时把配置也读上。
+    if (_activeId == 'sandbox') unawaited(_loadSandboxConfig());
   }
 
 
@@ -1095,7 +1135,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         key: Key('settings-tab-${item.id}'),
         borderRadius: BorderRadius.circular(DshTokens.radiusMd),
         hoverColor: t.interactiveHover,
-        onTap: () => setState(() => _activeId = item.id),
+        onTap: () => _selectSection(item.id),
         child: Container(
           height: 40,
           padding: const EdgeInsets.fromLTRB(12, 9, 16, 9),
@@ -1131,7 +1171,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       child: InkWell(
         key: Key('settings-tab-${item.id}'),
         borderRadius: BorderRadius.circular(DshTokens.radiusMd),
-        onTap: () => setState(() => _activeId = item.id),
+        onTap: () => _selectSection(item.id),
         child: Container(
           constraints: const BoxConstraints(minWidth: 108),
           height: 40,
@@ -1159,6 +1199,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  /// 切分区。切到「沙箱设置」时补读配置；离开「沙箱」相关分区时停掉进度轮询
+  /// （只有通用设置的 Linux 沙箱行与沙箱设置分区会显示进度，其它页看不见它）。
+  void _selectSection(String id) {
+    if (_activeId == id) return;
+    setState(() => _activeId = id);
+    if (id == 'sandbox') {
+      unawaited(_loadSandboxConfig());
+      if (_sandbox == null) {
+        unawaited(_loadSandbox());
+      } else if (_sandbox!.busy) {
+        _startSandboxPolling();
+      }
+    }
+    // 回到通用设置时，如果安装还在跑，把轮询接上（上面切走时停掉了）。
+    if (id == 'general' && (_sandbox?.busy ?? false)) _startSandboxPolling();
+    if (id != 'sandbox' && id != 'general') {
+      _sandboxPoll?.cancel();
+      _sandboxPoll = null;
+    }
+  }
+
   /// 当前分区的内容。**按需构建**：五个分区里有两个要拉后端（插件清单、
   /// 运行期诊断），切到别的分区时不该让它们在后台跑。
   List<Widget> _bodyFor(String id, DshTokens t) {
@@ -1166,6 +1227,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (id == 'general') return _generalBody(t);
     if (id == 'models') return _modelsBody(t);
     if (id == 'phone') return _phoneBody(t);
+    if (id == 'sandbox') return _sandboxSettingsBody(t);
     if (id == 'plugins') return _pluginsBody(t);
     if (id == 'agent-presets') return _presetsBody(t);
     final node = _pluginNode(id);
@@ -2200,10 +2262,320 @@ class _SettingsScreenState extends State<SettingsScreen> {
   //      不需要写「重启后生效」；
   //   2. 删除是破坏性的（已装 apt 包一起消失），要二次确认。
 
+  // ── 沙箱设置（独立分区，复用上面同一组状态与动作）──────────────────────────
+  //
+  // 为什么与「通用设置 → Linux 沙箱」共用 `_sandbox` / `_sandboxPoll` / 安装删除
+  // 方法而不是各存一份：两处显示的是**同一个**后台任务的真值，各轮询各的会
+  // 出现一处显示「正在下载 40%」另一处显示「未启用」。这里只换一套控件 key
+  // （`sandbox-settings-*`），行为完全一致。
+
+  Future<void> _loadSandboxConfig() async {
+    final gen = _sandboxConfigGen;
+    final config = await _sandboxClient.getConfig();
+    if (!mounted || gen != _sandboxConfigGen) return;
+    setState(() {
+      _sandboxConfig = config;
+      _sandboxConfigCommitted = config;
+    });
+  }
+
+  /// 保存配置：先改本地（界面立刻响应），按代次串行落盘（最后一次选择为准）。
+  ///
+  /// 竞态点：
+  ///   * 连点选项 → 旧请求回来失败时不能把新值回滚掉；这里只有代次仍是最新
+  ///     才处理回包（toast / 失败回滚），旧回包直接丢掉；
+  ///   * 并发落盘可能乱序 → 同一时刻只跑一个 `setConfig`，途中新选择记进
+  ///     [_sandboxConfigQueued]，上一个回包后立刻发最新值；
+  ///   * 失败回滚 → 回到 [_sandboxConfigCommitted]（原生已确认的真值）。
+  Future<void> _saveSandboxConfig(SandboxConfig next) async {
+    if (next == _sandboxConfig) return;
+    setState(() => _sandboxConfig = next);
+    _sandboxConfigGen++;
+    _sandboxConfigQueued = next;
+    if (_sandboxConfigFlushing) return;
+    _sandboxConfigFlushing = true;
+    try {
+      while (_sandboxConfigQueued != null) {
+        final target = _sandboxConfigQueued!;
+        _sandboxConfigQueued = null;
+        final gen = _sandboxConfigGen;
+        var ok = false;
+        try {
+          ok = await _sandboxClient.setConfig(target);
+        } catch (_) {
+          ok = false;
+        }
+        if (!mounted) return;
+        // 串行发送：这个回包对应的就是当前原生值（不论代次新旧）。
+        if (ok) _sandboxConfigCommitted = target;
+        if (gen != _sandboxConfigGen) continue;
+        if (!ok) {
+          final rollback = _sandboxConfigCommitted;
+          setState(() => _sandboxConfig = rollback);
+          _toast('保存失败，请重试');
+        } else {
+          _toast('已保存');
+        }
+      }
+    } finally {
+      _sandboxConfigFlushing = false;
+    }
+  }
+
+  /// 「侧栏入口」：不调原生，只写本地偏好（侧栏读同一份 [SettingsStore]）。
+  void _setSidebarSandboxFilesInMore(String value) {
+    setState(() {
+      _store.putBool(SettingsKeys.sidebarSandboxFilesInMore, value == 'more');
+    });
+  }
+
+  void _openSandboxFilesPage() {
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => SandboxFilesScreen(fs: widget.sandboxFs),
+    ));
+  }
+
+  /// 「沙箱设置」分区。
+  List<Widget> _sandboxSettingsBody(DshTokens t) {
+    final status = _sandbox;
+    // 还没读完状态：先给读取态，别在真机首帧闪「此平台不支持」。
+    // 刻意不用转圈动画：状态一直不回包时持续动画会让 pumpAndSettle 永远等下去。
+    if (status == null && !_sandboxLoaded) {
+      return [
+        Padding(
+          padding: const EdgeInsets.only(top: 18),
+          child: Text(
+            '正在读取…',
+            key: const Key('sandbox-settings-loading'),
+            style: TextStyle(fontSize: 13, color: t.labelTertiary),
+          ),
+        ),
+      ];
+    }
+    // 通道不可用（桌面 / 测试）时只给这一句，下面的开关不渲染 —— 没有原生层
+    // 的开关是假开关，点了只会失败。
+    if (status == null || !status.available) {
+      return [
+        Padding(
+          padding: const EdgeInsets.only(top: 18),
+          child: Text(
+            '此平台不支持',
+            key: const Key('sandbox-settings-unavailable'),
+            style: TextStyle(fontSize: 13, color: t.labelTertiary),
+          ),
+        ),
+      ];
+    }
+    final sidebarInMore =
+        _store.boolOf(SettingsKeys.sidebarSandboxFilesInMore);
+    final cfg = _sandboxConfig;
+    return [
+      _settingRow(
+        id: 'sandbox-status',
+        label: 'Linux 沙箱',
+        subtitle: '在手机里装一个迷你 Debian；终端与 AI 命令在 Linux 中运行（apt / git / Python）',
+        control: _sandboxSettingsControl(status),
+      ),
+      _settingRow(
+        id: 'sandbox-config-enabled',
+        label: '启用 Linux 沙箱',
+        subtitle: '关闭后终端与 AI 命令回到系统 shell，已安装的 Debian 保留',
+        control: Switch(
+          key: const Key('sandbox-config-enabled'),
+          value: cfg.enabled,
+          onChanged: (value) => unawaited(
+            _saveSandboxConfig(cfg.copyWith(enabled: value)),
+          ),
+        ),
+      ),
+      _settingRow(
+        id: 'sandbox-config-cwd',
+        label: '终端默认目录',
+        control: _select(
+          key: const Key('sandbox-config-cwd'),
+          value: cfg.defaultCwd,
+          options: const <SettingsOption>[
+            SettingsOption('root', '根目录（/root）'),
+            SettingsOption('workspace', '工作区'),
+          ],
+          onChanged: (value) => unawaited(
+            _saveSandboxConfig(cfg.copyWith(defaultCwd: value)),
+          ),
+        ),
+      ),
+      _settingRow(
+        id: 'sandbox-config-mirror',
+        label: 'APT 软件源',
+        subtitle: '下次 apt 更新时生效',
+        control: _select(
+          key: const Key('sandbox-config-mirror'),
+          value: cfg.aptMirror,
+          options: const <SettingsOption>[
+            SettingsOption('aliyun', '阿里云'),
+            SettingsOption('tuna', '清华大学'),
+            SettingsOption('official', 'Debian 官方'),
+          ],
+          onChanged: (value) => unawaited(
+            _saveSandboxConfig(cfg.copyWith(aptMirror: value)),
+          ),
+        ),
+      ),
+      _settingRow(
+        id: 'sandbox-config-dns',
+        label: 'DNS 服务器',
+        control: _select(
+          key: const Key('sandbox-config-dns'),
+          value: cfg.dns,
+          options: const <SettingsOption>[
+            SettingsOption('default', '默认（阿里 / 114 / Google）'),
+            SettingsOption('alidns', '阿里 223.5.5.5'),
+            SettingsOption('114', '114 DNS 114.114.114.114'),
+            SettingsOption('google', 'Google 8.8.8.8'),
+          ],
+          onChanged: (value) => unawaited(
+            _saveSandboxConfig(cfg.copyWith(dns: value)),
+          ),
+        ),
+      ),
+      _settingRow(
+        id: 'sandbox-config-timezone',
+        label: '时区',
+        control: _select(
+          key: const Key('sandbox-config-timezone'),
+          value: cfg.timezone,
+          options: const <SettingsOption>[
+            SettingsOption('Asia/Shanghai', '北京时间（Asia/Shanghai）'),
+            SettingsOption('UTC', 'UTC'),
+          ],
+          onChanged: (value) => unawaited(
+            _saveSandboxConfig(cfg.copyWith(timezone: value)),
+          ),
+        ),
+      ),
+      _settingRow(
+        id: 'sandbox-config-sidebar',
+        label: '侧栏入口',
+        subtitle: '「沙箱文件」在左侧栏的位置',
+        control: _select(
+          key: const Key('sandbox-config-sidebar'),
+          value: sidebarInMore ? 'more' : 'top',
+          options: const <SettingsOption>[
+            SettingsOption('top', '显示在侧栏'),
+            SettingsOption('more', '收进「更多」菜单'),
+          ],
+          onChanged: _setSidebarSandboxFilesInMore,
+        ),
+      ),
+      _settingRow(
+        id: 'open-sandbox-files',
+        label: '打开沙箱文件',
+        subtitle: '浏览工作区 / 沙箱系统 / 手机存储里的文件',
+        control: _Link(
+          '打开',
+          key: const Key('settings-open-sandbox-files'),
+          onTap: _openSandboxFilesPage,
+        ),
+        onTap: _openSandboxFilesPage,
+      ),
+    ];
+  }
+
+  /// 沙箱设置分区里的状态卡 + 按钮。逻辑与 [_sandboxControl] 一致，只换 key
+  /// （`sandbox-settings-*`）—— 两处同屏时 key 不能撞。
+  Widget _sandboxSettingsControl(SandboxStatus status) {
+    final t = DshTokens.of(context);
+    final style = TextStyle(fontSize: 12, height: 1.4, color: t.labelSecondary);
+    final Widget statusText;
+    final List<Widget> actions = <Widget>[];
+
+    if (status.ready || status.phase == 'ready') {
+      statusText = Text(
+        '已启用 · 占用 ${status.sizeLabel}',
+        key: const Key('sandbox-settings-status'),
+        textAlign: TextAlign.right,
+        style: style,
+      );
+      actions.add(_sandboxSettingsButton('sandbox-settings-remove', '删除', _sandboxRemove));
+    } else if (status.phase == 'downloading') {
+      statusText = Text(
+        status.progress > 0 ? '正在下载 ${status.progress}%' : '正在连接',
+        key: const Key('sandbox-settings-status'),
+        textAlign: TextAlign.right,
+        style: style,
+      );
+      actions.add(_sandboxSettingsButton('sandbox-settings-cancel', '取消', _sandboxCancel));
+    } else if (status.phase == 'extracting') {
+      statusText = Text(
+        '正在解压…',
+        key: const Key('sandbox-settings-status'),
+        textAlign: TextAlign.right,
+        style: style,
+      );
+      actions.add(_sandboxSettingsButton('sandbox-settings-cancel', '取消', _sandboxCancel));
+    } else if (status.phase == 'installing') {
+      statusText = Text(
+        '正在安装 git / Python…',
+        key: const Key('sandbox-settings-status'),
+        textAlign: TextAlign.right,
+        style: style,
+      );
+      actions.add(_sandboxSettingsButton('sandbox-settings-cancel', '取消', _sandboxCancel));
+    } else if (status.failed) {
+      statusText = Text(
+        status.error.isEmpty ? '安装失败' : status.error,
+        key: const Key('sandbox-settings-status'),
+        textAlign: TextAlign.right,
+        maxLines: 3,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontSize: 12, height: 1.4, color: t.stateError),
+      );
+      actions.add(_sandboxSettingsButton('sandbox-settings-retry', '重试', _sandboxInstall));
+      actions.add(_sandboxSettingsButton('sandbox-settings-remove', '删除', _sandboxRemove));
+    } else {
+      statusText = Text(
+        '未启用',
+        key: const Key('sandbox-settings-status'),
+        textAlign: TextAlign.right,
+        style: style,
+      );
+      actions.add(_sandboxSettingsButton('sandbox-settings-install', '下载安装（27 MB）', _sandboxInstall));
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.end,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        statusText,
+        ...actions,
+      ],
+    );
+  }
+
+  Widget _sandboxSettingsButton(String key, String label, VoidCallback onTap) {
+    return TextButton(
+      key: Key(key),
+      onPressed: _sandboxRequesting ? null : onTap,
+      style: TextButton.styleFrom(
+        minimumSize: const Size(0, 32),
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+      child: Text(label, style: const TextStyle(fontSize: 12)),
+    );
+  }
+
   Widget _sandboxRow(SettingsEntrySpec spec) {
     const hint = '在手机里装一个迷你 Debian；终端与 AI 命令在 Linux 中运行（apt / git / Python）。'
         '首次启动会自动下载，也可在这里重试或删除';
     final status = _sandbox;
+    if (status == null && !_sandboxLoaded) {
+      return _settingRow(
+        id: spec.id,
+        label: spec.title,
+        subtitle: hint,
+        disabledReason: '读取中',
+      );
+    }
     if (status == null || !status.available) {
       return _settingRow(
         id: spec.id,
@@ -2306,9 +2678,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _loadSandbox() async {
-    final status = await _sandboxClient.status();
+    SandboxStatus status;
+    try {
+      status = await _sandboxClient.status();
+    } catch (_) {
+      status = SandboxStatus.unavailable;
+    }
     if (!mounted) return;
-    setState(() => _sandbox = status);
+    setState(() {
+      _sandbox = status;
+      // 无论成功、失败还是通道缺失，都算「尝试过了」。
+      _sandboxLoaded = true;
+    });
     if (status.busy) _startSandboxPolling();
   }
 
@@ -3078,7 +3459,16 @@ class _SelectControl extends StatelessWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text(label, style: TextStyle(fontSize: 13, height: 18 / 13, color: t.labelPrimary)),
+            // 选项文案可能很长（「默认（阿里 / 114 / Google）」），窄屏里必须能
+            // 省略：不允许整行溢出（overflow 是渲染异常，发布版会画黄黑条）。
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 13, height: 18 / 13, color: t.labelPrimary),
+              ),
+            ),
             const SizedBox(width: 4),
             Icon(Icons.expand_more, size: 14, color: t.labelSecondary),
           ],

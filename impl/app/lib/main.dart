@@ -26,6 +26,7 @@ import 'onboarding_permissions.dart';
 import 'plugin_center.dart';
 import 'plugin_manager.dart';
 import 'right_sidebar.dart';
+import 'sandbox_files_screen.dart';
 import 'schedule_page.dart';
 import 'session.dart';
 import 'session_list.dart';
@@ -1079,7 +1080,11 @@ class _HomeShellState extends State<HomeShell> {
       ),
     )).then((_) {
       // 设置页里可能登录 / 退出了账号：回来后把侧栏左下角那一份刷新一下。
-      if (mounted) unawaited(_account?.load());
+      if (!mounted) return;
+      // 设置页与侧栏共用 `_store`：用户可能在「沙箱设置 → 侧栏入口」里改了
+      // 「沙箱文件」摆在哪 —— 回到主界面立刻重绘，让侧栏读到的偏好生效。
+      setState(() {});
+      unawaited(_account?.load());
     });
   }
 
@@ -1328,6 +1333,12 @@ class _HomeShellState extends State<HomeShell> {
           bridge: _bridge,
           // 主区域里的这一页不是一个路由：没有栈可退，返回箭头会把整个主界面
           // 弹掉。离开面板的方式是点侧栏的会话行或另一个面板。
+          showBack: false,
+        );
+      case SessionPanel.sandboxFiles:
+        return const SandboxFilesScreen(
+          key: ValueKey('main-panel-sandbox-files'),
+          // 同 schedules：主区域里没有栈可退。
           showBack: false,
         );
     }
