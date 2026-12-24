@@ -97,13 +97,14 @@ void main() {
 
   // ── 结构：分区与条目 ──────────────────────────────────────────────────
 
-  testWidgets('七个分区：id / 标题 / 顺序与上游 settings.section 一致（phone / sandbox 是本项目自有分区）', (tester) async {
+  testWidgets('八个分区：id / 标题 / 顺序与上游 settings.section 一致（phone / sandbox / kernel 是本项目自有分区）', (tester) async {
     expect(kSettingsSections.map((s) => s.id).toList(), <String>[
       'account',
       'general',
       'models',
       'phone',
       'sandbox',
+      'kernel',
       'plugins',
       'agent-presets',
     ]);
@@ -113,6 +114,7 @@ void main() {
       '模型',
       '手机助手',
       '沙箱设置',
+      'DSH 内核版本',
       '内置插件',
       'Agent 预设',
     ]);
@@ -145,8 +147,8 @@ void main() {
     expect(find.byKey(const Key('account-avatar')), findsNothing);
   });
 
-  testWidgets('通用设置的 11 个条目齐全，顺序就是上游 order', (tester) async {
-    expect(kGeneralEntries.length, 11);
+  testWidgets('通用设置的 12 个条目齐全，顺序就是上游 order', (tester) async {
+    expect(kGeneralEntries.length, 12);
     expect(kGeneralEntries.map((e) => e.id).toList(), <String>[
       'permission',
       'appearance',
@@ -156,9 +158,10 @@ void main() {
       'link-opening',
       'composer-enter',
       'performance-usage',
-      // 我们自己的条目（上游没有）：可选下载的完整 ICU 数据 + 轻量版 Linux 沙箱。
+      // 我们自己的条目（上游没有）：完整 ICU 数据、轻量版 Linux 沙箱、内核版本。
       'icu-data',
       'linux-sandbox',
+      'kernel-version',
       'current-version',
     ]);
     for (var i = 1; i < kGeneralEntries.length; i++) {
@@ -823,12 +826,12 @@ void main() {
     await pumpSettings(tester, SettingsScreen(registry: registry()));
     expect(find.textContaining('plugin-'), findsNothing);
     expect(find.byKey(const Key('settings-tabs')), findsOneWidget);
-    // 七个内置分区（含本项目自有的「手机助手」「沙箱设置」），不多不少。
+    // 八个内置分区（含本项目自有的「手机助手」「沙箱设置」「DSH 内核版本」），不多不少。
     final cells = find.descendant(
       of: find.byKey(const Key('settings-tabs')),
       matching: find.byType(InkWell),
     );
-    expect(tester.widgetList(cells).length, 7);
+    expect(tester.widgetList(cells).length, 8);
   });
 
   // ── Agent 预设 ────────────────────────────────────────────────────────

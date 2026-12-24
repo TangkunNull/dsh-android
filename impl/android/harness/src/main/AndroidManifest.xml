@@ -18,6 +18,9 @@
     -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
 
+    <!-- 内核更新器与 boot gate 试启的前台服务类型权限（API 34+ 强制）。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+
     <!--
       操作悬浮条（PhoneOverlay）。
 
@@ -123,6 +126,34 @@
         <service
             android:name=".phone.PhoneToolService"
             android:exported="false" />
+
+        <!--
+          设备端内核更新器：独立进程，进程内用 NodeRuntime.start 跑 updater.js（零 execve）。
+          exported=false，只有本 App 的 HostChannel 能发 ACTION_START / ACTION_CANCEL。
+        -->
+        <service
+            android:name=".kernel.KernelUpdaterService"
+            android:exported="false"
+            android:process=":kernel_updater"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="on-device kernel layer updater: downloads and verifies a new DSH kernel layer without any external binary" />
+        </service>
+
+        <!--
+          真机 boot gate：独立 :harness_boot 进程，因为 libnode 在进程内是单实例，
+          正式 :harness 运行时必须在另一个进程里试启暂存层。
+        -->
+        <service
+            android:name=".kernel.KernelBootCheckService"
+            android:exported="false"
+            android:process=":harness_boot"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="on-device boot verification for a staged DSH kernel layer" />
+        </service>
 
         <!--
           截图方式选「录屏授权」时的两个组件。

@@ -22,13 +22,18 @@ import { spawnSync } from 'node:child_process';
 import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import z from '@deepseek-ai/schemastery';
-import {
-  SandboxProvider,
-  SandboxUnavailableError,
-  SandboxUnsupportedPolicyError,
-  canonicalPath,
-  workspaceWritableRoots,
-} from '@deepseek-ai/dsh-sandbox';
+import * as sandbox from '@deepseek-ai/dsh-sandbox';
+
+const { SandboxProvider, SandboxUnavailableError, canonicalPath, workspaceWritableRoots } = sandbox;
+// dsh 0.3 removed SandboxUnsupportedPolicyError; keep the 0.2 error class when
+// present (tests assert instanceof against it) and fall back locally otherwise.
+const SandboxUnsupportedPolicyError = sandbox.SandboxUnsupportedPolicyError ?? class extends Error {
+  constructor(detail) {
+    super(detail);
+    this.name = 'SandboxUnsupportedPolicyError';
+    this.code = 'SANDBOX_UNSUPPORTED_POLICY';
+  }
+};
 
 /** runner 的固定文件名：它落在 nativeLibraryDir 下，必须叫 lib*.so 才会被解压落盘。 */
 const RUNNER_BASENAME = 'libdsh-sandbox-runner.so';

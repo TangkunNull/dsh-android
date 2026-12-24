@@ -66,15 +66,15 @@ class SettingsKeys {
   /// 里会看到一条他从来没改过的值，还会以为是自己设的。
   static const String onboardingPermissionsDone = 'onboarding.permissionsDone';
 
-  /// 首次启动界面（能力检测 + Linux 沙箱下载安装 + 解包清单）是否处理过：
+  /// 首次启动界面（Page1 运行时清单 + Page2 Linux 沙箱安装）是否处理过：
   /// `true` / `false`。
   ///
   /// 与 [onboardingPermissionsDone] 同一个 `onboarding.` 前缀：它同样是「这台
   /// 设备上的一次性流程走过没有」，不是用户可改的设置项。
   ///
   /// 谁写它（都在 `boot_screen.dart`）：
-  ///   * 首次启动清单全部完成（启动就绪，且沙箱已就绪或平台不支持）自动写；
-  ///   * 沙箱安装失败时用户点「稍后再说」也会写（进入主界面，之后可在
+  ///   * 首次启动 Page1 完成且无需/无法进入 Page2 时自动写；
+  ///   * Page2 安装完成或用户点「稍后再说」时也会写（进入主界面，之后可在
   ///     设置 → 通用设置 → Linux 沙箱 里重试或删除）。
   ///
   /// 写过之后不再显示首次启动清单，也不再自动下载 —— 用户删掉沙箱就保持

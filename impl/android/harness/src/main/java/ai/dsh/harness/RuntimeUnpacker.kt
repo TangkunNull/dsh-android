@@ -2,7 +2,6 @@ package ai.dsh.harness
 
 import android.content.Context
 import android.util.Log
-import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -73,6 +72,81 @@ object RuntimeUnpacker {
     data class Result(val root: File, val buildId: String, val unpacked: Boolean, val files: Int)
 
     /**
+     * `runtime.zip` 的来源抽象。生产实现读 assets；单元测试用同一份逻辑喂本地 zip，
+     * 从而覆盖「buildId 变化 → 整树重解 → 用户数据迁移」的真实 [ensure] 流程。
+     */
+    internal interface ZipSource {
+        val cacheDir: File
+        fun readManifest(): String
+        fun copyTo(dest: File): Long
+    }
+
+    private class AndroidZipSource(private val context: Context) : ZipSource {
+        override val cacheDir: File get() = context.cacheDir
+
+        override fun readManifest(): String {
+            context.assets.open(ASSET_NAME).use { raw ->
+                ZipInputStream(BufferedInputStream(raw, BUFFER_BYTES)).use { zip ->
+                    while (true) {
+                        val entry = zip.nextEntry ?: break
+                        if (entry.name == MANIFEST_NAME) {
+                            return zip.readBytes().toString(Charsets.UTF_8)
+                        }
+                        zip.closeEntry()
+                    }
+                }
+            }
+            throw IOException("$ASSET_NAME is missing $MANIFEST_NAME (rebuild it with impl/tools/pack-runtime.mjs)")
+        }
+
+        override fun copyTo(dest: File): Long {
+            // createInputStream() 而不是裸 new FileInputStream(fd.fileDescriptor)：
+            // AssetFileDescriptor 的文档要求先定位到 getStartOffset() 再读，部分
+            // 设备上 dup 出来的 fd 位置不在 asset 数据起点（停在 APK 开头之类），
+            // 那样按显式长度拷出来的会是 APK 的前 N 字节 —— 字节数全对、内容全错，
+            // ZipFile 报 "error in opening zip file"（实测）。createInputStream
+            // 把 startOffset 处理掉了，是唯一不用自己想偏移的写法。
+            return context.assets.openFd(ASSET_NAME).use { fd ->
+                val length = fd.length
+                if (length <= 0) {
+                    throw IOException("asset fd length is $length (offset=${fd.startOffset}) —— 拒绝拷贝")
+                }
+                var copied = 0L
+                fd.createInputStream().use { input ->
+                    FileOutputStream(dest).use { out ->
+                        val buffer = ByteArray(COPY_BUFFER_BYTES)
+                        while (copied < length) {
+                            val want = minOf(buffer.size.toLong(), length - copied).toInt()
+                            val n = input.read(buffer, 0, want)
+                            if (n < 0) {
+                                throw IOException(
+                                    "asset stream ended early: copied=$copied expected=$length " +
+                                        "(offset=${fd.startOffset})"
+                                )
+                            }
+                            out.write(buffer, 0, n)
+                            copied += n
+                        }
+                    }
+                }
+                if (copied != length) throw IOException("asset copy incomplete: $copied/$length")
+                length
+            }
+        }
+    }
+
+    /** DSH_HOME 相对 runtime 的名字，与 HarnessService.DSH_HOME_NAME 一致。 */
+    private const val DSH_HOME_NAME = "dsh-home"
+
+    /**
+     * `dsh-home/profiles/android/` 下的三个配置文件由 HarnessService.stageProfile
+     * 每次启动从新 runtime 覆盖，属于配置而非用户数据，迁移时必须排除，
+     * 否则旧版本的 cordis.patch.yml 会盖掉新内核的插件装配表。
+     */
+    private val MANAGED_PROFILE_FILES = setOf("cordis.yml", "cordis.patch.yml", "package.json")
+    private const val MANAGED_PROFILE_DIR = "profiles/android"
+
+    /**
      * 保证 [dir] 下是一份与当前 assets 一致的运行时。
      *
      * 判定顺序：先读 zip 里的 `runtime.json` 拿 buildId（只读这一条 entry，不落盘），
@@ -91,20 +165,43 @@ object RuntimeUnpacker {
      * 「UI 说不用解包、实际却解了」这种两套标准。
      */
     fun needsUnpack(context: Context, dir: File): Boolean = try {
-        !reusable(dir, readManifest(context).buildId)
+        !reusable(dir, readManifest(AndroidZipSource(context)).buildId)
     } catch (e: Exception) {
         // 读不到 zip 清单就当需要解包：多显示一次清单是无害的，反过来会白屏。
         Log.w(TAG, "cannot decide needsUnpack, assuming true", e)
         true
     }
 
+    /**
+     * 生产入口：经 [ai.dsh.harness.kernel.KernelLayerManager.prepareFromAsset]
+     * 在 `layers/<buildId>` 落不可变层并原子写 `current.json`，旧的 `dir` 参数只用于
+     * 兼容旧调用方（返回激活层目录）。[ensureFromZip] 原样保留给单测与迁移逻辑复用。
+     */
     fun ensure(
         context: Context,
         dir: File,
         onProgress: (done: Int, total: Int) -> Unit,
         onNote: (String) -> Unit = {},
     ): Result {
-        val manifest = readManifest(context)
+        val before = ai.dsh.harness.kernel.LayerInfo.read(
+            ai.dsh.harness.kernel.KernelLayerManager.Paths(context.filesDir).current
+        )?.active
+        val active = ai.dsh.harness.kernel.KernelLayerManager.prepareFromAsset(
+            context.filesDir, AndroidZipSource(context), onProgress, onNote,
+        )
+        val buildId = ai.dsh.harness.kernel.KernelLayerManager.assertLayout(active)
+        val files = FILES_RE.find(File(active, MANIFEST_NAME).readText())?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        return Result(active, buildId, before != buildId, files)
+    }
+
+    /** [ensure] 的可注入实现，供单元测试直接喂本地 zip 验证整条解压/迁移链路。 */
+    internal fun ensureFromZip(
+        source: ZipSource,
+        dir: File,
+        onProgress: (done: Int, total: Int) -> Unit,
+        onNote: (String) -> Unit = {},
+    ): Result {
+        val manifest = readManifest(source)
 
         if (reusable(dir, manifest.buildId)) {
             return Result(dir, manifest.buildId, false, manifest.files)
@@ -126,8 +223,12 @@ object RuntimeUnpacker {
         }
 
         val files = try {
-            val written = extract(context, tmp, manifest.files, onProgress, onNote)
+            val written = extract(source, tmp, manifest.files, onProgress, onNote)
             assertLayout(tmp)
+            // 必须在删旧树前迁移：DSH_HOME 在 runtime/ 内，整树重解会抹掉
+            // .credentials.yaml 与用户会话；三个由 HarnessService 每次启动覆盖的
+            // profile 配置文件不迁，避免旧配置盖掉新内核的装配表。
+            migrateUserHome(dir, tmp, onNote)
             written
         } catch (e: Throwable) {
             // Throwable 而不是 Exception：OOM / StackOverflowError 同样要留下现场，
@@ -150,6 +251,44 @@ object RuntimeUnpacker {
     }
 
     /**
+     * 把旧 `dir/dsh-home` 的用户数据复制到 `tmp/dsh-home`。
+     *
+     * 只增不覆：新 zip 若带了同名文件，以新运行时为准。`profiles/android/` 下
+     * 由 HarnessService 每次启动覆盖的三个配置文件整条跳过。任何读写失败都向上抛，
+     * 由 [ensureFromZip] 清理 staging 并保留旧树。
+     */
+    internal fun migrateUserHome(oldDir: File, newDir: File, onNote: (String) -> Unit = {}): Int {
+        val oldHome = File(oldDir, DSH_HOME_NAME)
+        if (!oldHome.isDirectory) return 0
+        val newHome = File(newDir, DSH_HOME_NAME)
+        var copied = 0
+        for (src in oldHome.walkTopDown()) {
+            val rel = src.relativeTo(oldHome).invariantSeparatorsPath
+            if (rel == MANAGED_PROFILE_DIR || MANAGED_PROFILE_FILES.any {
+                    rel == "$MANAGED_PROFILE_DIR/$it"
+                }
+            ) {
+                continue
+            }
+            val dest = File(newHome, rel)
+            if (src.isDirectory) {
+                if (!dest.exists() && !dest.mkdirs()) {
+                    throw IOException("cannot create migrated dir ${dest.absolutePath}")
+                }
+                restrict(dest, executable = true)
+            } else if (src.isFile && !dest.exists()) {
+                dest.parentFile?.mkdirs()
+                src.copyTo(dest, overwrite = false)
+                copied++
+            }
+        }
+        if (copied > 0) {
+            onNote("[runtime] migrated $copied user files from $DSH_HOME_NAME")
+        }
+        return copied
+    }
+
+    /**
      * 快路径判定：`runtime.json` 的 buildId 相同，且入口与 node_modules 都在。
      *
      * 只看 buildId 不够 —— 用户手动清过目录、或磁盘写满只写了一半，都会留下
@@ -166,11 +305,7 @@ object RuntimeUnpacker {
 
     /** 读 `dir/runtime.json` 的 buildId；文件缺失或损坏一律返回 null（当没解过）。 */
     private fun readBuildId(manifest: File): String? = try {
-        if (!manifest.isFile) {
-            null
-        } else {
-            JSONObject(manifest.readText()).optString("buildId").takeIf { it.isNotEmpty() }
-        }
+        if (!manifest.isFile) null else BUILD_ID_RE.find(manifest.readText())?.groupValues?.get(1)
     } catch (e: Exception) {
         null
     }
@@ -183,34 +318,19 @@ object RuntimeUnpacker {
      * 清单在包的末尾，这一趟必须把前面所有 entry 都 inflate 掉（读出来丢掉），
      * 实测在百毫秒量级 —— 比每次启动都解 147 MB 便宜得多。
      */
-    private fun readManifest(context: Context): Manifest {
-        context.assets.open(ASSET_NAME).use { raw ->
-            ZipInputStream(BufferedInputStream(raw, BUFFER_BYTES)).use { zip ->
-                while (true) {
-                    val entry = zip.nextEntry ?: break
-                    if (entry.name == MANIFEST_NAME) {
-                        return parseManifest(zip.readBytes().toString(Charsets.UTF_8))
-                    }
-                    zip.closeEntry()
-                }
-            }
-        }
-        throw IOException("$ASSET_NAME is missing $MANIFEST_NAME (rebuild it with impl/tools/pack-runtime.mjs)")
-    }
+    private fun readManifest(source: ZipSource): Manifest = parseManifest(source.readManifest())
 
     private fun parseManifest(text: String): Manifest {
-        val json = try {
-            JSONObject(text)
-        } catch (e: Exception) {
-            throw IOException("$MANIFEST_NAME is not valid JSON: ${e.message}")
-        }
-        val schema = json.optInt("schema", 0)
+        // runtime.json 由 pack-runtime.mjs 生成，是扁平 JSON；正则解析让快路径与
+        // 单元测试完全不依赖 android.jar 的 org.json stub。
+        val schema = SCHEMA_RE.find(text)?.groupValues?.get(1)?.toIntOrNull() ?: 0
         if (schema != 1) {
             throw IOException("$MANIFEST_NAME: unsupported schema=$schema (this build understands 1)")
         }
-        val buildId = json.optString("buildId").takeIf { it.isNotEmpty() }
+        val buildId = BUILD_ID_RE.find(text)?.groupValues?.get(1)
             ?: throw IOException("$MANIFEST_NAME has no buildId")
-        return Manifest(buildId, json.optInt("files", 0))
+        val files = FILES_RE.find(text)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        return Manifest(buildId, files)
     }
 
     /**
@@ -227,46 +347,15 @@ object RuntimeUnpacker {
      *   3. 写出条目数与 manifest.files 核对 —— 不符即报错并带出精确计数。
      */
     private fun extract(
-        context: Context,
+        source: ZipSource,
         root: File,
         total: Int,
         onProgress: (Int, Int) -> Unit,
         onNote: (String) -> Unit,
     ): Int {
-        val zipCopy = File(context.cacheDir, "$ASSET_NAME.unpack")
+        val zipCopy = File(source.cacheDir, "$ASSET_NAME.unpack")
         try {
-            // createInputStream() 而不是裸 new FileInputStream(fd.fileDescriptor)：
-            // AssetFileDescriptor 的文档要求先定位到 getStartOffset() 再读，部分
-            // 设备上 dup 出来的 fd 位置不在 asset 数据起点（停在 APK 开头之类），
-            // 那样按显式长度拷出来的会是 APK 的前 N 字节 —— 字节数全对、内容全错，
-            // ZipFile 报 "error in opening zip file"（实测）。createInputStream
-            // 把 startOffset 处理掉了，是唯一不用自己想偏移的写法。
-            val expected = context.assets.openFd(ASSET_NAME).use { fd ->
-                val length = fd.length
-                if (length <= 0) {
-                    throw IOException("asset fd length is $length (offset=${fd.startOffset}) —— 拒绝拷贝")
-                }
-                var copied = 0L
-                fd.createInputStream().use { input ->
-                    FileOutputStream(zipCopy).use { out ->
-                        val buffer = ByteArray(COPY_BUFFER_BYTES)
-                        while (copied < length) {
-                            val want = minOf(buffer.size.toLong(), length - copied).toInt()
-                            val n = input.read(buffer, 0, want)
-                            if (n < 0) {
-                                throw IOException(
-                                    "asset stream ended early: copied=$copied expected=$length " +
-                                        "(offset=${fd.startOffset})"
-                                )
-                            }
-                            out.write(buffer, 0, n)
-                            copied += n
-                        }
-                    }
-                }
-                if (copied != length) throw IOException("asset copy incomplete: $copied/$length")
-                length
-            }
+            val expected = source.copyTo(zipCopy)
 
             var done = 0
             try {
@@ -498,4 +587,8 @@ object RuntimeUnpacker {
     private const val COPY_BUFFER_BYTES = 1024 * 1024
 
     private val DRIVE_PREFIX = Regex("^[A-Za-z]:")
+
+    private val SCHEMA_RE = Regex("\"schema\"\\s*:\\s*(\\d+)")
+    private val BUILD_ID_RE = Regex("\"buildId\"\\s*:\\s*\"([^\"]+)\"")
+    private val FILES_RE = Regex("\"files\"\\s*:\\s*(\\d+)")
 }

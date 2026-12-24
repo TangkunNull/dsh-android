@@ -15,7 +15,7 @@
 /// ```
 ///
 /// 左栏五个分区的 id / 标题 / order 与上游一一对应（见 [kSettingsSections]）；
-/// 「通用设置」下的 11 个条目同理（见 [kGeneralEntries]），顺序就是 order。
+/// 「通用设置」下的 12 个条目同理（见 [kGeneralEntries]），顺序就是 order。
 ///
 /// 每个条目右侧给的是**真实状态**，不是占位：
 ///
@@ -51,6 +51,8 @@ import 'harness_client.dart';
 import 'host_boot.dart';
 import 'icu_data_client.dart';
 import 'ir.dart';
+import 'kernel_client.dart';
+import 'kernel_version_screen.dart';
 import 'model_providers.dart';
 import 'onboarding_permissions.dart';
 import 'permission_presets.dart';
@@ -60,6 +62,7 @@ import 'plugin_manager.dart';
 import 'renderer.dart';
 import 'sandbox_client.dart';
 import 'sandbox_files_screen.dart';
+import 'sandbox_install_screen.dart';
 import 'sandbox_fs_client.dart';
 import 'settings_perf.dart';
 import 'settings_prefs.dart';
@@ -113,6 +116,7 @@ const List<SettingsSectionSpec> kSettingsSections = <SettingsSectionSpec>[
   SettingsSectionSpec('models', '模型', Icons.memory, 10),
   SettingsSectionSpec('phone', '手机助手', Icons.phone_android, 12),
   SettingsSectionSpec('sandbox', '沙箱设置', Icons.folder_outlined, 13),
+  SettingsSectionSpec('kernel', 'DSH 内核版本', Icons.system_update_alt_outlined, 14),
   SettingsSectionSpec('plugins', '内置插件', Icons.extension, 15),
   SettingsSectionSpec('agent-presets', 'Agent 预设', Icons.auto_awesome_outlined, 20),
 ];
@@ -126,7 +130,7 @@ class SettingsEntrySpec {
   const SettingsEntrySpec(this.order, this.id, this.title);
 }
 
-/// 「通用设置」的 11 个条目，按 order 升序。
+/// 「通用设置」的 12 个条目，按 order 升序。
 ///
 /// 曾经还有 `shortcuts`（order 16）与 `session-log-upload`（order 90）两行：
 /// 都是桌面客户端才有的能力，手机上永远点不动。禁用行留着是为了「让用户知道
@@ -150,6 +154,7 @@ const List<SettingsEntrySpec> kGeneralEntries = <SettingsEntrySpec>[
   SettingsEntrySpec(30, 'performance-usage', '性能与用量'),
   SettingsEntrySpec(31, 'icu-data', '完整国际化数据'),
   SettingsEntrySpec(32, 'linux-sandbox', 'Linux 沙箱'),
+  SettingsEntrySpec(33, 'kernel-version', 'DSH 内核版本'),
   SettingsEntrySpec(100, 'current-version', '当前版本'),
 ];
 
@@ -291,6 +296,9 @@ class SettingsScreen extends StatefulWidget {
   /// 「沙箱设置 → 打开沙箱文件」压栈时用的数据源（测试注入假实现）。
   final SandboxFsClient sandboxFs;
 
+  /// 「DSH 内核版本」页的通道实现（测试注入假实现）。
+  final KernelClient? kernelClient;
+
   const SettingsScreen({
     super.key,
     required this.registry,
@@ -308,6 +316,7 @@ class SettingsScreen extends StatefulWidget {
     this.onCreateSessionWithDraft,
     this.initialSection,
     this.sandboxFs = const SandboxFsClient(),
+    this.kernelClient,
   });
 
   @override
@@ -1228,6 +1237,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (id == 'models') return _modelsBody(t);
     if (id == 'phone') return _phoneBody(t);
     if (id == 'sandbox') return _sandboxSettingsBody(t);
+    if (id == 'kernel') {
+      return [
+        Padding(
+          key: const Key('settings-kernel-section'),
+          padding: const EdgeInsets.only(top: 4),
+          child: KernelVersionPanel(client: widget.kernelClient),
+        ),
+      ];
+    }
     if (id == 'plugins') return _pluginsBody(t);
     if (id == 'agent-presets') return _presetsBody(t);
     final node = _pluginNode(id);
@@ -1950,6 +1968,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
         return _icuRow(spec);
       case 'linux-sandbox':
         return _sandboxRow(spec);
+      case 'kernel-version':
+        return _settingRow(
+          id: spec.id,
+          label: spec.title,
+          subtitle: '选镜像、更新、回退、替换或离线导入 DSH 内核层包',
+          control: const Icon(Icons.chevron_right),
+          onTap: _openKernelVersion,
+        );
       case 'current-version':
         return _settingRow(
           id: spec.id,
@@ -1967,6 +1993,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
       label: spec.title,
       subtitle: '这个条目还没有接入',
       disabledReason: '未接入',
+    );
+  }
+
+  /// 「通用设置 → DSH 内核版本」push 整页；分区里则直接嵌 [KernelVersionPanel]，
+  /// 两处共用同一个 client 与同一份状态。
+  void _openKernelVersion() {
+    Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => KernelVersionScreen(client: widget.kernelClient),
+      ),
     );
   }
 
@@ -2050,7 +2086,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// * `installed && !valid` —— 装了但校验不过（清理软件截断、手改过文件名），
   ///   运行时**不会**用它，所以显示「数据无效」+ 原因 + 「重新下载」。
   Widget _icuRow(SettingsEntrySpec spec) {
-    const hint = '安装后日期、数字、排序在更多语言下更准确；需要重启运行时生效';
+    const hint = '安装后日期、数字、排序在更多语言下更准确；需要重启运行时生效；首次启动会自动下载';
     final status = _icu;
     if (status == null || !status.available) {
       return _settingRow(
@@ -2468,6 +2504,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
     ];
   }
 
+  /// 沙箱是否处于失败态。`phase == 'failed'` 之外，原生侧校验失败（如
+  /// `startInstall` 参数不合法）会保留 `ready_base`/`ready` 相位、只把中文原因写进
+  /// `error`，所以 error 非空且不在忙时也必须按失败显示，不能让「基础环境已就绪」
+  /// 盖住错误。
+  bool _sandboxHasFailure(SandboxStatus status) =>
+      status.failed || (status.error.isNotEmpty && !status.busy);
+
   /// 沙箱设置分区里的状态卡 + 按钮。逻辑与 [_sandboxControl] 一致，只换 key
   /// （`sandbox-settings-*`）—— 两处同屏时 key 不能撞。
   Widget _sandboxSettingsControl(SandboxStatus status) {
@@ -2476,7 +2519,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final Widget statusText;
     final List<Widget> actions = <Widget>[];
 
-    if (status.ready || status.phase == 'ready') {
+    // 失败态优先于 ready / readyBase / prepared：展示真实错误并保留重试入口。
+    if (_sandboxHasFailure(status)) {
+      statusText = Text(
+        status.error.isEmpty ? '安装失败' : status.error,
+        key: const Key('sandbox-settings-status'),
+        textAlign: TextAlign.right,
+        maxLines: 3,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontSize: 12, height: 1.4, color: t.stateError),
+      );
+      actions.add(_sandboxSettingsButton('sandbox-settings-retry', '重试', _sandboxInstall));
+      actions.add(_sandboxSettingsButton('sandbox-settings-remove', '删除', _sandboxRemove));
+    } else if (status.ready || status.phase == 'ready') {
       statusText = Text(
         '已启用 · 占用 ${status.sizeLabel}',
         key: const Key('sandbox-settings-status'),
@@ -2502,22 +2557,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
       actions.add(_sandboxSettingsButton('sandbox-settings-cancel', '取消', _sandboxCancel));
     } else if (status.phase == 'installing') {
       statusText = Text(
-        '正在安装 git / Python…',
+        '正在安装软件…',
         key: const Key('sandbox-settings-status'),
         textAlign: TextAlign.right,
         style: style,
       );
       actions.add(_sandboxSettingsButton('sandbox-settings-cancel', '取消', _sandboxCancel));
-    } else if (status.failed) {
+    } else if (status.phase == 'preparing') {
       statusText = Text(
-        status.error.isEmpty ? '安装失败' : status.error,
+        '正在更新软件源…',
         key: const Key('sandbox-settings-status'),
         textAlign: TextAlign.right,
-        maxLines: 3,
-        overflow: TextOverflow.ellipsis,
-        style: TextStyle(fontSize: 12, height: 1.4, color: t.stateError),
+        style: style,
       );
-      actions.add(_sandboxSettingsButton('sandbox-settings-retry', '重试', _sandboxInstall));
+      actions.add(_sandboxSettingsButton('sandbox-settings-cancel', '取消', _sandboxCancel));
+    } else if (status.readyBase || status.prepared) {
+      statusText = Text(
+        '基础环境已就绪',
+        key: const Key('sandbox-settings-status'),
+        textAlign: TextAlign.right,
+        style: style,
+      );
+      actions.add(_sandboxSettingsButton('sandbox-settings-install', '安装', _openSandboxInstallPage));
       actions.add(_sandboxSettingsButton('sandbox-settings-remove', '删除', _sandboxRemove));
     } else {
       statusText = Text(
@@ -2596,7 +2657,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final Widget statusText;
     final List<Widget> actions = <Widget>[];
 
-    if (status.ready || status.phase == 'ready') {
+    // 失败态优先于 ready / readyBase / prepared：展示真实错误并保留重试入口。
+    if (_sandboxHasFailure(status)) {
+      statusText = Text(
+        status.error.isEmpty ? '安装失败' : status.error,
+        key: const Key('settings-sandbox-status'),
+        textAlign: TextAlign.right,
+        maxLines: 3,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontSize: 12, height: 1.4, color: t.stateError),
+      );
+      actions.add(_sandboxButton('settings-sandbox-install', '重试', _sandboxInstall));
+      actions.add(_sandboxButton('settings-sandbox-remove', '删除', _sandboxRemove));
+    } else if (status.ready || status.phase == 'ready') {
       statusText = Text(
         '已启用 · 占用 ${status.sizeLabel}',
         key: const Key('settings-sandbox-status'),
@@ -2622,22 +2695,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
       actions.add(_sandboxButton('settings-sandbox-cancel', '取消', _sandboxCancel));
     } else if (status.phase == 'installing') {
       statusText = Text(
-        '正在安装 git / Python…',
+        '正在安装软件…',
         key: const Key('settings-sandbox-status'),
         textAlign: TextAlign.right,
         style: style,
       );
       actions.add(_sandboxButton('settings-sandbox-cancel', '取消', _sandboxCancel));
-    } else if (status.failed) {
+    } else if (status.phase == 'preparing') {
       statusText = Text(
-        status.error.isEmpty ? '安装失败' : status.error,
+        '正在更新软件源…',
         key: const Key('settings-sandbox-status'),
         textAlign: TextAlign.right,
-        maxLines: 3,
-        overflow: TextOverflow.ellipsis,
-        style: TextStyle(fontSize: 12, height: 1.4, color: t.stateError),
+        style: style,
       );
-      actions.add(_sandboxButton('settings-sandbox-install', '重试', _sandboxInstall));
+      actions.add(_sandboxButton('settings-sandbox-cancel', '取消', _sandboxCancel));
+    } else if (status.readyBase || status.prepared) {
+      statusText = Text(
+        '基础环境已就绪',
+        key: const Key('settings-sandbox-status'),
+        textAlign: TextAlign.right,
+        style: style,
+      );
+      actions.add(_sandboxButton('settings-sandbox-install', '安装', _openSandboxInstallPage));
       actions.add(_sandboxButton('settings-sandbox-remove', '删除', _sandboxRemove));
     } else {
       statusText = Text(
@@ -2670,6 +2749,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
       child: Text(label, style: const TextStyle(fontSize: 12)),
     );
+  }
+
+  /// 「安装」/「基础环境已就绪」→ 打开 Linux 沙箱安装页选版本并逐项安装；
+  /// 返回后重读状态（可能已 ready / 取消回 ready_base / 失败）。
+  Future<void> _openSandboxInstallPage() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) =>
+            const SandboxInstallScreen(sandboxClient: _sandboxClient),
+      ),
+    );
+    if (!mounted) return;
+    unawaited(_loadSandbox());
   }
 
   Future<void> _loadSandbox() async {

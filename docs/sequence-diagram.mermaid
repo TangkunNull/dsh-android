@@ -1,0 +1,122 @@
+sequenceDiagram
+    autonumber
+    actor U as 用户
+    participant S as SettingsScreen / KernelVersionScreen (Dart)
+    participant C as KernelClient (Dart)
+    participant H as HostChannel / MainActivity (Kotlin 主进程)
+    participant M as KernelLayerManager (Kotlin)
+    participant US as KernelUpdaterService (:kernel_updater)
+    participant N as updater.js → KernelInstaller → PackCore (libnode)
+    participant HS as HarnessService (:harness)
+
+    %% ---------- 0. 首启 / APK 升级解包 ----------
+    rect rgb(235, 245, 255)
+    Note over HS,M: 启动路径：assets/runtime.zip → layers/<buildId>，dsh-home 不再被整树删除
+    U->>HS: 启动 App / startHarness
+    HS->>M: activeRuntimeDir(context)
+    alt current.json 缺失或 active buildId ≠ assets runtime.json.buildId
+        M->>M: 解压 assets/runtime.zip → layers/staging/asset/
+        M->>M: assertLayout + 迁移旧 dsh-home 用户数据
+        M->>M: commit() 原子写 current.json
+    end
+    M-->>HS: activeDir = layers/<buildId>
+    HS->>HS: stageProfile + NodeRuntime.start(harness.js)
+    end
+
+    %% ---------- 1. 选源 + 选版本 ----------
+    rect rgb(240, 255, 240)
+    U->>S: 设置 →「DSH 内核版本」
+    S->>C: probe()
+    C->>H: kernelProbe()
+    H->>US: 启动探测作业 (mode=probe)
+    US->>N: NodeRuntime.start(updater.js)
+    par 并行探测 4 个镜像
+        N->>N: httpGet(npmjs.org /@deepseek-ai%2fdsh, 4s)
+    and
+        N->>N: httpGet(registry.npmmirror.com /..., 4s)
+    and
+        N->>N: httpGet(mirrors.cloud.tencent.com/npm/..., 4s)
+    and
+        N->>N: httpGet(repo.huaweicloud.com/repository/npm/..., 4s)
+    end
+    N-->>US: 写 kernel-update-status.json（latency / dist-tags / versions）
+    US-->>H: 探测完成
+    H-->>C: mirrors + versions + compat 状态
+    C-->>S: 渲染镜像延迟列表 + 版本列表（latest/next/alpha 徽章）
+    end
+
+    %% ---------- 2. 在线更新 / 回退 ----------
+    rect rgb(255, 248, 235)
+    U->>S: 选择镜像 + 目标版本 → 点击「更新 / 回退 / 替换」
+    alt semver(target) < semver(current) 或 实验性版本
+        S->>U: 二次确认弹窗（降级风险 + 保留上一版本说明）
+        U-->>S: 确认
+    end
+    S->>C: startUpdate(version, mirror, confirmDowngrade=true)
+    C->>H: kernelStartUpdate(...)
+    H->>US: ACTION_START_JOB {jobId, mode=online, version, mirror}
+    US->>US: 创建 layers/staging/<jobId>/，写 status=resolving
+    US->>N: NodeRuntime.start(entryPath=filesDir/updater/updater.js, env=JOB/STAGING/CATALOG/SHIMS)
+
+    N->>N: compat.forVersion(version) 取 runtime-manifest / cordis.patch / adapter
+    loop 每个根包与传递依赖（BFS，~400 包）
+        N->>N: packument(registry/name) + semver.selectVersion
+        N->>N: 下载 tarball → verifyIntegrity(sha512/sha1) → 流式解包到 staging/modules/
+        N->>N: 写 status=downloading (index/total/bytes)
+    end
+    N->>N: replayCompat（Android 垫片 + 0.2/0.3 适配 + cordis.patch.yml）
+    N->>N: PackCore.buildLayerZip → runtime.json(buildId) → 解到 staging/layer/
+    N->>N: assertRequiredEntries + assertLayout
+    N-->>US: 写 result.json {buildId, dshVersion, layerDir} → 退出 0
+
+    Note over US,HS: 提交前用真实生产启动路径做 boot gate
+    US->>M: stopHarnessIfRunning()
+    US->>HS: ACTION_START (EXTRA_RUNTIME_DIR=staging/layer, EXTRA_BOOT_CHECK=true)
+    HS->>HS: stageProfile + 真起 harness.js（同 sandbox/ICU/rg/pty 环境）
+    alt boot == RUNNING（≤35s，endpoint fresh）
+        HS-->>US: harness.status.json=RUNNING
+        US->>M: commit(staging/layer, manifest, migrateUserData=true)
+        M->>M: 旧 active → layers/previous/dsh（单份备份）
+        M->>M: 迁移 dsh-home 用户数据（.credentials.yaml 等）
+        M->>M: rename staging/layer → layers/<newBuildId> + 原子写 current.json
+        US->>HS: ACTION_STOP + ACTION_START（正式 active 路径）
+        US-->>H: status=done {targetBuildId, canRollback=true}
+    else boot == FAILED 或超时
+        HS-->>US: harness.status.json=FAILED
+        US->>M: 删除 staging/layer，保持 current.json 不变
+        US->>HS: ACTION_START（重启原 active 层）
+        US-->>H: status=failed {error, 已保留原版本}
+    end
+    H-->>C: kernelStatus（600ms 轮询）
+    C-->>S: 显示成功 / 失败 + 日志 +「回退到上一版本」
+    end
+
+    %% ---------- 3. 离线导入 ----------
+    rect rgb(245, 240, 255)
+    U->>S: 点击「导入层包」
+    S->>C: pickLayerFile()
+    C->>H: kernelPickLayerFile()
+    H-->>C: content Uri
+    S->>C: importLayer(uri)
+    C->>H: kernelImportLayer(uri)
+    H->>US: ACTION_START_JOB {mode=offline, uri}
+    US->>US: ContentResolver 拷贝到 staging/<jobId>/import
+    US->>N: 魔数识别 zip / tar.gz / tgz / tar（zip 内含层包则再剥一层）
+    N->>N: sha256 校验（catalog 有声明时）→ 解压到 staging/layer → assertLayout
+    N-->>US: 后续与在线路径共用 boot gate + commit
+    end
+
+    %% ---------- 4. 取消与回滚 ----------
+    rect rgb(255, 240, 240)
+    U->>S: 点击「取消」
+    S->>C: cancel()
+    C->>H: kernelCancel()
+    H->>US: ACTION_CANCEL
+    US->>US: Process.killProcess(:kernel_updater) + 删 staging/<jobId>
+    US-->>H: status=cancelled，current.json 未改
+    U->>S: 点击「回退到上一版本」
+    S->>C: rollback()
+    C->>H: kernelRollback()
+    H->>M: rollbackToPrevious(): previous/dsh ↔ active，原子写 current.json
+    M->>HS: ACTION_STOP + ACTION_START
+    end

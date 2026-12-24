@@ -19,6 +19,7 @@ import 'package:dsh_native/plugin_manager.dart';
 import 'package:dsh_native/sandbox_client.dart';
 import 'package:dsh_native/sandbox_files_screen.dart';
 import 'package:dsh_native/sandbox_fs_client.dart';
+import 'package:dsh_native/sandbox_install_screen.dart';
 import 'package:dsh_native/settings_prefs.dart';
 import 'package:dsh_native/settings_screen.dart';
 
@@ -42,6 +43,9 @@ void main() {
     int sizeBytes = 0,
     int receivedBytes = 0,
     int totalBytes = 28311376,
+    bool baseReady = false,
+    bool catalogReady = false,
+    String detail = '',
   }) =>
       <String, dynamic>{
         'available': available,
@@ -54,6 +58,9 @@ void main() {
         'rootfsPath': '/data/user/0/com.dshandroid.ai/files/sandbox/rootfs',
         'sizeBytes': sizeBytes,
         'version': 'bookworm',
+        'baseReady': baseReady,
+        'catalogReady': catalogReady,
+        'detail': detail,
       };
 
   late List<MethodCall> calls;
@@ -68,6 +75,19 @@ void main() {
           return current;
         case 'sandboxInstall':
           return current;
+        case 'sandboxPrepare':
+          return current;
+        case 'sandboxCatalog':
+          return <String, dynamic>{
+            'ok': true,
+            'packages': <dynamic>[
+              <String, dynamic>{
+                'id': 'python3',
+                'title': 'Python 3',
+                'versions': <dynamic>['3.11.2-1+b1', '3.11.2-1'],
+              },
+            ],
+          };
         case 'sandboxCancel':
           current = statusMap();
           return <String, dynamic>{'cancelled': true, 'status': current};
@@ -166,6 +186,49 @@ void main() {
     expect(find.byKey(const Key('settings-sandbox-install')), findsOneWidget);
   });
 
+  testWidgets('preparing：显示正在更新软件源与取消按钮', (tester) async {
+    current = statusMap(phase: 'preparing', progress: 100);
+    mockHost();
+    await pumpSettings(tester);
+    await revealSandboxRow(tester);
+
+    expect(statusText(tester), '正在更新软件源…');
+    expect(find.byKey(const Key('settings-sandbox-cancel')), findsOneWidget);
+    expect(find.byKey(const Key('settings-sandbox-install')), findsNothing);
+
+    await tester.tap(find.byKey(const Key('settings-sandbox-cancel')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(calls.map((c) => c.method), contains('sandboxCancel'));
+    expect(statusText(tester), '未启用');
+  });
+
+  testWidgets('ready_base：显示基础环境已就绪与安装按钮，点开沙箱安装页', (tester) async {
+    current = statusMap(phase: 'ready_base', progress: 100, baseReady: true, catalogReady: true);
+    mockHost();
+    await pumpSettings(tester);
+    await revealSandboxRow(tester);
+
+    expect(statusText(tester), '基础环境已就绪');
+    expect(find.byKey(const Key('settings-sandbox-install')), findsOneWidget);
+    expect(find.text('安装'), findsOneWidget);
+    expect(find.byKey(const Key('settings-sandbox-remove')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('settings-sandbox-install')));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(SandboxInstallScreen), findsOneWidget);
+    expect(find.text('Linux 沙箱安装'), findsOneWidget);
+    expect(find.byKey(const Key('sandbox-install-pkg-python3')), findsOneWidget);
+
+    // 稍后再说返回设置页并刷新状态。
+    await tester.tap(find.byKey(const Key('sandbox-install-skip')));
+    await tester.pumpAndSettle();
+    expect(find.byType(SandboxInstallScreen), findsNothing);
+    expect(find.byKey(const Key('settings-sandbox-status')), findsOneWidget);
+  });
+
   testWidgets('失败：错误以红字显示（最多 3 行）并有重试', (tester) async {
     current = statusMap(
       phase: 'failed',
@@ -182,6 +245,43 @@ void main() {
     expect(find.byKey(const Key('settings-sandbox-install')), findsOneWidget);
     expect(find.text('重试'), findsOneWidget);
     expect(find.byKey(const Key('settings-sandbox-remove')), findsOneWidget);
+  });
+
+  testWidgets('failed + prepared/readyBase 同时为真：错误与重试优先于「基础环境已就绪」', (tester) async {
+    for (final map in <Map<String, dynamic>>[
+      statusMap(
+        phase: 'failed',
+        baseReady: true,
+        catalogReady: true,
+        error: '安装「Git」失败：E: Unable to locate package git',
+      ),
+      statusMap(
+        phase: 'ready_base',
+        baseReady: true,
+        catalogReady: true,
+        error: '所选版本在当前软件源中不存在',
+      ),
+    ]) {
+      current = map;
+      mockHost();
+      await pumpSettings(tester);
+      await revealSandboxRow(tester);
+
+      final text = tester.widget<Text>(find.byKey(const Key('settings-sandbox-status')));
+      expect(text.data, contains(map['error'] as String));
+      expect(text.maxLines, 3);
+      expect(find.text('基础环境已就绪'), findsNothing);
+      final retry = tester.widget<TextButton>(
+          find.byKey(const Key('settings-sandbox-install')));
+      expect(retry.onPressed, isNotNull);
+      expect(find.text('重试'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('settings-sandbox-install')));
+      await tester.pump();
+      expect(calls.map((c) => c.method), contains('sandboxInstall'));
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    }
   });
 
   testWidgets('没有宿主通道（桌面 / 测试）：显示「此平台不支持」且没有按钮', (tester) async {
@@ -533,6 +633,75 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('保存失败，请重试'), findsNothing);
+    });
+
+    testWidgets('ready_base：沙箱设置分区显示基础环境已就绪与安装按钮', (tester) async {
+      calls = <MethodCall>[];
+      configMap = defaultConfig();
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        switch (call.method) {
+          case 'sandboxStatus':
+            return statusMap(phase: 'ready_base', progress: 100, baseReady: true, catalogReady: true);
+          case 'sandboxGetConfig':
+            return configMap;
+          default:
+            return null;
+        }
+      });
+      await pumpSection(tester);
+
+      expect(find.text('基础环境已就绪'), findsOneWidget);
+      expect(find.byKey(const Key('sandbox-settings-install')), findsOneWidget);
+      expect(find.byKey(const Key('sandbox-config-enabled')), findsNothing);
+    });
+
+    testWidgets('failed + prepared/readyBase：状态卡显示错误与重试，不误显基础环境已就绪', (tester) async {
+      for (final map in <Map<String, dynamic>>[
+        statusMap(
+          phase: 'failed',
+          baseReady: true,
+          catalogReady: true,
+          error: '安装「Git」失败：E: Unable to locate package git',
+        ),
+        statusMap(
+          phase: 'ready_base',
+          baseReady: true,
+          catalogReady: true,
+          error: '所选版本在当前软件源中不存在',
+        ),
+      ]) {
+        calls = <MethodCall>[];
+        configMap = defaultConfig();
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          calls.add(call);
+          switch (call.method) {
+            case 'sandboxStatus':
+              return map;
+            case 'sandboxGetConfig':
+              return configMap;
+            default:
+              return null;
+          }
+        });
+        await pumpSection(tester);
+
+        final status = tester.widget<Text>(find.byKey(const Key('sandbox-settings-status')));
+        expect(status.data, contains(map['error'] as String));
+        expect(status.maxLines, 3);
+        expect(find.text('基础环境已就绪'), findsNothing);
+        expect(find.byKey(const Key('sandbox-settings-remove')), findsOneWidget);
+        final retry = tester.widget<TextButton>(
+            find.byKey(const Key('sandbox-settings-retry')));
+        expect(retry.onPressed, isNotNull);
+        expect(find.text('重试'), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('sandbox-settings-retry')));
+        await tester.pump();
+        expect(calls.map((c) => c.method), contains('sandboxInstall'));
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+      }
     });
 
     testWidgets('360×640 窄屏：配置项（含长选项文案）铺开不溢出', (tester) async {

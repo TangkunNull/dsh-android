@@ -55,8 +55,11 @@ build_probe() {
   # The harness runs from assets, so src/ and assets/ drifting apart means the APK
   # ships last week's protocol code and the failure looks like a host bug. Fail
   # here instead.
-  step "harness assets in sync with src/"
+  step "harness assets in sync with src/ + runtime.zip + compat.json"
   node "$here/sync-harness-assets.mjs" --check
+  node "$here/sync-updater-assets.mjs" --check
+  node "$here/pack-runtime.mjs" --check
+  node "$here/check-compat.mjs"
 
   if [ "$mode" = release ]; then
     task=:app:assembleRelease
@@ -262,8 +265,9 @@ build_flutter() {
 
   # 4) zip 与 manifest 一致。先确认 runtime.zip 是当前输入打的，再编 APK；
   #    否则 APK 里装的是上一版闭包，问题要等到设备上才暴露。
-  step "runtime.zip 与 manifest 一致 (pack-runtime --check)"
+  step "runtime.zip 与 manifest 一致 (pack-runtime --check + compat 一致性)"
   node "$here/pack-runtime.mjs" --check
+  node "$here/check-compat.mjs"
 
   # 5) 构建。--target-platform 不能省：缺了它 Flutter 会请求 armeabi_v7a_debug
   #    的引擎构件，本机缓存里没有，报错是一堆下载失败。

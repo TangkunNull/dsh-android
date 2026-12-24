@@ -430,3 +430,194 @@ function containedJoin(root, rel) {
   }
   return abs;
 }
+
+/**
+ * 流式解一个 tarball 文件（gunzip + untar 边读边写，不把整个 tar 驻留内存）。
+ *
+ * 内核安装要连续解 400+ 个包，现有 `extractTarGz` 的 `gunzipSync` 会把每个包
+ * 的整棵 tar 留在内存里，峰值与 GC 压力在移动端都不可接受。这里沿用完全相同的
+ * tar 子集与安全边界（拒绝链接/设备/越界路径、pax/GNU 长名、0644 强制权限），
+ * 只是把「先全量解析再写」改成「逐条校验后立即写」：每条 header 与路径在写任何
+ * 字节之前已经验过，恶意条目仍不会落盘。
+ *
+ * @param {string} tgzPath 已通过 SRI 校验的 tarball 路径
+ * @param {string} destDir 目标目录（必须已存在）
+ * @param {object} [options]
+ * @param {AbortSignal} [options.signal]
+ * @param {number} [options.stripComponents]
+ * @param {boolean} [options.gzip] false 表示未压缩的 .tar（默认 true）
+ * @param {number} [options.maxEntries]
+ * @param {number} [options.maxTotalBytes]
+ * @param {number} [options.maxFileBytes]
+ * @param {number} [options.maxUnpackedBytes]
+ * @returns {Promise<{files: number, directories: number, bytes: number, warnings: Array<{code: string, message: string}>}>}
+ */
+export async function streamExtractTgz(tgzPath, destDir, options = {}) {
+  const limits = {
+    maxEntries: options.maxEntries ?? MAX_ENTRIES,
+    maxTotalBytes: options.maxTotalBytes ?? MAX_TOTAL_BYTES,
+    maxFileBytes: options.maxFileBytes ?? MAX_FILE_BYTES,
+    maxUnpackedBytes: options.maxUnpackedBytes ?? MAX_UNPACKED_BYTES,
+    stripComponents: options.stripComponents ?? 1,
+  };
+  const signal = options.signal;
+  const root = path.resolve(destDir);
+  const warnings = [];
+  let files = 0;
+  let directories = 0;
+  let bytes = 0;
+  let entries = 0;
+  let pending = Buffer.alloc(0);
+  let unpacked = 0;
+  let globalPax = {};
+  let pendingPax = null;
+  let pendingLongName = null;
+  let cur = null; // { type, rel, abs, size, written, fd, meta }
+
+  const input = fs.createReadStream(tgzPath);
+  const gunzip = options.gzip === false ? null : zlib.createGunzip();
+  const onAbort = () => {
+    input.destroy();
+    gunzip?.destroy();
+    if (cur?.fd !== undefined) fs.closeSync(cur.fd);
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  const ensure = (n) => {
+    if (pending.length >= n) return true;
+    if (signal?.aborted) throw new InstallerError('network', '已取消解包', { aborted: true });
+    return false;
+  };
+  const take = (n) => {
+    const out = pending.subarray(0, n);
+    pending = pending.subarray(n);
+    return out;
+  };
+  const finishCurrent = async () => {
+    if (!cur) return;
+    if (cur.fd !== undefined) {
+      await new Promise((resolve, reject) => fs.close(cur.fd, (e) => (e ? reject(e) : resolve())));
+      cur.fd = undefined;
+    }
+    if (cur.type === 'file') files += 1;
+    else if (cur.type === 'dir') directories += 1;
+    cur = null;
+  };
+
+  try {
+    for await (const chunk of (gunzip ? input.pipe(gunzip) : input)) {
+      if (signal?.aborted) throw new InstallerError('network', '已取消解包', { aborted: true });
+      unpacked += chunk.length;
+      if (unpacked > limits.maxUnpackedBytes) {
+        throw new InstallerError('too-large', `解压后超过上限（${Math.round(limits.maxUnpackedBytes / 1048576)} MB），已中止`);
+      }
+      pending = pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
+
+      for (;;) {
+        if (cur) {
+          const need = cur.size - cur.written;
+          if (!ensure(Math.min(need, 65536)) && need > 0) break;
+          const part = take(Math.min(need, pending.length));
+          cur.written += part.length;
+          if (part.length > 0) {
+            cur.paxBuf = cur.paxBuf === undefined ? Buffer.from(part) : Buffer.concat([cur.paxBuf, part]);
+            if (cur.meta === 'pax') {
+              if (cur.written + part.length >= cur.size) pendingPax = parsePax(cur.paxBuf);
+            } else if (cur.meta === 'globalPax') {
+              if (cur.written + part.length >= cur.size) globalPax = { ...globalPax, ...parsePax(cur.paxBuf) };
+            } else if (cur.meta === 'longName') {
+              if (cur.written + part.length >= cur.size) pendingLongName = cur.paxBuf.toString('utf8').replace(/\0.*$/, '');
+            } else if (cur.type === 'file') {
+              await new Promise((resolve, reject) => fs.write(cur.fd, part, 0, part.length, null, (e) => (e ? reject(e) : resolve())));
+            }
+          }
+          if (cur.written < cur.size) break;
+          const pad = roundUp(cur.size) - cur.size;
+          if (!ensure(pad)) break;
+          if (pad > 0) take(pad);
+          await finishCurrent();
+          continue;
+        }
+
+        if (!ensure(BLOCK)) break;
+        const header = take(BLOCK);
+        if (isZeroBlock(header)) {
+          pending = Buffer.alloc(0);
+          break;
+        }
+        verifyChecksum(header, 0);
+        const size = readNumeric(header, 124, 12, 'size');
+        const typeflag = String.fromCharCode(header[156] || 0x30);
+        const magic = readString(header, 257, 6);
+        const prefix = magic.startsWith('ustar') ? readString(header, 345, 155) : '';
+        let name = readString(header, 0, 100);
+        if (prefix.length > 0) name = `${prefix}/${name}`;
+        const padded = roundUp(size);
+        if (size > limits.maxFileBytes) {
+          throw new InstallerError('too-large', `包里的文件太大（${name}：${size} 字节）`, { entry: name });
+        }
+        const meta = typeflag === 'x' ? 'pax'
+          : typeflag === 'g' ? 'globalPax'
+            : typeflag === 'L' ? 'longName'
+              : (typeflag === 'K' || typeflag === 'V') ? 'skip' : null;
+        if (meta) {
+          cur = { type: 'meta', meta, size, written: 0, fd: undefined };
+          continue;
+        }
+        if (typeflag === '2' || typeflag === '1') {
+          throw new InstallerError('unsafe-entry', `包里含有符号链接/硬链接（${name}），出于安全考虑拒绝安装`, { entry: name });
+        }
+        if (typeflag === '3' || typeflag === '4' || typeflag === '6') {
+          throw new InstallerError('unsafe-entry', `包里含有设备/管道条目（${name}），拒绝安装`, { entry: name });
+        }
+        const isDir = typeflag === '5' || name.endsWith('/');
+        if (!isDir && typeflag !== '0' && typeflag !== '\0' && typeflag !== '7') {
+          warnings.push({ code: 'skipped-entry', message: `跳过未知 tar 条目类型 ${JSON.stringify(typeflag)}：${name}` });
+          cur = { type: 'skip', size, written: 0, fd: undefined };
+          continue;
+        }
+        const pax = { ...globalPax, ...(pendingPax ?? {}) };
+        const rawName = typeof pax.path === 'string' ? pax.path : (pendingLongName ?? name);
+        pendingPax = null;
+        pendingLongName = null;
+        const rel = stripComponents(safeRelative(rawName), limits.stripComponents);
+        if (rel.length === 0) {
+          cur = { type: 'skip', size, written: 0, fd: undefined };
+          continue;
+        }
+        entries += 1;
+        if (entries > limits.maxEntries) {
+          throw new InstallerError('too-large', `包里条目数超过上限（${limits.maxEntries}）`);
+        }
+        if (!isDir) {
+          bytes += size;
+          if (bytes > limits.maxTotalBytes) {
+            throw new InstallerError('too-large', `解压后总大小超过上限（${Math.round(limits.maxTotalBytes / 1048576)} MB）`);
+          }
+        }
+        const abs = containedJoin(root, rel);
+        if (isDir) {
+          try { fs.mkdirSync(abs, { recursive: true, mode: 0o755 }); }
+          catch (e) { throw writeFailure(abs, e); }
+          cur = { type: 'dir', size, written: 0, fd: undefined };
+          continue;
+        }
+        try {
+          fs.mkdirSync(path.dirname(abs), { recursive: true, mode: 0o755 });
+          const fd = fs.openSync(abs, 'w', 0o644);
+          cur = { type: 'file', size, written: 0, fd, abs };
+        } catch (e) {
+          throw writeFailure(abs, e);
+        }
+      }
+    }
+    await finishCurrent();
+    if (entries === 0) throw new InstallerError('bad-tarball', '包里没有任何文件');
+    return { files, directories, bytes, warnings };
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    if (cur?.fd !== undefined) fs.closeSync(cur.fd);
+    input.destroy();
+    gunzip?.destroy();
+  }
+}

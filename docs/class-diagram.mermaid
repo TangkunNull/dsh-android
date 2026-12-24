@@ -1,0 +1,188 @@
+classDiagram
+    %% ==================== Kotlin 层（:harness / :kernel_updater / 主进程） ====================
+    class KernelLayerManager {
+        +String LAYERS_DIR
+        +String CURRENT_JSON
+        +String PREVIOUS_DIR
+        +String STAGING_DIR
+        +activeRuntimeDir(Context) File
+        +current(Context) CurrentPointer
+        +previous(Context) LayerInfo
+        +prepareFromAsset(Context, ProgressCb) LayerInfo
+        +commit(Context, File, LayerManifest, boolean) CommitResult
+        +rollbackToPrevious(Context) boolean
+        +cleanup(Context) CleanupReport
+        +freeBytes(Context) long
+    }
+    class CurrentPointer {
+        +String active
+        +String previous
+        +String dshVersion
+        +String source
+        +long updatedAt
+    }
+    class LayerInfo {
+        +String buildId
+        +String dshVersion
+        +File dir
+        +long sizeBytes
+        +String source
+        +String zipSha256
+        +long installedAt
+    }
+    class KernelUpdateStatus {
+        +boolean available
+        +String jobId
+        +String phase
+        +int progress
+        +String message
+        +String currentVersion
+        +String currentBuildId
+        +String targetVersion
+        +String targetBuildId
+        +String mirror
+        +long bytesDownloaded
+        +long bytesTotal
+        +List~String~ logTail
+        +String error
+        +boolean canRollback
+        +long updatedAt
+        +toJson() JSONObject
+    }
+    class KernelUpdaterService {
+        +String ACTION_START_JOB
+        +String ACTION_CANCEL
+        +String PROCESS_NAME
+        +onStartCommand(Intent, int, int) int
+        +runJob(JobSpec) void
+        +cancelJob() void
+        +onNodeOutput(String, boolean) void
+        +onNodeExit(int) void
+    }
+    class HarnessService {
+        +String ACTION_START
+        +String ACTION_STOP
+        +String EXTRA_RUNTIME_DIR
+        +String EXTRA_BOOT_CHECK
+        +boot(String, Array~String~) void
+        +activeDir() File
+    }
+    class RuntimeUnpacker {
+        +ensure(Context, File, ProgressCb, NoteCb) Result
+        +needsUnpack(Context, File) boolean
+    }
+    class HostChannel {
+        +kernelStatus(Map) Map
+        +kernelProbe() Map
+        +kernelStartUpdate(Map) Map
+        +kernelImportLayer(String) Map
+        +kernelPickLayerFile() String
+        +kernelCancel() Map
+        +kernelRollback() Map
+        +kernelCleanup() Map
+        +kernelLog() String
+    }
+
+    %% ==================== Dart 层（Flutter 壳） ====================
+    class KernelClient {
+        +MethodChannel _host
+        +status() Future~KernelUpdateStatus~
+        +probe() Future~Mirrors~
+        +startUpdate(String, String) Future~void~
+        +importLayer(String) Future~void~
+        +pickLayerFile() Future~String?~
+        +cancel() Future~void~
+        +rollback() Future~void~
+        +cleanup() Future~int~
+        +log() Future~String~
+        +poll(Duration) Stream~KernelUpdateStatus~
+    }
+    class KernelMirror {
+        +String id
+        +String name
+        +String url
+        +int latencyMs
+        +boolean ok
+        +String error
+        +List~String~ versions
+        +Map~String,String~ distTags
+    }
+    class KernelVersionScreen {
+        +KernelClient client
+        +String currentVersion
+        +String currentBuildId
+        +probeMirrors() Future~void~
+        +confirmDowngrade(String, String) Future~boolean~
+        +startUpdate(KernelMirror, String) Future~void~
+        +importOffline() Future~void~
+        +renderTaskPanel(Widget) Widget
+    }
+    class SettingsScreen {
+        +List~SettingsSectionSpec~ kSettingsSections
+        +openKernelVersionScreen() void
+    }
+
+    %% ==================== Node 层（:kernel_updater libnode 进程） ====================
+    class UpdaterEntry {
+        +main() Promise~void~
+        +runOnline(JobSpec) Promise~LayerResult~
+        +runOffline(JobSpec) Promise~LayerResult~
+        +writeResult(LayerResult) void
+    }
+    class MirrorProbe {
+        +List~MirrorDef~ DEFAULT_MIRRORS
+        +probeMirrors(List~MirrorDef~, int) Promise~List~MirrorStat~~
+        +fetchPackument(String, String, AbortSignal) Promise~object~
+        +mergeVersions(List~MirrorStat~) List~KernelVersion~
+    }
+    class KernelInstaller {
+        +installKernelTree(InstallOptions) Promise~object~
+        +resolveTree(RootSpec, Registry, Compat) Promise~Tree~
+        +downloadTarball(Dist, File, AbortSignal) Promise~string~
+        +streamExtractTgz(File, File) Promise~object~
+        +replayCompat(File, CompatEntry) void
+    }
+    class PackCore {
+        +resolveClosure(Options) Closure
+        +collectEntries(Options) Entries
+        +applyPatches(Entries) int
+        +transpileUnicodeRegex(Entries) RegexStat
+        +assertRequiredEntries(Entries) void
+        +computeBuildId(Entries) string
+        +buildLayerZip(BuildLayerOptions) LayerManifest
+    }
+    class CompatCatalog {
+        +string defaultVersion
+        +List~MirrorDef~ mirrors
+        +Map~string,CompatEntry~ versions
+        +forVersion(string) CompatEntry
+    }
+    class BuiltinPluginInstaller {
+        +httpGet(string, Options) Promise~Buffer~
+        +loadSemver() object
+        +selectVersion(object, string, object) string
+        +verifyIntegrity(Buffer, Dist) object
+    }
+
+    %% ==================== 关系 ====================
+    KernelLayerManager --> CurrentPointer : reads/writes
+    KernelLayerManager --> LayerInfo : manages
+    KernelLayerManager ..> HarnessService : staged boot / restart
+    RuntimeUnpacker ..> KernelLayerManager : delegates first-boot unpack
+    KernelUpdaterService --> KernelUpdateStatus : writes
+    KernelUpdaterService --> KernelLayerManager : commits / rolls back
+    KernelUpdaterService --> UpdaterEntry : NodeRuntime.start
+    HostChannel --> KernelLayerManager : status / cleanup / rollback
+    HostChannel --> KernelUpdaterService : start / cancel / import
+    KernelClient --> HostChannel : MethodChannel ai.dsh/host
+    KernelVersionScreen --> KernelClient : polls & issues commands
+    SettingsScreen --> KernelVersionScreen : pushes
+    UpdaterEntry --> MirrorProbe : probe / catalog
+    UpdaterEntry --> KernelInstaller : online / offline
+    UpdaterEntry --> PackCore : buildLayerZip
+    UpdaterEntry --> CompatCatalog : loads
+    KernelInstaller --> BuiltinPluginInstaller : reuses httpGet/semver/integrity
+    KernelInstaller --> CompatCatalog : manifest / profile / adapter
+    PackCore --> CompatCatalog : roots / shims / patches
+    KernelUpdateStatus <.. KernelClient : JSON -> fromMap
+    KernelUpdateStatus <.. KernelUpdaterService : JSON -> toJson

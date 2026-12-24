@@ -1,0 +1,1 @@
+{"meta":{"title":"Command Isolation (Landlock)","description":"Kernel Landlock confinement for bash and file writes (workspace and sandbox directories); does not provide a Linux userland."}}

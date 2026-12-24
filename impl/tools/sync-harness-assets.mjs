@@ -27,6 +27,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { sync as syncUpdaterAssets } from './sync-updater-assets.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -100,8 +101,9 @@ if (invokedDirectly) {
   const check = process.argv.includes('--check');
   try {
     const r = sync({ check });
-    if (check) console.log(`harness assets ok (${r.files} files)`);
-    else console.log(`copied ${r.files} files -> ${path.relative(ROOT, DEST)}`);
+    const u = syncUpdaterAssets({ check });
+    if (check) console.log(`harness assets ok (${r.files} files), updater assets ok (${u.files} files)`);
+    else console.log(`copied ${r.files} files -> ${path.relative(ROOT, DEST)}, ${u.files} updater assets`);
   } catch (e) {
     console.error(e.message);
     process.exit(1);

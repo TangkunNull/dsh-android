@@ -34,3 +34,6 @@ impl/android/build/
 
 # 根目录遗留的 APK 构建产物不要入库
 /*.apk
+
+# Flutter android 子工程 Gradle 报告产物
+impl/app/android/build/

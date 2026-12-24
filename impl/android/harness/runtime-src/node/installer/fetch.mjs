@@ -14,6 +14,8 @@
 import http from 'node:http';
 import https from 'node:https';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import { InstallerError } from './spec.mjs';
 
@@ -40,11 +42,12 @@ const NETWORK_CODES = new Set([
  * @param {number} [options.timeoutMs] 整条请求的硬超时（连接 + 传输）
  * @param {number} [options.maxBytes] body 上限
  * @param {Record<string,string>} [options.headers]
+ * @param {AbortSignal} [options.signal] 取消信号；取消时销毁在途 socket
  * @returns {Promise<{buffer: Buffer, headers: Record<string,string|string[]|undefined>, url: string}>}
  * @throws {InstallerError} `network` / `too-large` / `not-found`
  */
-export function httpGet(url, { timeoutMs = 60_000, maxBytes = MAX_TARBALL_BYTES, headers = {} } = {}) {
-  return requestOnce(url, { timeoutMs, maxBytes, headers }, 0);
+export function httpGet(url, { timeoutMs = 60_000, maxBytes = MAX_TARBALL_BYTES, headers = {}, signal } = {}) {
+  return requestOnce(url, { timeoutMs, maxBytes, headers, signal }, 0);
 }
 
 /**
@@ -53,9 +56,23 @@ export function httpGet(url, { timeoutMs = 60_000, maxBytes = MAX_TARBALL_BYTES,
  * @param {number} hop 已经跟了几跳
  */
 function requestOnce(url, options, hop) {
-  return new Promise((resolve, reject) => {
+  return new Promise((rawResolve, rawReject) => {
     // 一次请求只结算一次：超时、超限、socket 错误常常前后脚都到。
     let stopped = false;
+    let req = null;
+    const abort = () => {
+      if (stopped) return;
+      stopped = true;
+      req?.destroy();
+      reject(new InstallerError('network', `已取消下载：${url}`, { aborted: true }));
+    };
+    const cleanup = () => options.signal?.removeEventListener('abort', abort);
+    const resolve = (v) => { cleanup(); rawResolve(v); };
+    const reject = (e) => { cleanup(); rawReject(e); };
+    if (options.signal?.aborted) {
+      reject(new InstallerError('network', `已取消下载：${url}`, { aborted: true }));
+      return;
+    }
     let parsed;
     try {
       parsed = new URL(url);
@@ -69,7 +86,7 @@ function requestOnce(url, options, hop) {
     }
 
     const client = parsed.protocol === 'https:' ? https : http;
-    const req = client.request(parsed, {
+    req = client.request(parsed, {
       method: 'GET',
       headers: {
         // 不要 Accept-Encoding: gzip —— 那样还要处理解压，而 JSON 与 tarball
@@ -152,6 +169,7 @@ function requestOnce(url, options, hop) {
       if (stopped) return;
       reject(networkError(e, url));
     });
+    options.signal?.addEventListener('abort', abort, { once: true });
     req.end();
   });
 }
@@ -244,12 +262,167 @@ export function verifyIntegrity(buffer, dist) {
  * @param {number} [options.maxBytes]
  * @returns {Promise<{buffer: Buffer, integrity: {algorithm: string, weak: boolean}, url: string}>}
  */
-export async function downloadTarball(dist, { timeoutMs = 60_000, maxBytes = MAX_TARBALL_BYTES } = {}) {
+export async function downloadTarball(dist, { timeoutMs = 60_000, maxBytes = MAX_TARBALL_BYTES, signal } = {}) {
   const url = typeof dist?.tarball === 'string' ? dist.tarball : '';
   if (url.length === 0) {
     throw new InstallerError('bad-tarball', '安装源没有给出 tarball 地址');
   }
-  const { buffer } = await httpGet(url, { timeoutMs, maxBytes, headers: { accept: 'application/octet-stream' } });
+  const { buffer } = await httpGet(url, { timeoutMs, maxBytes, headers: { accept: 'application/octet-stream' }, signal });
   const integrity = verifyIntegrity(buffer, dist);
   return { buffer, integrity, url };
+}
+
+/**
+ * 流式 HTTP GET → 落盘。tarball 可能几十 MB，不进内存。
+ *
+ * 与 [httpGet] 同一套重定向、超时、限长、AbortSignal 语义；完整性校验由
+ * [verifyIntegrityFile] 对落盘文件流式计算，避免「下载 + gunzip + tar」三段
+ * 同时驻留内存造成移动进程 OOM。
+ *
+ * @param {string} url
+ * @param {string} dest 目标文件路径
+ * @param {object} [options]
+ * @returns {Promise<{bytes: number, headers: Record<string,any>, url: string}>}
+ */
+export function httpGetToFile(url, dest, {
+  timeoutMs = 60_000, maxBytes = MAX_TARBALL_BYTES, headers = {}, signal,
+} = {}) {
+  return streamOnce(url, dest, { timeoutMs, maxBytes, headers, signal }, 0);
+}
+
+function streamOnce(url, dest, options, hop) {
+  return new Promise((rawResolve, rawReject) => {
+    let stopped = false;
+    let req = null;
+    let out = null;
+    const cleanup = () => options.signal?.removeEventListener('abort', abort);
+    const resolve = (v) => { cleanup(); rawResolve(v); };
+    const reject = (e) => {
+      cleanup();
+      if (out) { out.destroy(); out = null; }
+      try { fs.unlinkSync(dest); } catch { /* 文件可能还没创建 */ }
+      rawReject(e);
+    };
+    const abort = () => {
+      if (stopped) return;
+      stopped = true;
+      req?.destroy();
+      reject(new InstallerError('network', `已取消下载：${url}`, { aborted: true }));
+    };
+    if (options.signal?.aborted) {
+      reject(new InstallerError('network', `已取消下载：${url}`, { aborted: true }));
+      return;
+    }
+    let parsed;
+    try { parsed = new URL(url); }
+    catch { reject(new InstallerError('network', `安装源地址不合法：${url}`)); return; }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      reject(new InstallerError('network', `只支持 http(s) 安装源：${url}`));
+      return;
+    }
+    const client = parsed.protocol === 'https:' ? https : http;
+    req = client.request(parsed, {
+      method: 'GET',
+      headers: {
+        'accept-encoding': 'identity',
+        'user-agent': 'dsh-android-installer/1',
+        ...options.headers,
+      },
+    }, (res) => {
+      const status = res.statusCode ?? 0;
+      const location = res.headers.location;
+      if (status >= 300 && status < 400 && typeof location === 'string') {
+        res.resume();
+        if (hop >= MAX_REDIRECTS) { reject(new InstallerError('network', `重定向次数过多：${url}`)); return; }
+        let next;
+        try { next = new URL(location, parsed).href; }
+        catch { reject(new InstallerError('network', `重定向地址不合法：${location}`)); return; }
+        streamOnce(next, dest, options, hop + 1).then(resolve, reject);
+        return;
+      }
+      if (status === 404) {
+        res.resume();
+        reject(new InstallerError('not-found', `安装源上找不到这个包：${url}`, { status }));
+        return;
+      }
+      if (status < 200 || status >= 300) {
+        res.resume();
+        reject(new InstallerError('network', `安装源返回 HTTP ${status}：${url}`, { status }));
+        return;
+      }
+      const declared = Number(res.headers['content-length'] ?? 0);
+      if (Number.isFinite(declared) && declared > options.maxBytes) {
+        res.destroy();
+        reject(tooLarge(declared, options.maxBytes));
+        return;
+      }
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      out = fs.createWriteStream(dest, { mode: 0o644 });
+      let bytes = 0;
+      res.on('data', (chunk) => {
+        if (stopped) return;
+        bytes += chunk.length;
+        if (bytes > options.maxBytes) {
+          stopped = true;
+          res.destroy();
+          reject(tooLarge(bytes, options.maxBytes));
+          return;
+        }
+        if (!out.write(chunk)) res.pause();
+      });
+      out.on('drain', () => { if (!stopped) res.resume(); });
+      res.on('end', () => {
+        if (stopped) return;
+        stopped = true;
+        out.end(() => { resolve({ bytes, headers: res.headers, url }); });
+      });
+      res.on('error', (e) => { if (!stopped) { stopped = true; reject(networkError(e, url)); } });
+      out.on('error', (e) => { if (!stopped) { stopped = true; reject(networkError(e, url)); } });
+    });
+    req.setTimeout(options.timeoutMs, () => {
+      if (stopped) return;
+      stopped = true;
+      req.destroy();
+      reject(new InstallerError('network', `连接安装源超时（${Math.round(options.timeoutMs / 1000)} 秒）：${url}`));
+    });
+    req.on('error', (e) => { if (!stopped) { stopped = true; reject(networkError(e, url)); } });
+    options.signal?.addEventListener('abort', abort, { once: true });
+    req.end();
+  });
+}
+
+/** 对落盘 tarball 流式校验 SRI / shasum，口径与 [verifyIntegrity] 完全一致。 */
+export async function verifyIntegrityFile(filePath, dist) {
+  const declared = typeof dist?.integrity === 'string' ? dist.integrity : '';
+  const sri = strongestSri(declared);
+  let algorithm = 'sha1';
+  let expected = '';
+  let weak = true;
+  if (sri) {
+    algorithm = sri.algorithm;
+    expected = sri.digest;
+    weak = false;
+  } else {
+    const shasum = typeof dist?.shasum === 'string' ? dist.shasum.trim().toLowerCase() : '';
+    if (shasum.length === 0) {
+      throw new InstallerError('integrity', '安装源没有提供任何校验值，拒绝安装无法验证的包');
+    }
+    expected = shasum;
+  }
+  const hash = createHash(algorithm);
+  await new Promise((resolve, reject) => {
+    const input = fs.createReadStream(filePath);
+    input.on('data', (chunk) => hash.update(chunk));
+    input.on('end', resolve);
+    input.on('error', reject);
+  });
+  const got = weak ? hash.digest('hex') : hash.digest('base64');
+  if (got !== expected) {
+    throw new InstallerError(
+      'integrity',
+      `下载的包校验失败（${algorithm} 与安装源声明的不一致），可能被篡改或下载不完整`,
+      { algorithm, expected, actual: got },
+    );
+  }
+  return { algorithm, weak };
 }

@@ -9,7 +9,7 @@
       "@deepseek-ai/dsh-agent-default-model",
       "@deepseek-ai/dsh-agent-instructions",
       "@deepseek-ai/dsh-agent-loop",
-      "@deepseek-ai/dsh-api-account-controller",
+      "@deepseek-ai/dsh-agent-team",
       "@deepseek-ai/dsh-api-gateway",
       "@deepseek-ai/dsh-api-job-controller",
       "@deepseek-ai/dsh-api-remote-access",
@@ -21,6 +21,7 @@
       "@deepseek-ai/dsh-api-workspace-files",
       "@deepseek-ai/dsh-attachment-local",
       "@deepseek-ai/dsh-authorization",
+      "@deepseek-ai/dsh-cli-account",
       "@deepseek-ai/dsh-client-connection",
       "@deepseek-ai/dsh-client-file-upload",
       "@deepseek-ai/dsh-command-compact",
@@ -31,7 +32,8 @@
       "@deepseek-ai/dsh-compaction-image-offload",
       "@deepseek-ai/dsh-compaction-tool-result-pruner",
       "@deepseek-ai/dsh-credentials-local",
-      "@deepseek-ai/dsh-deepseek-account-platform",
+      "@deepseek-ai/dsh-deepseek-account",
+      "@deepseek-ai/dsh-deepseek-auth",
       "@deepseek-ai/dsh-deepseek-llm-api-extensions",
       "@deepseek-ai/dsh-fs-sandbox",
       "@deepseek-ai/dsh-goal",
@@ -44,19 +46,21 @@
       "@deepseek-ai/dsh-llm-pi-ai",
       "@deepseek-ai/dsh-llm-retry",
       "@deepseek-ai/dsh-mcp-resources",
+      "@deepseek-ai/dsh-permission-presets",
       "@deepseek-ai/dsh-plan-mode",
       "@deepseek-ai/dsh-plugin-market",
       "@deepseek-ai/dsh-plugin-package-inventory-deepseek",
       "@deepseek-ai/dsh-repeat-tool-reminder",
       "@deepseek-ai/dsh-sandbox-policy",
       "@deepseek-ai/dsh-schedule",
-      "@deepseek-ai/dsh-session",
       "@deepseek-ai/dsh-session-checkpoint-policy",
+      "@deepseek-ai/dsh-session-data-persisted",
       "@deepseek-ai/dsh-session-log-deepseek",
       "@deepseek-ai/dsh-session-persistence-jsonl",
       "@deepseek-ai/dsh-session-projection",
       "@deepseek-ai/dsh-session-projection-cache",
       "@deepseek-ai/dsh-session-query-sqlite",
+      "@deepseek-ai/dsh-session-store",
       "@deepseek-ai/dsh-session-title",
       "@deepseek-ai/dsh-session-title-first-prompt-llm",
       "@deepseek-ai/dsh-shell-env",
@@ -73,22 +77,23 @@
       "@deepseek-ai/dsh-subprocess-local",
       "@deepseek-ai/dsh-system-prompt",
       "@deepseek-ai/dsh-token-meter",
+      "@deepseek-ai/dsh-tool-agent-team",
       "@deepseek-ai/dsh-tool-call-timeout-policy",
-      "@deepseek-ai/dsh-tool-executor-native",
       "@deepseek-ai/dsh-tool-fs",
       "@deepseek-ai/dsh-tool-fs-search",
       "@deepseek-ai/dsh-tool-goal",
       "@deepseek-ai/dsh-tool-jobs",
+      "@deepseek-ai/dsh-tool-registry-native",
       "@deepseek-ai/dsh-tool-session-query",
       "@deepseek-ai/dsh-tool-skill",
       "@deepseek-ai/dsh-tool-subagent",
       "@deepseek-ai/dsh-tool-subagent-control",
       "@deepseek-ai/dsh-tool-todo",
       "@deepseek-ai/dsh-tool-web",
-      "@deepseek-ai/dsh-tool-working-directory",
       "@deepseek-ai/dsh-tools",
       "@deepseek-ai/dsh-typert-loader",
       "@deepseek-ai/dsh-typert-registry",
+      "@deepseek-ai/dsh-upstream-skills",
       "@deepseek-ai/dsh-user-approval",
       "@deepseek-ai/dsh-user-questions",
       "@deepseek-ai/dsh-web",
@@ -96,6 +101,7 @@
       "@deepseek-ai/dsh-web-fetch-http",
       "@deepseek-ai/dsh-web-search-deepseek",
       "@deepseek-ai/dsh-working-directory",
+      "@deepseek-ai/dsh-working-directory-context",
       "@deepseek-ai/dsh-workspace"
     ],
     "expression": [
@@ -120,13 +126,13 @@
       "@deepseek-ai/dsh"
     ]
   },
-  "packages": 388,
+  "packages": 396,
   "pruned": [
     {
       "rule": "sourcemaps",
       "why": "本项目没有 JS 调试器，.map 没有任何读者",
-      "files": 4465,
-      "bytes": 35253545
+      "files": 6890,
+      "bytes": 47235920
     },
     {
       "rule": "node-pty-upstream",
@@ -141,12 +147,6 @@
       "bytes": 18711101
     },
     {
-      "rule": "test-fixtures",
-      "why": "测试目录（@mixmark-io/domino/test 一个就 7 MB），运行时不会 require 它",
-      "files": 1380,
-      "bytes": 9637144
-    },
-    {
       "rule": "ripgrep-platform-binaries",
       "why": "所有 @vscode/ripgrep-<platform>-<arch> 的 rg 二进制。Android 用的那一份不走 node_modules：dataDir 挂 noexec，从那里 execve 必 EACCES，所以 lib 里的 rg 以 librg.so 的身份进 jniLibs（tools/build_rg.sh），运行时由 DSH_RG_PATH 指过去（见 PATCHES）。其余平台的二进制在这个 APK 里没有读者。",
       "files": 3,
@@ -155,26 +155,32 @@
     {
       "rule": "typescript-sources",
       "why": "openai/src 是 TS 源码，运行时走 resources/ 里的编译产物",
-      "files": 404,
-      "bytes": 4123051
+      "files": 466,
+      "bytes": 5494294
+    },
+    {
+      "rule": "test-fixtures",
+      "why": "测试目录（@mixmark-io/domino/test 一个就 7 MB），运行时不会 require 它",
+      "files": 250,
+      "bytes": 2353765
     },
     {
       "rule": "zod-typescript-sources",
       "why": "zod 包里的 src/（2.9 MB TypeScript 源码）在运行时没有读者，产物是 index.cjs / index.js。它之所以进包是因为 npm 把 src 一起发了。",
-      "files": 250,
-      "bytes": 2409334
-    },
-    {
-      "rule": "zod-v3-legacy-tree",
-      "why": "插件用的是 zod 4 的 API（`z.record(k, v)` / `z.json()`），import 的是裸 \"zod\"。v3 兼容树（604 KB）只有显式 import \"zod/v3\" 才走得到，已 grep 全量插件确认无人使用。万一将来有插件要它，报错是清楚的 MODULE_NOT_FOUND: zod/v3。",
-      "files": 80,
-      "bytes": 775596
+      "files": 134,
+      "bytes": 1370148
     },
     {
       "rule": "node-addon-api",
       "why": "上游 node-pty 唯一的依赖；替换包不用它（我们直接对 N-API 写）",
       "files": 22,
       "bytes": 772732
+    },
+    {
+      "rule": "zod-v3-legacy-tree",
+      "why": "插件用的是 zod 4 的 API（`z.record(k, v)` / `z.json()`），import 的是裸 \"zod\"。v3 兼容树（604 KB）只有显式 import \"zod/v3\" 才走得到，已 grep 全量插件确认无人使用。万一将来有插件要它，报错是清楚的 MODULE_NOT_FOUND: zod/v3。",
+      "files": 40,
+      "bytes": 392469
     }
   ]
 }

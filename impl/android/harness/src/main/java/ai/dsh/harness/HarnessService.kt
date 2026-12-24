@@ -10,6 +10,7 @@ import ai.dsh.harness.phone.PhoneToolServer
 import ai.dsh.harness.phone.PhoneToolService
 import ai.dsh.harness.sandbox.SandboxConfig
 import ai.dsh.harness.sandbox.SandboxManager
+import ai.dsh.harness.kernel.KernelLayerManager
 import ai.dsh.runtime.NodeRuntime
 import android.app.Notification
 import android.app.NotificationChannel
@@ -73,6 +74,10 @@ class HarnessService : Service() {
         private const val NOTIFICATION_ID = 0x4453
         const val ACTION_START = "ai.dsh.harness.START"
         const val ACTION_STOP = "ai.dsh.harness.STOP"
+
+        /** 真机 boot gate 试启：指定暂存层路径，不干扰正式会话。 */
+        const val EXTRA_RUNTIME_DIR = "ai.dsh.harness.EXTRA_RUNTIME_DIR"
+        const val EXTRA_BOOT_CHECK = "ai.dsh.harness.EXTRA_BOOT_CHECK"
         const val LOG_NAME = "harness.log"
         const val SOCKET_NAME = "harness.sock"
         const val ENDPOINT_NAME = "harness.endpoint.json"
@@ -165,6 +170,18 @@ class HarnessService : Service() {
                 stopForeground(true)
                 stopSelf()
                 return START_NOT_STICKY
+            }
+            ACTION_START -> {
+                // 真机 boot gate：转给独立进程 :harness_boot 试启暂存层。
+                // libnode 是进程全局单实例，正式 :harness 正在跑时本进程无法再起
+                // 第二个 node；放到独立进程才能在不打断正式会话的前提下验新层。
+                val candidate = intent?.getStringExtra(EXTRA_RUNTIME_DIR)
+                if (intent?.getBooleanExtra(EXTRA_BOOT_CHECK, false) == true && !candidate.isNullOrEmpty()) {
+                    ai.dsh.harness.kernel.KernelBootCheckService.start(this, File(candidate))
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                startRuntime()
             }
             else -> startRuntime()
         }
@@ -347,7 +364,7 @@ class HarnessService : Service() {
      * 只读文件头（64 字节）+ 长度，不读 31 MB：这里在启动路径上，多读一遍全文件
      * 会让冷启动多出几百毫秒。
      */
-    private fun icuEnv(): Array<String> {
+    internal fun icuEnv(): Array<String> {
         val dat = IcuData.file(this)
         if (!dat.isFile) return emptyArray()
         val verdict = IcuData.verify(dat)
@@ -376,7 +393,7 @@ class HarnessService : Service() {
      * 搜索时抛一个看起来像「rg 坏了」的错误；不给这个变量，它走自己的平台包解析，
      * 报的是「找不到平台包」。后者指向构建缺件，前者指向运行时，前者更费时间。
      */
-    private fun rgEnv(): Array<String> {
+    internal fun rgEnv(): Array<String> {
         val rg = File(applicationInfo.nativeLibraryDir ?: return emptyArray(), "librg.so")
         return if (rg.isFile && rg.canExecute()) {
             arrayOf("DSH_RG_PATH=${rg.absolutePath}")
@@ -393,7 +410,7 @@ class HarnessService : Service() {
      * 但对构建者是准确的路标（跑 tools/build_pty.sh）。所以这里补一条中文日志，
      * 让 harness.log 的前几行就说清是构建缺件而不是运行时故障。
      */
-    private fun ptyEnv(): Array<String> {
+    internal fun ptyEnv(): Array<String> {
         val lib = File(applicationInfo.nativeLibraryDir ?: return emptyArray(), "libdsh_pty.so")
         return if (lib.isFile) {
             arrayOf("DSH_PTY_NATIVE=${lib.absolutePath}")
@@ -430,10 +447,9 @@ class HarnessService : Service() {
      * 垫片放在 `runtime/bin`，也依赖 runtime 目录已就位。
      */
     private fun boot(workDir: String, sandboxEnv: Array<String>) {
-        val runtimeDir = File(workDir, RUNTIME_DIR_NAME)
         val unpackStartedAt = System.currentTimeMillis()
         val result = try {
-            RuntimeUnpacker.ensure(this, runtimeDir, { done, total ->
+            RuntimeUnpacker.ensure(this, KernelLayerManager.activeRuntimeDir(this), { done, total ->
                 goForeground("unpacking runtime ($done/$total)")
                 // 每 500 个文件一次（RuntimeUnpacker.PROGRESS_STEP），一次写一个
                 // 几十字节的文件，目录项都在页缓存里，这个频率可以接受。
@@ -451,6 +467,7 @@ class HarnessService : Service() {
             goForeground("failed to unpack")
             return
         }
+        val runtimeDir = result.root
         val elapsed = System.currentTimeMillis() - unpackStartedAt
         if (result.unpacked) {
             append(

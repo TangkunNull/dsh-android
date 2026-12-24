@@ -4,6 +4,10 @@ import ai.dsh.harness.HarnessService
 import ai.dsh.harness.HarnessStatus
 import ai.dsh.harness.LlmConfig
 import ai.dsh.harness.RuntimeUnpacker
+import ai.dsh.harness.kernel.KernelLayerManager
+import ai.dsh.harness.kernel.KernelUpdateStatus
+import ai.dsh.harness.kernel.KernelUpdaterService
+import ai.dsh.harness.kernel.LayerInfo
 import ai.dsh.harness.icu.IcuData
 import ai.dsh.harness.phone.PhoneAppLauncher
 import ai.dsh.harness.phone.PhoneSettings
@@ -34,6 +38,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.Process
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.provider.MediaStore
@@ -111,6 +116,10 @@ class MainActivity : FlutterActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == DIRECTORY_PICK_REQUEST) {
             hostChannel?.onDirectoryPicked(resultCode, data)
+            return
+        }
+        if (requestCode == LAYER_PICK_REQUEST) {
+            hostChannel?.onLayerPicked(resultCode, data)
             return
         }
         super.onActivityResult(requestCode, resultCode, data)
@@ -265,6 +274,9 @@ class MainActivity : FlutterActivity() {
          */
         const val DIRECTORY_PICK_REQUEST = 1003
 
+        /** 离线层包选择器（`kernelPickLayerFile`）的请求码。 */
+        const val LAYER_PICK_REQUEST = 1005
+
         /**
          * 「所有文件访问权限」的运行时请求码（API < 30 请求 WRITE_EXTERNAL_STORAGE）。
          *
@@ -392,7 +404,7 @@ class HostChannel(private val context: Context) : MethodChannel.MethodCallHandle
             // 侧判断是因为它要读 zip 里的 runtime.json，Dart 侧没有这个能力，而
             // 从日志猜会被上一次启动的残留行骗到。
             "bootInfo" -> io.execute {
-                val dir = File(filesDir, HarnessService.RUNTIME_DIR_NAME)
+                val dir = KernelLayerManager.activeRuntimeDir(context)
                 val needs = try {
                     RuntimeUnpacker.needsUnpack(context, dir)
                 } catch (e: Exception) {
@@ -406,6 +418,125 @@ class HostChannel(private val context: Context) : MethodChannel.MethodCallHandle
                         )
                     )
                 }
+            }
+
+            // ── 内核层管理（设计 §6.1，T03）────────────────────────────────
+            "kernelStatus" -> kernelCall(call, result) {
+                val p = KernelLayerManager.Paths(filesDir)
+                val info = LayerInfo.read(p.current)
+                val activeDir = KernelLayerManager.activeRuntimeDir(context)
+                KernelUpdateStatus.read(p.status).copy(
+                    currentVersion = info?.dshVersion,
+                    currentBuildId = info?.active,
+                    canRollback = info?.previous != null,
+                    activeBytes = KernelLayerManager.treeBytes(activeDir),
+                    previousBytes = KernelLayerManager.treeBytes(p.previous),
+                    freeBytes = runCatching { android.os.StatFs(filesDir.absolutePath).availableBytes }
+                        .getOrDefault(0L),
+                ).toMap()
+            }
+
+            "kernelProbe" -> kernelCall(call, result) { kernelProbe() }
+
+            "kernelStartUpdate" -> kernelCall(call, result) { args ->
+                val version = args["version"] as? String
+                val mirror = args["mirror"] as? String
+                val free = runCatching { android.os.StatFs(filesDir.absolutePath).availableBytes }
+                    .getOrDefault(0L)
+                if (free < KernelLayerManager.MIN_FREE_BYTES) {
+                    linkedMapOf<String, Any?>(
+                        "ok" to false,
+                        "error" to "可用空间不足 1.5 GB，请先清理旧版本备份后再更新",
+                    )
+                } else {
+                    val denied = experimentalBlocked(version, args["confirmDowngrade"] as? Boolean == true)
+                    if (denied != null) linkedMapOf<String, Any?>("ok" to false, "error" to denied)
+                    else {
+                        val jobId = "u-${System.currentTimeMillis()}"
+                        KernelUpdaterService.start(context, jobId, "online", version, mirror)
+                        linkedMapOf<String, Any?>("accepted" to true, "jobId" to jobId)
+                    }
+                }
+            }
+
+            "kernelImportLayer" -> kernelCall(call, result) { args ->
+                val uriText = args["uri"] as? String
+                if (uriText.isNullOrEmpty()) {
+                    linkedMapOf<String, Any?>("ok" to false, "error" to "未选择层包文件")
+                } else {
+                    try {
+                        val uri = Uri.parse(uriText)
+                        val name = queryDisplayName(uri) ?: uri.lastPathSegment ?: "import.zip"
+                        if (name.endsWith(".zst", ignoreCase = true)) {
+                            linkedMapOf<String, Any?>(
+                                "ok" to false,
+                                "error" to "暂不支持 .tar.zst 格式，请使用 .zip / .tar.gz / .tgz / .tar 层包",
+                            )
+                        } else {
+                            val jobId = "u-${System.currentTimeMillis()}"
+                            val staging = File(KernelLayerManager.Paths(filesDir).staging, jobId)
+                            staging.mkdirs()
+                            val dest = File(staging, "import")
+                            context.contentResolver.openInputStream(uri).use { input ->
+                                if (input == null) throw IOException("系统无法读取所选文件")
+                                java.io.FileOutputStream(dest).use { out -> input.copyTo(out) }
+                            }
+                            KernelUpdaterService.start(
+                                context, jobId, "offline", offlineFile = dest.absolutePath,
+                            )
+                            linkedMapOf<String, Any?>("accepted" to true, "jobId" to jobId)
+                        }
+                    } catch (e: Throwable) {
+                        linkedMapOf<String, Any?>(
+                            "ok" to false,
+                            "error" to "导入层包失败：${e.message ?: e.javaClass.simpleName}",
+                        )
+                    }
+                }
+            }
+
+            "kernelPickLayerFile" -> pickLayerFile(result)
+
+            "kernelCancel" -> kernelCall(call, result) {
+                KernelUpdaterService.cancel(context)
+                val p = KernelLayerManager.Paths(filesDir)
+                val jobId = KernelUpdateStatus.read(p.status).jobId
+                if (jobId != null) {
+                    KernelLayerManager.cleanupBuildArtifacts(File(p.staging, jobId))
+                }
+                KernelUpdateStatus.atomicWrite(
+                    p.status,
+                    KernelUpdateStatus.read(p.status).copy(
+                        phase = ai.dsh.harness.kernel.KernelPhase.CANCELLED,
+                        message = "已取消更新",
+                        error = null,
+                    ),
+                )
+                linkedMapOf<String, Any?>("cancelled" to true)
+            }
+
+            "kernelRollback" -> kernelCall(call, result) {
+                val manager = KernelLayerManager(filesDir, RollbackHost())
+                linkedMapOf<String, Any?>("accepted" to manager.rollback())
+            }
+
+            "kernelCleanup" -> kernelCall(call, result) {
+                val manager = KernelLayerManager(filesDir, RollbackHost())
+                val freed = manager.cleanupPrevious() + manager.cleanupOrphans()
+                linkedMapOf<String, Any?>("freedBytes" to freed)
+            }
+
+            "kernelLog" -> kernelCall(call, result) {
+                val logFile = KernelLayerManager.Paths(filesDir).log
+                val text = if (!logFile.isFile) "" else try {
+                    val bytes = logFile.readBytes()
+                    val limit = KernelUpdateStatus.MAX_LOG_BYTES
+                    val slice = if (bytes.size > limit) bytes.copyOfRange(bytes.size - limit, bytes.size) else bytes
+                    String(slice, Charsets.UTF_8)
+                } catch (e: Exception) {
+                    ""
+                }
+                linkedMapOf<String, Any?>("log" to text)
             }
 
             "stopHarness" -> {
@@ -1095,6 +1226,29 @@ class HostChannel(private val context: Context) : MethodChannel.MethodCallHandle
                 result.success(SandboxManager.status(context))
             }
 
+            // 「Linux 沙箱安装」页：准备基础环境 → 读版本目录 → 按勾选逐个装。
+            // 三个方法都立刻回快照（真正的下载/解压/apt 在 :harness 的后台线程），
+            // 进度继续由 Dart 侧轮询 sandboxStatus。校验失败不抛异常：原因写在
+            // status 的 error 字段里，UI 直接显示。
+            "sandboxPrepare" -> {
+                SandboxManager.prepare(context)
+                result.success(SandboxManager.status(context))
+            }
+
+            "sandboxCatalog" -> result.success(
+                linkedMapOf(
+                    "ok" to true,
+                    "packages" to SandboxManager.catalog(context),
+                ),
+            )
+
+            "sandboxStartInstall" -> {
+                val args = call.arguments as? Map<*, *> ?: emptyMap<Any?, Any?>()
+                val selections = sandboxSelections(args["packages"])
+                SandboxManager.startInstall(context, selections)
+                result.success(SandboxManager.status(context))
+            }
+
             "sandboxRemove" -> io.execute {
                 try {
                     val removed = SandboxManager.remove(context)
@@ -1216,6 +1370,31 @@ class HostChannel(private val context: Context) : MethodChannel.MethodCallHandle
     private fun argString(args: Map<*, *>, key: String): String = args[key] as? String ?: ""
 
     /**
+     * 把 `sandboxStartInstall` 的 `packages` 参数收窄成 `Map<String,String>`。
+     *
+     * Dart 侧一定传 `Map<String,String>`，但通道参数是不可信输入（null、列表、
+     * 嵌套 Map、非字符串值都可能出现）：只保留「键是字符串」的项，值一律转成
+     * 字符串（`null` → `""` = 最新版）。校验在 `SandboxManager.startInstall` 里做，
+     * 这里只负责类型收窄、**不猜、不抛**。
+     */
+    private fun sandboxSelections(raw: Any?): Map<String, String> {
+        val map = raw as? Map<*, *> ?: return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for ((key, value) in map) {
+            val id = (key as? String)?.trim() ?: continue
+            if (id.isEmpty()) continue
+            val version = when (value) {
+                null -> ""
+                is String -> value.trim()
+                // 非字符串版本值（列表/嵌套 Map/数字）忽略该项：不猜版本，也不抛。
+                else -> continue
+            }
+            out[id] = version
+        }
+        return out
+    }
+
+    /**
      * 沙箱文件通道统一执行器：参数转 Map、落 io 线程执行、主线程只回一次。
      * 工作函数本身返回普通 Map；万一抛异常也包成 `{ok:false,error}`，不让通道
      * 异常冒到 Dart 侧。
@@ -1236,6 +1415,178 @@ class HostChannel(private val context: Context) : MethodChannel.MethodCallHandle
                 )
             }
             main.post { result.success(reply) }
+        }
+    }
+
+    // ── 内核层管理 ───────────────────────────────────────────────────────
+
+    /** 所有 kernel* 方法统一在 io 线程执行并回中文错误，绝不把 Java 栈抛给 Dart。 */
+    private fun kernelCall(
+        call: MethodCall,
+        result: MethodChannel.Result,
+        work: (Map<*, *>) -> Map<String, Any?>,
+    ) {
+        val args = call.arguments as? Map<*, *> ?: emptyMap<Any?, Any?>()
+        io.execute {
+            val reply = try {
+                work(args)
+            } catch (e: Throwable) {
+                linkedMapOf<String, Any?>(
+                    "ok" to false,
+                    "error" to "内核操作失败：${e.message ?: e.javaClass.simpleName}",
+                )
+            }
+            main.post { result.success(reply) }
+        }
+    }
+
+    @Volatile
+    private var probeCache: Pair<Long, Map<String, Any?>>? = null
+
+    private fun kernelProbe(): Map<String, Any?> {
+        val now = System.currentTimeMillis()
+        probeCache?.let { (at, cached) ->
+            if (now - at < 5 * 60 * 1000L) return cached
+        }
+        val p = KernelLayerManager.Paths(filesDir)
+        val info = LayerInfo.read(p.current)
+        return try {
+            val jobId = "probe-$now"
+            KernelUpdaterService.start(context, jobId, "probe")
+            val raw = KernelUpdaterService.awaitResult(File(File(p.staging, jobId), "result.json"), 15_000)
+                ?: throw IOException("镜像探测超时（15 秒）")
+            val root = org.json.JSONObject(raw)
+            val mirrors = root.optJSONArray("mirrors")
+            val list = mutableListOf<Map<String, Any?>>()
+            val versionUnion = linkedSetOf<String>()
+            val fastestTags = mutableMapOf<String, String>()
+            if (mirrors != null) {
+                for (i in 0 until mirrors.length()) {
+                    val m = mirrors.getJSONObject(i)
+                    val ok = m.optBoolean("ok")
+                    val versions = mutableListOf<String>()
+                    val arr = m.optJSONArray("versions")
+                    if (arr != null) {
+                        for (j in 0 until arr.length()) {
+                            val v = arr.optString(j)
+                            if (v.isNotEmpty() && !versions.contains(v)) versions.add(v)
+                        }
+                    }
+                    val tags = mutableMapOf<String, String>()
+                    val tagObj = m.optJSONObject("distTags")
+                    tagObj?.keys()?.forEach { key ->
+                        val value = tagObj.optString(key)
+                        if (value.isNotEmpty()) tags[key] = value
+                    }
+                    if (ok) {
+                        versionUnion.addAll(versions)
+                        if (fastestTags.isEmpty() && tags.isNotEmpty()) fastestTags.putAll(tags)
+                    }
+                    list.add(linkedMapOf<String, Any?>(
+                        "id" to m.optString("id"),
+                        "name" to m.optString("name"),
+                        "url" to m.optString("url"),
+                        "latencyMs" to m.optInt("latencyMs"),
+                        "ok" to ok,
+                        "error" to (if (m.isNull("error")) null else m.optString("error")),
+                        "versions" to versions,
+                        "distTags" to tags,
+                    ))
+                }
+            }
+            // updater.js 已写好 versions / distTags / cachedAt；缺字段时由 mirrors 兜底推导。
+            val versions = root.optJSONArray("versions")?.let { arr ->
+                (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotEmpty() } }
+            }?.takeIf { it.isNotEmpty() } ?: versionUnion.sortedDescending()
+            val distTags = root.optJSONObject("distTags")?.let { obj ->
+                obj.keys().asSequence().associateWith { obj.optString(it) }
+            }?.takeIf { it.isNotEmpty() } ?: fastestTags.toMap()
+            linkedMapOf<String, Any?>(
+                "ok" to list.any { it["ok"] == true },
+                "mirrors" to list,
+                "versions" to versions,
+                "distTags" to distTags,
+                "currentVersion" to info?.dshVersion,
+                "currentBuildId" to info?.active,
+                "cachedAt" to root.optLong("cachedAt", now),
+            ).also { probeCache = now to it }
+        } catch (e: Throwable) {
+            linkedMapOf<String, Any?>(
+                "ok" to false,
+                "error" to "镜像探测失败：${e.message ?: e.javaClass.simpleName}",
+            )
+        }
+    }
+
+    /** experimental 版本或降级必须二次确认，避免误把不可启动的层切上来。 */
+    private fun experimentalBlocked(version: String?, confirmed: Boolean): String? {
+        if (version == null || confirmed) return null
+        val catalog = KernelLayerManager.Paths(filesDir).updater
+            .let { File(it, "compat.json") }
+        if (!catalog.isFile) return null
+        return try {
+            val versions = org.json.JSONObject(catalog.readText()).optJSONObject("versions")
+            val entry = versions?.optJSONObject(version) ?: return null
+            if (entry.optString("status") == "experimental") {
+                "$version 尚未做真机适配，仅实验性尝试，请确认后再继续"
+            } else null
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? = try {
+        context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+        }
+    } catch (e: Exception) {
+        null
+    }
+
+    /** ACTION_OPEN_DOCUMENT 选离线层包；复用目录选择器的 ActivityResult 模式。 */
+    private fun pickLayerFile(result: MethodChannel.Result) {
+        val activity = MainActivity.current()
+        if (activity == null) {
+            result.error("no-activity", "应用不在前台，无法弹出文件选择器；请回到应用后重试", null)
+            return
+        }
+        if (pendingLayerPick != null) {
+            result.error("pick-busy", "上一次层包选择还没结束", null)
+            return
+        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+            .setType("*/*")
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        pendingLayerPick = result
+        try {
+            @Suppress("DEPRECATION")
+            activity.startActivityForResult(intent, MainActivity.LAYER_PICK_REQUEST)
+        } catch (e: android.content.ActivityNotFoundException) {
+            pendingLayerPick = null
+            result.error("no-picker", "系统没有可用的文件选择器", null)
+        }
+    }
+
+    private var pendingLayerPick: MethodChannel.Result? = null
+
+    fun onLayerPicked(resultCode: Int, data: Intent?) {
+        val result = pendingLayerPick ?: return
+        pendingLayerPick = null
+        val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
+        result.success(uri?.toString())
+    }
+
+    /** 回滚/清理用的宿主实现：不需要 bootCheck。 */
+    private inner class RollbackHost : KernelLayerManager.CommitHost {
+        override fun availableBytes(): Long =
+            runCatching { android.os.StatFs(filesDir.absolutePath).availableBytes }.getOrDefault(0L)
+        override fun stopHarness() = HarnessService.stop(context)
+        override fun startHarness(runtimeDir: File) = HarnessService.start(context)
+        override fun bootCheck(stagingLayer: File, timeoutMs: Long): Boolean = true
+        override fun log(line: String) {
+            KernelUpdateStatus.appendLog(KernelLayerManager.Paths(filesDir).log, line)
         }
     }
 

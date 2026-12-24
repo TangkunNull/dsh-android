@@ -218,13 +218,13 @@ object LlmConfig {
     )
 
     /**
-     * 与 [HarnessService] 保持一致的 DSH_HOME：`filesDir/runtime/dsh-home`。
+     * DSH_HOME 跟随唯一激活层：`KernelLayerManager.activeRuntimeDir(context)/dsh-home`。
      *
-     * 不直接引用服务里的常量，是因为这里是配置层，不该依赖一个 Service 类；
-     * 路径只有这一处定义会漂移，两侧都有编译期常量。
+     * 换层后凭据必须写到新激活层的 dsh-home（旧层数据已在 commit 时迁移），
+     * 因此这里不能再硬编码 `filesDir/runtime`。
      */
     private fun dshHome(context: Context): File =
-        File(File(context.filesDir, HarnessService.RUNTIME_DIR_NAME), HarnessService.DSH_HOME_NAME)
+        File(ai.dsh.harness.kernel.KernelLayerManager.activeRuntimeDir(context), HarnessService.DSH_HOME_NAME)
 
     /**
      * 校验 baseURL。返回 null 表示通过，否则是给用户看的原因。
